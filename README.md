@@ -65,8 +65,8 @@ import oa.matrix as oam
 OA is an experimental, executable rewrite—not a structure-only stub. Current
 checked vertical slices include:
 
-- Vulkan device selection with Strict 1.3 and bounded Compatibility 1.2
-  compute profiles, VMA-backed storage, profile-specific descriptors,
+- Vulkan device selection constrained to the compiled Core 1.3 or bounded
+  Compatibility 1.2 profile, VMA-backed storage, profile-specific descriptors,
   asynchronous retirement, timeline events, eager batching, semantic capture,
   immutable execution plans, replay, rebinding, hazard analysis, and Vulkan
   timestamp evidence;
@@ -136,8 +136,9 @@ The old `oarust` 0.0.1 package is a documentation-only name reservation.
 
 Requirements: Rust 1.98, Python 3, rustfmt, CMake, `slangc` 2026.14,
 `spirv-val`, native audio/window-system development libraries, and a compatible
-Vulkan driver. Strict execution requires Vulkan 1.3; bounded Compatibility
-compute supports admitted Vulkan 1.2 devices. Compatibility presentation is
+Vulkan driver. The default Core build requires Vulkan 1.3 and the required
+bindless features. An explicit Compatibility build supports admitted Vulkan 1.2
+devices with bounded bindings. Compatibility presentation is
 not yet qualified. Linux builds use Clang/LLD for native linking while `rustc`
 and LLVM compile Rust. SDL3 builds statically from the pinned Cargo source
 by default (`bundled-sdl`); `--no-default-features` uses system SDL3 instead.
@@ -146,6 +147,49 @@ by default (`bundled-sdl`); `--no-default-features` uses system SDL3 instead.
 cargo build --release
 cargo run --release --example core_mat_mul_intro
 ```
+
+The compact media applications share OA's GPU viewer:
+
+```bash
+cargo run --release --bin oa -- view image.png
+cargo run --release --bin oa -- record
+cargo run --release --bin oa -- record --camera 1
+cargo run --release --bin oa -- capture
+cargo run --release --bin oa -- capture --window --hide-cursor
+```
+
+`oa record` previews the selected camera. Click the red circle or press Space
+to record; click the stop square or press Space again to finish. The elapsed
+timer runs during recording. Ctrl+S stops and opens Save As, or reopens Save As
+for the last completed recording. Each recording streams to a unique directory
+under the desktop's Videos/OA directory (falling back to ~/Videos/OA). Cancelling
+Save As keeps that original; closing the viewer finalizes it there. Save As
+creates a separate copy and retains the original for recovery. This first camera
+route requires hardware H.264 encoding and records video without microphone
+audio.
+
+Camera and screen previews use the same GPU 2D canvas as image/video viewing:
+drag or wheel to pan, Ctrl+wheel or right-drag to zoom, +/- to zoom, 0 to fit,
+9 for actual size, and 1–5 for channel views. Navigation affects the preview;
+recordings retain the source resolution. Recording controls overlay the canvas.
+
+`oa capture` uses the same recording controls for a desktop-selected screen;
+`--window` limits the picker to windows and `--hide-cursor` excludes the pointer.
+The desktop portal asks for permission before any pixels are captured. Static
+screens keep recording elapsed time, and a source-size change finishes the
+current movie before a new one can start. The Linux backend uses the donor's
+mapped-memory PipeWire route; DMA-BUF zero-copy capture remains planned.
+Building on Linux requires the PipeWire/SPA development headers, `pkg-config`,
+and libclang for their Rust bindings. Screen capture additionally needs
+libportal and a desktop ScreenCast portal at runtime. Engine initialization
+does not request screen access.
+
+For older hardware, use `OA_BUILD_PROFILE=compatibility cargo build --release`.
+Each build compiles and embeds one shader catalog and one binding backend.
+Use the same environment variable when building the Python extension or an
+application that depends on OA; changing it at runtime does not change an
+already compiled library's profile.
+
 
 Cargo keeps intermediate artifacts and build-script shader output in `target/`.
 Optional generator previews also belong under `target/gen/`; live schema-owned
