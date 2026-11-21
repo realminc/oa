@@ -4,6 +4,7 @@ use super::*;
 #[ignore = "requires Vulkan texture upload and UI raster composition"]
 fn live_canvas_preserves_navigation_and_uses_shared_image_channels() -> Result<()> {
 	let engine = Engine::builder().build()?;
+	Engine::set_default(engine.clone());
 	let config = ViewerConfig {
 		mode: ViewerMode::Live,
 		show_stats: false,
@@ -13,8 +14,7 @@ fn live_canvas_preserves_navigation_and_uses_shared_image_channels() -> Result<(
 	let mut media = MediaState::open(&engine, &config, None)?;
 	let mut nav = Navigation::new();
 	nav.set_viewport_size(320.0, 240.0)?;
-	let texture =
-		crate::render::texture_from_rgba8(&engine, &[231, 47, 13, 255].repeat(17 * 11), 17, 11)?;
+	let texture = crate::render::texture_from_rgba8(&[231, 47, 13, 255].repeat(17 * 11), 17, 11)?;
 	media.update_live_texture(Some(&texture), &mut nav)?;
 	assert_eq!(media.content_size(), Some((17, 11)));
 	assert!((nav.zoom() - 320.0 / 17.0).abs() < 0.001);
@@ -22,8 +22,7 @@ fn live_canvas_preserves_navigation_and_uses_shared_image_channels() -> Result<(
 	nav.keyboard_zoom_in();
 	nav.update(1000.0);
 	let navigation = (nav.pan_x(), nav.pan_y(), nav.zoom());
-	let replacement =
-		crate::render::texture_from_rgba8(&engine, &[231, 47, 13, 255].repeat(17 * 11), 17, 11)?;
+	let replacement = crate::render::texture_from_rgba8(&[231, 47, 13, 255].repeat(17 * 11), 17, 11)?;
 	media.update_live_texture(Some(&replacement), &mut nav)?;
 	assert_eq!(
 		(nav.pan_x(), nav.pan_y(), nav.zoom()),
@@ -38,8 +37,7 @@ fn live_canvas_preserves_navigation_and_uses_shared_image_channels() -> Result<(
 		},
 		&config,
 	)?;
-	let resized =
-		crate::render::texture_from_rgba8(&engine, &[231, 47, 13, 255].repeat(23 * 13), 23, 13)?;
+	let resized = crate::render::texture_from_rgba8(&[231, 47, 13, 255].repeat(23 * 13), 23, 13)?;
 	media.update_live_texture(Some(&resized), &mut nav)?;
 	assert_eq!(media.content_size(), Some((23, 13)));
 	assert!((nav.zoom() - 320.0 / 23.0).abs() < 0.001);
@@ -82,6 +80,7 @@ fn yuv_canvas_matches_rgba_and_keeps_reverse_history() -> Result<()> {
 	let engine = Engine::builder()
 		.requirements(crate::EngineRequirements::default().graphics())
 		.build()?;
+	Engine::set_default(engine.clone());
 	let mut ui = Ui::init(&engine, 1280, 720)?;
 	let fixtures = [
 		"shibuya_720p_30fps_h265_main10_10bit_420.mp4",
@@ -149,6 +148,7 @@ fn measure_yuv_canvas_throughput() -> Result<()> {
 	let engine = Engine::builder()
 		.requirements(crate::EngineRequirements::default().graphics())
 		.build()?;
+	Engine::set_default(engine.clone());
 	let mut ui = Ui::init(&engine, 1280, 720)?;
 	let dst = PixelRect::new(0, 0, 1280, 720);
 	let mut measure = |path: &Path, trial: bool| -> Result<f64> {

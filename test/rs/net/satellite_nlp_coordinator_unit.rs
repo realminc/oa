@@ -63,6 +63,9 @@ fn test_engine() -> Result<Engine> {
 	Engine::builder()
 		.devices(crate::DeviceSelection::Index(0))
 		.build()
+		.inspect(|engine| {
+			Engine::set_default(engine.clone());
+		})
 }
 
 fn serve_with_client<'a, T: Send + 'static>(
