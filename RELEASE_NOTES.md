@@ -1,4 +1,4 @@
-# OA v0.19.9 — Experimental Rust and Python preview
+# OA v0.19.0 — Experimental Rust and Python preview
 
 ## Highlights
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.19.9
+## 0.19.0
 
 - Add managed Rust and Python training with weighted evaluation, metric
   history, and best-checkpoint selection. Rust also adds microbatch accumulation.

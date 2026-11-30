@@ -9,7 +9,7 @@ use super::{TrainingCallbackContext, TrainingSnapshot};
 /// Snapshot-only loss-style metrics implement the four legacy methods.
 /// Prediction metrics need batch tensors the snapshot does not carry: they
 /// instead observe batches inside the step's record closure
-/// ([`AccuracyMetric::observe`]) and commit their epoch result to the shared
+/// ([`AccuracyObserver::observe`]) and commit their epoch result to the shared
 /// history bus through [`TrainingMetric::commit_epoch`]. New code should not
 /// add snapshot-only metrics; the snapshot path exists for scalars the
 /// lifecycle itself produces.
@@ -43,7 +43,7 @@ pub trait TrainingMetric {
 
 /// Device-resident training accuracy for classification steps.
 ///
-/// The metric owns a persistent accumulator: each [`AccuracyMetric::observe`]
+/// The metric owns a persistent accumulator: each [`AccuracyObserver::observe`]
 /// call inside the step's record closure records the correctness count, its
 /// cast, and its accumulation — operations that capture into the training
 /// program and execute on every replay, so no per-step accuracy readback

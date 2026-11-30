@@ -1,7 +1,7 @@
 //! Fixed-capacity device-resident on-policy rollout storage.
 //!
 //! This is the storage primitive. The two-phase collect/update lifecycle
-//! coordinator that fills it lives in [`crate::ml::training::rollout`].
+//! coordinator that fills it lives in [`crate::ml::training::RolloutTraining`].
 
 use crate::runtime::ComputeDispatch;
 use crate::runtime::SemanticDispatch;

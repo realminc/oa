@@ -12,15 +12,15 @@
 //! The F16-storage route lowers admitted matmul operations through private
 //! cast workspaces into the FP16-storage GEMM kernels; outputs, accumulation,
 //! master parameters, and optimizer moments stay F32. Its admitted training
-//! companion is [`crate::ml::GradScaler`]. BF16, master weights, and
+//! companion is [`crate::ml::optim::GradScaler`]. BF16, master weights, and
 //! activation checkpointing remain deferred independent qualifications.
 //!
 //! Two selection channels exist:
 //!
 //! - **Typed** — [`PrecisionPolicy::resolve`] validates the request against
 //!   the device's enabled capability surface and fails closed when the
-//!   request cannot be honored. Managed fits accept an explicit policy and
-//!   report the effective planes in [`crate::ml::TrainingResult`].
+//!   request cannot be honored. The result reports the effective planes
+//!   through [`EffectivePrecision`].
 //! - **Environment** — `OA_FORCE_PRECISION=FP16` opts the process into the
 //!   lowering silently: a device without the capability falls back to F32
 //!   with no signal. [`PrecisionPolicy::current`] makes that channel honest
