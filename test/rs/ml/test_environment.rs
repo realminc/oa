@@ -157,6 +157,68 @@ fn cart_pole_spec() -> oa::Result<EnvironmentSpec> {
 	)
 }
 
+test_vk!(
+	driven_categorical_ppo_completes_budget_with_independent_evaluation,
+	runtime,
+	{
+		use oa::ml::training::{PpoDriverConfig, PpoTrainer, PpoTrainerConfig, drive_categorical_ppo};
+		use oa::ml::{Adam, Module};
+
+		let model = CategoricalActorCritic::new(CategoricalActorCriticConfig {
+			observation_size: 4,
+			action_count: 2,
+			hidden_size: 8,
+			seed: 17,
+		})?;
+		let mut optimizer = Adam::new(model.all_parameters()?, 1.0e-3)?;
+		let mut trainer = PpoTrainer::new(
+			&runtime,
+			&model,
+			&mut optimizer,
+			PpoTrainerConfig {
+				rollouts: 3,
+				horizon: 4,
+				environments: 2,
+				update_epochs: 1,
+				observation_shape: vec![4],
+				seed: 123,
+				..PpoTrainerConfig::default()
+			},
+		)?;
+		let mut environment = TestEnvironment::new(&runtime, 2)?;
+		let report = drive_categorical_ppo(
+			&mut trainer,
+			&model,
+			&mut environment,
+			|| TestEnvironment::new(&runtime, 2),
+			&PpoDriverConfig {
+				evaluation_interval: 2,
+				evaluation_horizon: 8,
+				training_seed: 7,
+				evaluation_seed: 99,
+			},
+		)?;
+		assert_eq!(report.rollouts_completed, 3);
+		assert_eq!(report.transitions_collected, 3 * 4 * 2);
+		// Cadence evaluation after rollout 2 plus the final one after rollout 3.
+		assert_eq!(report.evaluations.len(), 2);
+		assert_eq!(report.evaluations[0].after_rollout, 2);
+		assert_eq!(report.evaluations[1].after_rollout, 3);
+		for record in &report.evaluations {
+			assert!(record.metrics.transitions > 0);
+		}
+		assert!(report.training_seconds > 0.0);
+		// Algorithm signals from the eager update path: finite, KL
+		// non-negative (K3 estimator), clip fraction inside [0, 1].
+		let metrics = trainer.metrics();
+		assert!(metrics.approx_kl.is_finite() && metrics.approx_kl >= 0.0);
+		assert!(metrics.clip_fraction.is_finite());
+		assert!((0.0..=1.0).contains(&metrics.clip_fraction));
+		environment.close()?;
+		Ok(())
+	}
+);
+
 #[test]
 fn environment_spaces_preserve_donor_shape_and_dtype_contracts() -> oa::Result<()> {
 	let observation = EnvironmentSpace::continuous("observation", [4], oa::DType::F32, -10.0, 10.0)?;
@@ -405,6 +467,278 @@ test_vk!(
 		assert_eq!(metrics.mean_completed_return, 0.0);
 		assert_eq!(environment.execution().submission_count(), 1);
 		assert!(!environment.execution().has_pending_event());
+		environment.close()?;
+		Ok(())
+	}
+);
+
+/// Scripted vector environment with staggered lane termination/truncation.
+///
+/// Lane counters increment one per step. Lane 0 terminates at scripted step 2
+/// and lane 1 truncates (time limit) at scripted step 3 over a six-step
+/// horizon. `reset_completed` zeroes only the lanes whose boundary fired at
+/// the step just recorded, and the step transition's next observation is
+/// always the pre-reset state — the contract truncation bootstrap relies on.
+struct ScriptedBoundaryEnvironment<'runtime> {
+	runtime: &'runtime oa::Runtime,
+	execution: EnvironmentExecution,
+	spec: EnvironmentSpec,
+	observation: oa::Matrix,
+	committed_observation: oa::Matrix,
+	reward: oa::Matrix,
+	terminated: Vec<oa::Matrix>,
+	truncated: Vec<oa::Matrix>,
+	keep: Vec<oa::Matrix>,
+	step: core::cell::Cell<usize>,
+}
+
+impl<'runtime> ScriptedBoundaryEnvironment<'runtime> {
+	fn new(runtime: &'runtime oa::Runtime, horizon: usize) -> oa::Result<Self> {
+		let spec = EnvironmentSpec::new(
+			EnvironmentSpace::continuous("observation", [1], oa::DType::F32, -1.0e6, 1.0e6)?,
+			EnvironmentSpace::discrete("action", 2, oa::DType::I32)?,
+			EnvironmentSpace::continuous("reward", [], oa::DType::F32, -1.0e6, 1.0e6)?,
+			EnvironmentSpace::binary("terminated", [])?,
+			EnvironmentSpace::binary("truncated", [])?,
+		)?;
+		let mut terminated = Vec::new();
+		let mut truncated = Vec::new();
+		let mut keep = Vec::new();
+		for time in 0..horizon {
+			let term = [u8::from(time == 2), 0];
+			let trunc = [0, u8::from(time == 3)];
+			terminated.push(oa::Matrix::new_from_slice([2], &term)?);
+			truncated.push(oa::Matrix::new_from_slice([2], &trunc)?);
+			keep.push(oa::Matrix::new_from_f32(
+				[2],
+				&[
+					if term[0] == 1 || trunc[0] == 1 {
+						0.0
+					} else {
+						1.0
+					},
+					if term[1] == 1 || trunc[1] == 1 {
+						0.0
+					} else {
+						1.0
+					},
+				],
+			)?);
+		}
+		let observation = oa::Matrix::new_from_f32([2, 1], &[0.0, 0.0])?;
+		Ok(Self {
+			runtime,
+			execution: EnvironmentExecution::new(runtime),
+			spec,
+			committed_observation: observation.clone(),
+			observation,
+			reward: oa::Matrix::new_from_f32([2], &[1.0, 1.0])?,
+			terminated,
+			truncated,
+			keep,
+			step: core::cell::Cell::new(0),
+		})
+	}
+}
+
+impl Environment for ScriptedBoundaryEnvironment<'_> {
+	fn runtime(&self) -> &oa::Runtime {
+		self.runtime
+	}
+
+	fn spec(&self) -> &EnvironmentSpec {
+		&self.spec
+	}
+
+	fn environments(&self) -> u32 {
+		2
+	}
+
+	fn observation(&self) -> &oa::Matrix {
+		&self.observation
+	}
+
+	fn execution(&self) -> &EnvironmentExecution {
+		&self.execution
+	}
+
+	fn execution_mut(&mut self) -> &mut EnvironmentExecution {
+		&mut self.execution
+	}
+
+	fn record_reset(&mut self, _seed: u64) -> oa::Result<()> {
+		self.observation = oa::matrix::scale(&self.observation, 0.0)?;
+		self.step.set(0);
+		Ok(())
+	}
+
+	fn record_step(&mut self, _action: &oa::Matrix) -> oa::Result<EnvironmentTransition> {
+		let time = self.step.get();
+		let observation = self.observation.clone();
+		self.observation = oa::matrix::add_scalar(&self.observation, 1.0)?;
+		Ok(EnvironmentTransition::new(
+			observation,
+			self.observation.clone(),
+			self.reward.clone(),
+			self.terminated[time].clone(),
+			self.truncated[time].clone(),
+		))
+	}
+
+	fn record_reset_completed(&mut self) -> oa::Result<()> {
+		let time = self.step.get();
+		let lanes = self.keep[time].clone();
+		let flat = oa::matrix::reshape(&self.observation, [2])?;
+		self.observation = oa::matrix::reshape(&oa::matrix::mul(&flat, &lanes)?, [2, 1])?;
+		self.step.set(time + 1);
+		Ok(())
+	}
+
+	fn commit_recorded_state(&mut self) {
+		self.committed_observation = self.observation.clone();
+	}
+
+	fn rollback_recorded_state(&mut self) {
+		self.observation = self.committed_observation.clone();
+	}
+}
+
+test_vk!(
+	scripted_boundary_environment_exposes_prereset_truncation_observation,
+	runtime,
+	{
+		let mut environment = ScriptedBoundaryEnvironment::new(&runtime, 6)?;
+		environment.reset(7)?;
+		let mut transitions = Vec::new();
+		for _ in 0..4 {
+			environment.begin()?;
+			let action = oa::Matrix::new_from_slice([2], &[0_i32, 0])?;
+			let transition = environment.step(&action)?;
+			transitions.push((
+				transition.terminated().clone(),
+				transition.truncated().clone(),
+				transition.next_observation().clone(),
+			));
+			environment.reset_completed()?;
+			let event = environment.submit()?;
+			environment.wait(&event)?;
+		}
+		// Reads happen only after the owning transactions close.
+		assert_eq!(transitions[2].0.read::<u8>()?, vec![1, 0]);
+		// The terminated lane's next observation is the pre-reset final state
+		// 3.0, never the reset zero.
+		assert_eq!(transitions[2].2.read_f32()?, vec![3.0, 3.0]);
+		assert_eq!(transitions[3].1.read::<u8>()?, vec![0, 1]);
+		// Lane 0 restarted at zero after its termination, so it reads 1.0
+		// here; the truncated lane exposes its pre-reset final observation
+		// 4.0 — the value truncation bootstrap must use.
+		assert_eq!(transitions[3].2.read_f32()?, vec![1.0, 4.0]);
+		// After the truncation reset: lane 0 is one step into its second
+		// episode, lane 1 has just been reset to zero for its next episode.
+		assert_eq!(environment.observation().read_f32()?, vec![1.0, 0.0]);
+		environment.close()?;
+		Ok(())
+	}
+);
+
+test_vk!(
+	collector_records_staggered_boundaries_matching_the_episode_script,
+	runtime,
+	{
+		let mut environment = ScriptedBoundaryEnvironment::new(&runtime, 6)?;
+		let model = CategoricalActorCritic::new(CategoricalActorCriticConfig {
+			observation_size: 1,
+			action_count: 2,
+			hidden_size: 8,
+			seed: 19,
+		})?;
+		let mut rollout = RolloutBuffer::new(
+			&runtime,
+			RolloutConfig {
+				time: 6,
+				environments: 2,
+				observation_shape: vec![1],
+			},
+		)?;
+		let event = {
+			let mut collector = RolloutCollector::new(
+				&mut environment,
+				&model,
+				RolloutCollectorConfig {
+					horizon: 6,
+					seed: 5,
+					..RolloutCollectorConfig::default()
+				},
+			)?;
+			collector.collect(&mut rollout)?
+		};
+		environment.wait(&event)?;
+
+		// Time-major [6, 2] boundary flags match the script exactly: lane 0
+		// terminates at t=2, lane 1 truncates at t=3, nothing else fires.
+		let mut expected_terminated = vec![0_u8; 12];
+		expected_terminated[2 * 2] = 1;
+		let mut expected_truncated = vec![0_u8; 12];
+		expected_truncated[3 * 2 + 1] = 1;
+		assert_eq!(
+			rollout.batch().terminated().read::<u8>()?,
+			expected_terminated
+		);
+		assert_eq!(
+			rollout.batch().truncated().read::<u8>()?,
+			expected_truncated
+		);
+
+		// Observation sequences prove the reset ordering end-to-end: lane 0
+		// counts 0,1,2 then restarts 0,1,2 after termination; lane 1 counts
+		// 0,1,2,3 then restarts 0,1 after truncation.
+		let lane0 = [0.0_f32, 1.0, 2.0, 0.0, 1.0, 2.0];
+		let lane1 = [0.0_f32, 1.0, 2.0, 3.0, 0.0, 1.0];
+		let observations = rollout.batch().observation().read_f32()?;
+		for time in 0..6 {
+			assert_eq!(observations[time * 2], lane0[time], "lane 0 at t={time}");
+			assert_eq!(
+				observations[time * 2 + 1],
+				lane1[time],
+				"lane 1 at t={time}"
+			);
+		}
+		assert!(rollout.is_finalized());
+		assert_eq!(rollout.batch().advantage().shape(), &[6, 2]);
+		assert_eq!(rollout.batch().returns().shape(), &[6, 2]);
+		environment.close()?;
+		Ok(())
+	}
+);
+
+test_vk!(
+	evaluation_reports_termination_truncation_and_length_surfaces,
+	runtime,
+	{
+		let mut environment = ScriptedBoundaryEnvironment::new(&runtime, 6)?;
+		let model = CategoricalActorCritic::new(CategoricalActorCriticConfig {
+			observation_size: 1,
+			action_count: 2,
+			hidden_size: 8,
+			seed: 19,
+		})?;
+		let metrics = evaluate_categorical(
+			&mut environment,
+			&model,
+			PolicyEvaluationConfig {
+				horizon: 6,
+				seed: 5,
+			},
+		)?;
+		// The script: lane 0 terminates at t=2 (length 3, return 3), lane 1
+		// truncates at t=3 (length 4, return 4). Each lane completes exactly
+		// one episode inside the horizon.
+		assert_eq!(metrics.completed_episodes, 2);
+		assert_eq!(metrics.terminated_episodes, 1);
+		assert_eq!(metrics.truncated_episodes, 1);
+		assert!((metrics.mean_completed_return - 3.5).abs() < 1.0e-6);
+		assert!((metrics.mean_completed_length - 3.5).abs() < 1.0e-6);
+		assert_eq!(metrics.maximum_completed_length, 4);
 		environment.close()?;
 		Ok(())
 	}

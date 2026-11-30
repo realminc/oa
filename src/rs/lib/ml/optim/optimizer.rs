@@ -87,6 +87,7 @@ impl<T> CheckpointOptimizer for T where T: Optimizer + checkpoint_capability::Pe
 pub struct OptimizerCheckpoint {
 	pub(crate) kind: &'static str,
 	pub(crate) step: u64,
+	pub(crate) applied_step: Option<u64>,
 	pub(crate) learning_rate: f32,
 	pub(crate) beta1: f32,
 	pub(crate) beta2: f32,
@@ -100,6 +101,7 @@ pub struct OptimizerCheckpoint {
 pub struct OptimizerRestore {
 	pub(crate) kind: String,
 	pub(crate) step: u64,
+	pub(crate) applied_step: Option<u64>,
 	pub(crate) learning_rate: f32,
 	pub(crate) beta1: f32,
 	pub(crate) beta2: f32,
@@ -159,7 +161,7 @@ pub(super) fn next_optimizer_id() -> Result<u64> {
 
 /// Optimizer for externally authored parameter updates.
 ///
-/// `NoOpOptimizer` lets callers use [`crate::ml::ItTraining`] for cadence,
+/// `NoOpOptimizer` lets callers use [`crate::ml::Training`] for cadence,
 /// metrics, and callbacks while the step body owns all parameter mutation.
 #[derive(Clone, Copy, Debug)]
 pub struct NoOpOptimizer {

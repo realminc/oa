@@ -63,6 +63,7 @@ pub struct MultiHeadAttention {
 	output_projection: Rc<Linear>,
 	dropout_probability: f32,
 	dropout_seed: u64,
+	dropout_draw: Cell<u64>,
 	backend: Cell<AttentionBackend>,
 	mode: Cell<AttentionMode>,
 	last_backend: Cell<AttentionBackend>,
@@ -333,6 +334,7 @@ impl MultiHeadAttention {
 			output_projection,
 			dropout_probability,
 			dropout_seed: seed.wrapping_add(4),
+			dropout_draw: Cell::new(0),
 			backend: Cell::new(AttentionBackend::Auto),
 			mode: Cell::new(AttentionMode::Causal),
 			last_backend: Cell::new(AttentionBackend::Standard),
@@ -419,8 +421,11 @@ impl MultiHeadAttention {
 				&owned_mask
 			};
 			let probability = softmax_scaled_masked(&scores, mask, scale)?;
-			let probability =
-				core_matrix::dropout(&probability, self.dropout_probability, self.dropout_seed)?;
+			let probability = core_matrix::dropout(
+				&probability,
+				self.dropout_probability,
+				self.dropout_stream_seed(),
+			)?;
 			bmm(
 				&probability.reshape([batch_heads, sequence_length, sequence_length])?,
 				&value,
@@ -432,6 +437,16 @@ impl MultiHeadAttention {
 		let output = self.output_projection.forward(&context)?;
 		self.last_backend.set(AttentionBackend::Standard);
 		Ok(output)
+	}
+
+	// Eager attention dropout streams fresh mask positions per application —
+	// one draw per dropout use, whichever path applies it — while the
+	// construction seed keeps the sequence reproducible across runs. Captured
+	// replay advances its own device counter, unaffected by this derivation.
+	fn dropout_stream_seed(&self) -> u64 {
+		let draw = self.dropout_draw.get();
+		self.dropout_draw.set(draw + 1);
+		self.dropout_seed.wrapping_add(draw)
 	}
 
 	fn cached_mask(&self, input: &Matrix, batch: usize, causal: bool) -> Result<Matrix> {
@@ -647,8 +662,11 @@ impl MultiHeadAttention {
 		};
 		let mut probability = softmax_scaled_masked(&scores, mask, scale)?;
 		if self.is_training() && self.dropout_probability > 0.0 {
-			probability =
-				core_matrix::dropout(&probability, self.dropout_probability, self.dropout_seed)?;
+			probability = core_matrix::dropout(
+				&probability,
+				self.dropout_probability,
+				self.dropout_stream_seed(),
+			)?;
 		}
 		let context = bmm(
 			&probability.reshape([batch_heads, sequence_length, key_length])?,

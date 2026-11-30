@@ -242,7 +242,7 @@ pub fn dequantize(input: &QuantMatrix) -> Result<Matrix> {
 /// one runtime, the flattened dimensions fit the `u32` kernel ABI, or
 /// allocation/recording fails.
 pub fn matmul(input: &Matrix, weight: &QuantMatrix) -> Result<Matrix> {
-	let operation = "oa::FnMatrix::matmulNtQuantized";
+	let operation = "oa::FnMatrix::matMulNtQuantized";
 	if weight.shape().len() != 2 {
 		return Err(Error::invalid_argument(format!(
 			"{operation} quantized weight must have rank 2 [N,K]"

@@ -152,3 +152,101 @@ test_vk!(encoder_decoder_rejects_invalid_contracts, runtime, {
 	);
 	Ok(())
 });
+
+fn key_padding_mask(
+	batch: usize,
+	heads: usize,
+	queries: usize,
+	keys: usize,
+	valid: usize,
+) -> oa::Result<oa::Matrix> {
+	// Additive [B*H*S_q, S_k] mask: 0 at visible key positions, -1e9 at
+	// padding — identical across query rows since padding is key-side only.
+	let mut values = vec![0.0_f32; batch * heads * queries * keys];
+	for row in 0..batch * heads * queries {
+		for key in valid..keys {
+			values[row * keys + key] = -1.0e9;
+		}
+	}
+	oa::Matrix::new_from_f32([batch * heads * queries, keys], &values)
+}
+
+test_vk!(
+	masked_forward_is_invariant_to_padding_token_content,
+	runtime,
+	{
+		// The decisive padding-mask oracle: positions beyond the valid length
+		// are invisible, so changing their token content cannot alter any
+		// output. Without masks the same change must alter the output — the
+		// control proves the masks actually engage.
+		let model =
+			oa::ml::nn::EncoderDecoder::new_with_seed(11, 13, 6, 5, 8, 16, 1, 2, 1.0e-5, 0x4d41_534b)?;
+		let valid_source = 4_usize;
+		let valid_target = 3_usize;
+		let source_mask = key_padding_mask(1, 2, 6, 6, valid_source)?;
+		let cross_mask = key_padding_mask(1, 2, 5, 6, valid_source)?;
+		let target = oa::Matrix::new_from_slice([1, 5], &[1_u32, 2, 3, 0, 0])?;
+		let _ = valid_target;
+
+		let source_a = oa::Matrix::new_from_slice([1, 6], &[1_u32, 2, 3, 4, 0, 0])?;
+		let source_b = oa::Matrix::new_from_slice([1, 6], &[1_u32, 2, 3, 4, 7, 9])?;
+		let logits_a = model
+			.forward_masked(&source_a, &target, &source_mask, &cross_mask)?
+			.read_f32()?;
+		let logits_b = model
+			.forward_masked(&source_b, &target, &source_mask, &cross_mask)?
+			.read_f32()?;
+		assert_eq!(logits_a.len(), logits_b.len());
+		for (index, (a, b)) in logits_a.iter().zip(logits_b.iter()).enumerate() {
+			assert!(
+				(a - b).abs() <= 1.0e-5,
+				"masked logit {index} moved with padding content: {a} vs {b}"
+			);
+		}
+
+		// Control: unmasked forward must be sensitive to the same change.
+		let plain_a = model.forward(&source_a, &target)?.read_f32()?;
+		let plain_b = model.forward(&source_b, &target)?.read_f32()?;
+		let moved = plain_a
+			.iter()
+			.zip(plain_b.iter())
+			.filter(|(a, b)| (*a - *b).abs() > 1.0e-5)
+			.count();
+		assert!(
+			moved > 0,
+			"unmasked forward ignored padding content; the control cannot prove masks engage"
+		);
+		Ok(())
+	}
+);
+
+test_vk!(masked_forward_still_flows_encoder_gradients, runtime, {
+	// Masking must not sever the adjoint path: cross-attention still carries
+	// loss into encoder parameters through the masked route.
+	let model =
+		oa::ml::nn::EncoderDecoder::new_with_seed(7, 9, 4, 3, 8, 16, 1, 1, 1.0e-5, 0x4744_4144)?;
+	let source = oa::Matrix::new_from_slice([1, 4], &[1_u32, 2, 3, 0])?;
+	let target = oa::Matrix::new_from_slice([1, 3], &[1_u32, 2, 0])?;
+	let labels = oa::Matrix::new_from_slice([3], &[2_u32, 3, 1])?;
+	let source_mask = key_padding_mask(1, 1, 4, 4, 3)?;
+	let cross_mask = key_padding_mask(1, 1, 3, 4, 3)?;
+	let tape = oa::ml::GradientTape::new();
+	let logits = model.forward_masked(&source, &target, &source_mask, &cross_mask)?;
+	let loss = oa::ml::loss::cross_entropy(&logits, &labels)?;
+	tape.backward(&loss)?;
+	for parameter in model.all_named_parameters()? {
+		if !parameter.path().starts_with("src_") && !parameter.path().starts_with("encoder_0") {
+			continue;
+		}
+		let gradient = parameter
+			.parameter()
+			.gradient()
+			.expect("masked encoder-side parameter gradient is missing");
+		assert!(
+			gradient.read_f32()?.iter().any(|value| *value != 0.0),
+			"{} received an all-zero gradient through the masked route",
+			parameter.path(),
+		);
+	}
+	Ok(())
+});

@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "oa-python"
-version = "0.18.0"
+version = "0.19.9"
 dependencies = [
  "oarust",
  "pyo3",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "oarust"
-version = "0.18.0"
+version = "0.19.9"
 dependencies = [
  "anyhow",
  "bitflags",

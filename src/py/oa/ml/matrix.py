@@ -13,6 +13,7 @@ from .._native import (
 	ml_softplus as softplus,
 	ml_swiglu as swiglu,
 	ml_tanh as tanh,
+	ml_training_accumulate as training_accumulate,
 )
 
 __all__ = [
@@ -28,4 +29,5 @@ __all__ = [
 	"softplus",
 	"swiglu",
 	"tanh",
+	"training_accumulate",
 ]

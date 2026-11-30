@@ -13,12 +13,12 @@ use crate::{
 // The `forward` method is never called by `save_checkpoint` or `load_checkpoint`;
 // it exists only to satisfy the trait bound.
 
-struct ParamListModule {
+pub(crate) struct ParamListModule {
 	registry: ml::ModuleRegistry,
 }
 
 impl ParamListModule {
-	fn from_params(params: Vec<ml::Parameter>) -> OaResult<Self> {
+	pub(crate) fn from_params(params: Vec<ml::Parameter>) -> OaResult<Self> {
 		let mut registry = ml::ModuleRegistry::new();
 		for (i, param) in params.into_iter().enumerate() {
 			registry.register_parameter(format!("p{i}"), param)?;

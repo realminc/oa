@@ -386,7 +386,7 @@ class NnGenerationTests(unittest.TestCase):
 		self.assertIn(".checked_mul(*dimension)", utility)
 		self.assertIn("Self::new(1, -1)", utility)
 		self.assertIn("!self.is_training() || self.probability == 0.0", dropout)
-		self.assertIn("matrix::dropout(input, self.probability, self.seed)", dropout)
+		self.assertIn("matrix::dropout(input, self.probability, self.seed.wrapping_add(draw))", dropout)
 		for text in outputs.values():
 			self.assertNotIn("BufferBinding", text)
 			self.assertNotIn(".submit(", text)
@@ -607,13 +607,13 @@ class NnGenerationTests(unittest.TestCase):
 		self.assertIn("self.weight.snapshot()", text)
 		self.assertIn("self.bias.snapshot()", text)
 		self.assertIn("let training = self.is_training();", text)
-		training = text[text.index("let (output, mean, variance) = if training"):text.index("} else {")]
-		inference = text[text.index("} else {"):text.index("autograd::record_batch_norm_2d(")]
+		forward = text[text.index("let (output, mean, variance) = if training"):text.index("autograd::record_batch_norm_2d(")]
+		training, _, inference = forward.partition("} else {")
 		self.assertIn("matrix::batch_norm_2d_forward(", training)
 		self.assertIn("matrix::batch_norm_2d_running_update(", training)
-		self.assertEqual(training.count(".replace_data("), 2)
+		self.assertNotIn(".replace_data(", forward)
 		self.assertIn("matrix::batch_norm_2d_with_stats_forward(", inference)
-		self.assertNotIn(".replace_data(", inference)
+		self.assertIn("autograd::recording_active()", inference)
 		self.assertEqual(text.count("autograd::record_batch_norm_2d("), 1)
 		self.assertIn("weight_requires_grad.then(|| (self.weight.clone(), weight_version))", text)
 		self.assertIn("bias_requires_grad.then(|| (self.bias.clone(), bias_version))", text)
@@ -717,7 +717,7 @@ class NnGenerationTests(unittest.TestCase):
 			self.assertIn(guard, text)
 		self.assertIn("self.forward_standard(input, Some(additive_mask), false)", text)
 		self.assertIn("if self.is_training() && self.dropout_probability > 0.0", text)
-		self.assertIn("core_matrix::dropout(&probability, self.dropout_probability, self.dropout_seed)", text)
+		self.assertIn("self.dropout_seed.wrapping_add(draw)", text)
 		self.assertIn("mask.batch == batch\n\t\t\t\t&& mask.sequence_length == sequence_length\n\t\t\t\t&& mask.key_length == key_length\n\t\t\t\t&& mask.causal == causal", text)
 		self.assertIn("self.mask_cache.borrow_mut().clear()", text)
 		self.assertIn("flash_attention_causal(&query, &key, &value, scale)", text)

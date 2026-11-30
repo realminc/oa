@@ -5,7 +5,7 @@
 // matrix_reduce_sha256=12a02e351479af1f60fb6c783c17c0a4834cbc5f513691df32e782777ded56bc
 // matrix_rng_sha256=bc63df2993dd5d9a09ae6d6f482a8fdf1f8dec4740a79dc6a3c475fe3de1da91
 // matrix_index_sha256=3af2a22d5d958bba3246d8ade8e5cafb8f51de44d1c36155cc41e324fbea3fdb
-// ml_training_sha256=20f0b7622ce0326b4b010c6d411597a366e94542d525aeb5bae5ad5ba57a0983
+// ml_training_sha256=bad1f7c938506c9eb176aaee1ce523901dcfbfa0bb4dc36587592ef527289b43
 // audio_sha256=0acacb625934738cbac7eca8170ac18c3fb7f7dc2fb4b57552bf03ab04585d3b
 // cryptography_hash_sha256=346a7ffb863b1e9905cd924bf5b52ea0b452e06f9c1a0918d8d76e8ff4df2dc3
 // image_sha256=850fff7da094fda90deb1885822908eb59de961a0e67423335fc6de4de68b058
@@ -21914,7 +21914,9 @@ impl KernelId {
 			Self::MlAdaptiveMaxPool1dBackwardF32 => KernelEffects::UNKNOWN,
 			Self::MlBatchNorm2dF32 => KernelEffects::UNKNOWN,
 			Self::MlBatchNorm2dWithStatsF32 => KernelEffects::UNKNOWN,
-			Self::MlBatchNorm2dRunningUpdateF32 => KernelEffects::UNKNOWN,
+			Self::MlBatchNorm2dRunningUpdateF32 => {
+				KernelEffects::UNKNOWN.union(KernelEffects::STATE_MUTATION)
+			}
 			Self::MlBatchNorm2dBackwardF32 => KernelEffects::UNKNOWN,
 			Self::MlBatchNorm2dInputBackwardF32 => KernelEffects::UNKNOWN,
 			Self::MlUpsample2dNearestF32 => KernelEffects::UNKNOWN,

@@ -431,24 +431,29 @@ pub trait Module {
 /// Bounded evaluation mode that restores the complete module tree on drop.
 #[must_use]
 pub struct ScopedEval<'a> {
-	registry: &'a ModuleRegistry,
-	was_training: bool,
+	modes: Vec<(&'a Cell<bool>, bool)>,
 }
 
 impl<'a> ScopedEval<'a> {
 	fn new(registry: &'a ModuleRegistry) -> Self {
-		let was_training = registry.training.get();
-		set_training(registry, false);
-		Self {
-			registry,
-			was_training,
-		}
+		let mut modes = Vec::new();
+		save_eval_modes(registry, &mut modes);
+		Self { modes }
 	}
 }
 
 impl Drop for ScopedEval<'_> {
 	fn drop(&mut self) {
-		set_training(self.registry, self.was_training);
+		for (mode, previous) in self.modes.iter().rev() {
+			mode.set(*previous);
+		}
+	}
+}
+
+fn save_eval_modes<'a>(registry: &'a ModuleRegistry, modes: &mut Vec<(&'a Cell<bool>, bool)>) {
+	modes.push((&registry.training, registry.training.replace(false)));
+	for child in &registry.children {
+		save_eval_modes(child.module.registry(), modes);
 	}
 }
 
@@ -564,13 +569,6 @@ fn register_tree_node(
 	}
 	modules.push(identity);
 	Ok(())
-}
-
-fn set_training(registry: &ModuleRegistry, training: bool) {
-	registry.training.set(training);
-	for child in &registry.children {
-		set_training(child.module.registry(), training);
-	}
 }
 
 fn join_path(prefix: &str, name: &str) -> String {

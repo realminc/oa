@@ -16,7 +16,7 @@ fn linear(
 }
 
 test_vk!(sac_trainer_runs_donor_actor_twin_critic_update, runtime, {
-	let mut replay = ReplayBuffer::new(
+	let replay = ReplayBuffer::new(
 		&runtime,
 		ReplayConfig {
 			capacity: 8,
@@ -59,7 +59,7 @@ test_vk!(sac_trainer_runs_donor_actor_twin_critic_update, runtime, {
 		&mut critic_optimizer,
 		&replay,
 		SacTrainerConfig {
-			updates: 1,
+			updates: 3,
 			batch_size: 4,
 			action_dimensions: 1,
 			target_update_interval: 1,
@@ -81,11 +81,15 @@ test_vk!(sac_trainer_runs_donor_actor_twin_critic_update, runtime, {
 	assert!(!target1_weight.requires_grad());
 	assert!(!target2_weight.requires_grad());
 
-	assert!(trainer.update()?);
+	for step in 0..3 {
+		let result = trainer.update()?;
+		eprintln!("update {step}: {result}");
+		assert!(result, "update {step} returned false");
+	}
 	assert!(trainer.is_done());
 	assert!(!trainer.update()?);
 	let metrics = trainer.metrics();
-	assert_eq!(metrics.update, 1);
+	assert_eq!(metrics.update, 3);
 	assert!(metrics.actor_loss.is_finite());
 	assert!(metrics.critic_loss.is_finite());
 	assert_eq!(
@@ -97,10 +101,10 @@ test_vk!(sac_trainer_runs_donor_actor_twin_critic_update, runtime, {
 		critic2_weight.data().read_f32()?
 	);
 	let (critic_summary, actor_summary) = trainer.finish()?;
-	assert_eq!(critic_summary.step_count(), 1);
-	assert_eq!(actor_summary.step_count(), 1);
-	assert_eq!(actor_optimizer.step_count(), 1);
-	assert_eq!(critic_optimizer.step_count(), 1);
+	assert_eq!(critic_summary.step_count(), 3);
+	assert_eq!(actor_summary.step_count(), 3);
+	assert_eq!(actor_optimizer.step_count(), 3);
+	assert_eq!(critic_optimizer.step_count(), 3);
 	Ok(())
 });
 

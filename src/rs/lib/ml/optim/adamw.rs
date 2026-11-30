@@ -640,8 +640,20 @@ pub struct AdamW {
 	pub(super) epsilon: f32,
 	pub(super) weight_decay: f32,
 	pub(super) step: u32,
+	applied_step: Option<u32>,
 	pub(super) graph_state: Option<Matrix>,
 	pub(super) gate: Option<Matrix>,
+	/// Group index per parameter, parallel to `parameters`; empty when the
+	/// optimizer was constructed uniformly.
+	pub(super) param_group: Vec<usize>,
+	pub(super) groups: Vec<AdamWGroupMeta>,
+}
+
+/// Construction-time treatment of one named parameter group.
+pub(super) struct AdamWGroupMeta {
+	pub(super) lr_scale: f32,
+	pub(super) weight_decay: Option<f32>,
+	pub(super) frozen: bool,
 }
 
 impl AdamW {
@@ -746,9 +758,109 @@ impl AdamW {
 			epsilon,
 			weight_decay,
 			step: 0,
+			applied_step: None,
 			graph_state: None,
 			gate: None,
+			param_group: Vec::new(),
+			groups: Vec::new(),
 		})
+	}
+
+	/// Bind AdamW over named parameter groups with differential treatment.
+	///
+	/// Group membership must be disjoint; the concatenated membership is the
+	/// optimizer's parameter set. `lr_scale` multiplies the base learning
+	/// rate per group, `weight_decay` replaces the optimizer default per
+	/// group (`Some(0.0)` excludes members from decay), and frozen groups
+	/// skip value and moment updates entirely. Non-uniform groups are an
+	/// eager execution contract: captured step recording rejects them
+	/// clearly rather than baking uniform scalars over differential groups.
+	///
+	/// # Errors
+	///
+	/// Returns the construction errors of [`Self::new_with_hyperparameters`]
+	/// plus overlapping membership, empty groups, and non-finite or negative
+	/// group scales.
+	pub fn new_with_groups(
+		groups: Vec<crate::ml::optim::ParameterGroup>,
+		learning_rate: f32,
+		beta1: f32,
+		beta2: f32,
+		epsilon: f32,
+		weight_decay: f32,
+	) -> Result<Self> {
+		if groups.is_empty() {
+			return Err(Error::invalid_argument(
+				"AdamW requires at least one parameter group",
+			));
+		}
+		let mut parameters = Vec::new();
+		let mut param_group = Vec::new();
+		let mut metas = Vec::new();
+		for (group_index, group) in groups.into_iter().enumerate() {
+			if group.parameters.is_empty() {
+				return Err(Error::invalid_argument(format!(
+					"AdamW group '{}' must not be empty",
+					group.name
+				)));
+			}
+			if !group.lr_scale.is_finite() || group.lr_scale < 0.0 {
+				return Err(Error::invalid_argument(format!(
+					"AdamW group '{}' learning-rate scale must be finite and non-negative",
+					group.name
+				)));
+			}
+			if let Some(decay) = group.weight_decay
+				&& (!decay.is_finite() || decay < 0.0)
+			{
+				return Err(Error::invalid_argument(format!(
+					"AdamW group '{}' weight decay must be finite and non-negative",
+					group.name
+				)));
+			}
+			for parameter in group.parameters {
+				parameters.push(parameter);
+				param_group.push(group_index);
+			}
+			metas.push(AdamWGroupMeta {
+				lr_scale: group.lr_scale,
+				weight_decay: group.weight_decay,
+				frozen: group.frozen,
+			});
+		}
+		let mut optimizer = Self::new_with_hyperparameters(
+			parameters,
+			learning_rate,
+			beta1,
+			beta2,
+			epsilon,
+			weight_decay,
+		)?;
+		optimizer.param_group = param_group;
+		optimizer.groups = metas;
+		Ok(optimizer)
+	}
+
+	/// Effective per-group scalars for one update step.
+	pub(super) fn group_scalars(&self, step: u32, group: usize) -> AdamWScalars {
+		let meta = &self.groups[group];
+		AdamWScalars {
+			step,
+			learning_rate: self.learning_rate * meta.lr_scale,
+			beta1: self.beta1,
+			beta2: self.beta2,
+			epsilon: self.epsilon,
+			weight_decay: meta.weight_decay.unwrap_or(self.weight_decay),
+		}
+	}
+
+	/// Whether any group diverges from uniform optimizer treatment.
+	pub(super) fn has_nonuniform_groups(&self) -> bool {
+		!self.groups.is_empty()
+			&& self
+				.groups
+				.iter()
+				.any(|meta| meta.lr_scale != 1.0 || meta.weight_decay.is_some() || meta.frozen)
 	}
 
 	/// Discard every currently accumulated parameter gradient.
@@ -769,20 +881,24 @@ impl AdamW {
 	/// Returns an error when the step counter is exhausted, a gradient contract
 	/// changed, or allocation/runtime recording fails.
 	pub fn step(&mut self) -> Result<()> {
-		let step = self
-			.step
-			.checked_add(1)
-			.ok_or_else(|| Error::resource_exhausted("AdamW step counter exhausted"))?;
 		let capture_active = self.parameters[0]
 			.parameter
 			.data()
 			.runtime()
 			.capture_active();
 		if capture_active {
-			return self.capture_step(step);
+			return self.record_captured_step(self.applied_step.unwrap_or(self.step));
 		}
-		let scalars = AdamWScalars {
-			step,
+		let step = self
+			.step
+			.checked_add(1)
+			.ok_or_else(|| Error::resource_exhausted("AdamW step counter exhausted"))?;
+		let applied_step = self
+			.applied_step_at_boundary()?
+			.checked_add(1)
+			.ok_or_else(|| Error::resource_exhausted("AdamW applied step counter exhausted"))?;
+		let uniform_scalars = AdamWScalars {
+			step: applied_step,
 			learning_rate: self.learning_rate,
 			beta1: self.beta1,
 			beta2: self.beta2,
@@ -792,40 +908,81 @@ impl AdamW {
 		let updates = self
 			.parameters
 			.iter()
-			.filter_map(|state| {
+			.enumerate()
+			.filter(|(index, _state)| {
+				// Frozen groups keep both parameter values and optimizer
+				// moments untouched across updates.
+				!self
+					.param_group
+					.get(*index)
+					.is_some_and(|group| self.groups[*group].frozen)
+			})
+			.filter_map(|(index, state)| {
 				state
 					.parameter
 					.gradient()
-					.map(|gradient| (state, state.parameter.data(), gradient))
+					.map(|gradient| (index, state, state.parameter.data(), gradient))
 			})
 			.collect::<Vec<_>>();
-		let (batches, remainder) = updates.as_chunks::<4>();
-		for batch in batches {
-			let entries = std::array::from_fn(|index| AdamWBatchEntry {
-				parameter: &batch[index].1,
-				gradient: &batch[index].2,
-				first_moment: &batch[index].0.first_moment,
-				second_moment: &batch[index].0.second_moment,
-			});
-			adamw_many4(&entries, scalars)?;
+		// Group-contiguous spans dispatch with their own effective scalars;
+		// construction order keeps membership contiguous, so one pass serves
+		// uniform and grouped optimizers alike.
+		let mut span_start = 0;
+		while span_start < updates.len() {
+			let group = self.param_group.get(updates[span_start].0).copied();
+			let mut span_end = span_start + 1;
+			while span_end < updates.len() && self.param_group.get(updates[span_end].0).copied() == group
+			{
+				span_end += 1;
+			}
+			let scalars = match group {
+				Some(group) => self.group_scalars(applied_step, group),
+				None => uniform_scalars,
+			};
+			let span = &updates[span_start..span_end];
+			let mut batch_start = 0;
+			while batch_start + 4 <= span.len() {
+				let entries = std::array::from_fn(|index| {
+					let (_, state, parameter, gradient) = &span[batch_start + index];
+					AdamWBatchEntry {
+						parameter,
+						gradient,
+						first_moment: &state.first_moment,
+						second_moment: &state.second_moment,
+					}
+				});
+				adamw_many4(&entries, scalars)?;
+				batch_start += 4;
+			}
+			for (_, state, parameter, gradient) in &span[batch_start..] {
+				adamw(
+					parameter,
+					gradient,
+					&state.first_moment,
+					&state.second_moment,
+					scalars,
+				)?;
+			}
+			span_start = span_end;
 		}
-		for (state, parameter, gradient) in remainder {
-			adamw(
-				parameter,
-				gradient,
-				&state.first_moment,
-				&state.second_moment,
-				scalars,
-			)?;
-		}
-		for (state, _, _) in &updates {
+		for (_, state, _, _) in &updates {
 			state.parameter.mark_updated()?;
 		}
 		self.step = step;
+		self.applied_step = (applied_step != step).then_some(applied_step);
+		self.graph_state = None;
 		Ok(())
 	}
 
-	fn capture_step(&mut self, step: u32) -> Result<()> {
+	pub(crate) fn record_captured_step(&mut self, applied_step: u32) -> Result<()> {
+		if self.step == u32::MAX {
+			return Err(Error::resource_exhausted("AdamW step counter exhausted"));
+		}
+		if self.has_nonuniform_groups() {
+			return Err(Error::failed_precondition(
+				"captured AdamW steps do not yet admit non-uniform parameter groups: 				 recorded programs bake uniform scalars — run grouped training eagerly",
+			));
+		}
 		let gradients = self
 			.parameters
 			.iter()
@@ -842,7 +999,7 @@ impl AdamW {
 			&runtime,
 			vec![6],
 			&[
-				step - 1,
+				applied_step,
 				self.learning_rate.to_bits(),
 				self.beta1.to_bits(),
 				self.beta2.to_bits(),
@@ -898,6 +1055,19 @@ impl AdamW {
 		}
 		self.graph_state = Some(state);
 		Ok(())
+	}
+
+	/// Clone the bound parameter handles in construction order.
+	///
+	/// Scaled training loops need the parameter set to unscale gradients
+	/// in-graph; the clones share device state with the optimizer's own.
+	#[must_use]
+	pub fn parameters(&self) -> Vec<crate::ml::Parameter> {
+		self
+			.parameters
+			.iter()
+			.map(|state| state.parameter.clone())
+			.collect()
 	}
 
 	/// Bind a device-resident finite flag gating captured replayed updates.
@@ -956,7 +1126,7 @@ impl AdamW {
 		if let Some(state) = &self.graph_state {
 			state.storage().ensure_ready()?;
 			state.write_values(&[
-				self.step,
+				self.applied_step_at_boundary()?,
 				learning_rate.to_bits(),
 				self.beta1.to_bits(),
 				self.beta2.to_bits(),
@@ -971,6 +1141,17 @@ impl AdamW {
 	/// Return the number of completed logical optimizer steps.
 	pub const fn step_count(&self) -> u32 {
 		self.step
+	}
+
+	// The host counts logical replays. The gated graph counts applied updates
+	// and owns the bias-correction position until the next capture.
+	pub(crate) fn applied_step_at_boundary(&self) -> Result<u32> {
+		if let Some(state) = &self.graph_state
+			&& (self.gate.is_some() || self.applied_step.is_some())
+		{
+			return Ok(state.try_read::<u32>()?[0]);
+		}
+		Ok(self.applied_step.unwrap_or(self.step))
 	}
 
 	pub(crate) fn belongs_to(&self, runtime: &Runtime) -> bool {
@@ -1125,9 +1306,11 @@ impl AdamW {
 	}
 
 	pub(super) fn checkpoint(&self) -> Result<OptimizerCheckpoint> {
+		let applied_step = self.applied_step_at_boundary()?;
 		Ok(OptimizerCheckpoint {
 			kind: "AdamW",
 			step: u64::from(self.step),
+			applied_step: (applied_step != self.step).then_some(u64::from(applied_step)),
 			learning_rate: self.learning_rate,
 			beta1: self.beta1,
 			beta2: self.beta2,
@@ -1156,6 +1339,9 @@ impl AdamW {
 			|| checkpoint.first_state.len() != self.parameters.len()
 			|| checkpoint.second_state.len() != self.parameters.len()
 			|| checkpoint.step > u64::from(u32::MAX)
+			|| checkpoint
+				.applied_step
+				.is_some_and(|applied| applied > checkpoint.step)
 			|| !checkpoint.learning_rate.is_finite()
 			|| checkpoint.learning_rate < 0.0
 			|| !checkpoint.beta1.is_finite()
@@ -1199,12 +1385,14 @@ impl AdamW {
 			state.second_moment = second;
 		}
 		self.step = checkpoint.step as u32;
+		self.applied_step = checkpoint.applied_step.map(|step| step as u32);
 		self.learning_rate = checkpoint.learning_rate;
 		self.beta1 = checkpoint.beta1;
 		self.beta2 = checkpoint.beta2;
 		self.epsilon = checkpoint.epsilon;
 		self.weight_decay = checkpoint.weight_decay;
 		self.graph_state = None;
+		self.gate = None;
 		Ok(())
 	}
 }

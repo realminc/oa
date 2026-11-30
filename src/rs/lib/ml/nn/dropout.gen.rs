@@ -12,6 +12,7 @@ use super::super::{Module, ModuleRegistry};
 pub struct Dropout {
 	probability: f32,
 	seed: u64,
+	draw: core::cell::Cell<u64>,
 	registry: ModuleRegistry,
 }
 
@@ -44,6 +45,7 @@ impl Dropout {
 		Ok(Self {
 			probability,
 			seed,
+			draw: core::cell::Cell::new(0),
 			registry: ModuleRegistry::new(),
 		})
 	}
@@ -62,7 +64,16 @@ impl Dropout {
 		if !self.is_training() || self.probability == 0.0 {
 			return Ok(input.clone());
 		}
-		matrix::dropout(input, self.probability, self.seed)
+		// Eager execution derives a fresh effective seed per training forward
+		// so mask positions stream across steps instead of repeating one
+		// static pattern, while a fixed construction seed keeps the whole
+		// draw sequence reproducible across runs. The tape records the
+		// effective seed, so backward regenerates the matching mask. Captured
+		// programs are unaffected: the replay kernel advances its own device
+		// counter and the recorded seed only anchors the stream.
+		let draw = self.draw.get();
+		self.draw.set(draw + 1);
+		matrix::dropout(input, self.probability, self.seed.wrapping_add(draw))
 	}
 }
 

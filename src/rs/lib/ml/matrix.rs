@@ -33,7 +33,8 @@ mod training;
 #[path = "matrix/upsample.gen.rs"]
 mod upsample;
 mod vq;
-pub(in crate::ml) use training::{sample_categorical_cursor, training_accumulate};
+pub(in crate::ml) use training::sample_categorical_cursor;
+pub use training::training_accumulate;
 
 pub use super::types::{
 	BatchNorm2dResult, Mamba3PreprocessConfig, Mamba3PreprocessResult, MaxPool2dResult, SsmConfig,

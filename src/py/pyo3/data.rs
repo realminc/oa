@@ -365,6 +365,77 @@ fn shuffle(indices: Vec<i64>, seed: u64) -> PyResult<Vec<i64>> {
 	Ok(indices)
 }
 
+/// Reusable dense classification loader with native epoch shuffling.
+#[pyclass(name = "DataLoader", unsendable)]
+pub(crate) struct PythonDataLoader {
+	pub(crate) inner: oa::data::DataLoader<'static>,
+}
+
+#[pymethods]
+impl PythonDataLoader {
+	/// Build a loader yielding (inputs, U32 class indices).
+	#[staticmethod]
+	#[pyo3(signature = (inputs, labels, *, batch_size=32, shuffle=false, seed=0, drop_last=false, start=None, runtime=None))]
+	#[allow(clippy::too_many_arguments)]
+	fn classification(
+		inputs: &PythonMatrix,
+		labels: Vec<u32>,
+		batch_size: i32,
+		shuffle: bool,
+		seed: u64,
+		drop_last: bool,
+		start: Option<usize>,
+		runtime: Option<&PythonRuntime>,
+	) -> PyResult<Self> {
+		let runtime = PythonRuntime::resolve(runtime)?;
+		let config = oa::data::DataLoaderConfig {
+			batch_size,
+			shuffle,
+			seed,
+			drop_last,
+		};
+		match start {
+			Some(start) => oa::data::DataLoader::classification_subset(
+				&runtime,
+				inputs.inner.clone(),
+				start,
+				labels,
+				config,
+			),
+			None => oa::data::DataLoader::classification(&runtime, inputs.inner.clone(), labels, config),
+		}
+		.map(|inner| Self { inner })
+		.map_err(python_error)
+	}
+
+	fn __len__(&self) -> usize {
+		self.inner.num_batches() as usize
+	}
+
+	#[pyo3(signature = (epoch=0))]
+	fn reset_epoch(&mut self, epoch: u64) -> PyResult<()> {
+		self.inner.reset_epoch(epoch).map_err(python_error)
+	}
+
+	fn current_batch(&self) -> i64 {
+		self.inner.current_batch()
+	}
+
+	fn seek(&mut self, epoch: u64, cursor: i64) -> PyResult<()> {
+		self.inner.seek(epoch, cursor).map_err(python_error)
+	}
+
+	fn next_batch(&mut self) -> PyResult<Option<(PythonMatrix, Option<PythonMatrix>)>> {
+		self
+			.inner
+			.next_batch()
+			.map(|batch| {
+				batch.map(|batch| (PythonMatrix::wrap(batch.x), batch.y.map(PythonMatrix::wrap)))
+			})
+			.map_err(python_error)
+	}
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	module.add_function(wrap_pyfunction!(shuffle, module)?)?;
 	module.add_class::<PythonDataFrame>()?;
@@ -373,5 +444,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	module.add_class::<PythonOhlcvWindows>()?;
 	module.add_class::<PythonOhlcvDataset>()?;
 	module.add_class::<PythonMatrixDataset>()?;
+	module.add_class::<PythonDataLoader>()?;
 	Ok(())
 }

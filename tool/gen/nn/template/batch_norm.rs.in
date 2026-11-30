@@ -53,17 +53,19 @@ impl {{name}} {
 		let bias = Matrix::new_from_f32_on(runtime, [num_features], &vec![0.0; num_features])?;
 		let running_mean = Matrix::new_from_f32_on(runtime, [num_features], &vec![0.0; num_features])?;
 		let running_variance = Matrix::new_from_f32_on(runtime, [num_features], &vec![1.0; num_features])?;
-		Self::new_from_matrices(
+		Self::new_from_state(
 			weight,
 			bias,
 			running_mean,
 			running_variance,
 			epsilon,
 			momentum,
+			false,
 		)
 	}
 
 	/// Construct {{name}} from exact affine parameters and running state.
+	/// Records copies of the supplied statistics into module-owned buffers.
 	///
 	/// # Errors
 	///
@@ -76,6 +78,18 @@ impl {{name}} {
 		running_variance: Matrix,
 		epsilon: f32,
 		momentum: f32,
+	) -> Result<Self> {
+		Self::new_from_state(weight, bias, running_mean, running_variance, epsilon, momentum, true)
+	}
+
+	fn new_from_state(
+		weight: Matrix,
+		bias: Matrix,
+		running_mean: Matrix,
+		running_variance: Matrix,
+		epsilon: f32,
+		momentum: f32,
+		copy_running_state: bool,
 	) -> Result<Self> {
 		let [num_features] = weight.shape() else {
 			return Err(Error::invalid_argument(
@@ -111,6 +125,11 @@ impl {{name}} {
 		let num_features = *num_features;
 		let weight = Parameter::new("{{weight_name}}", weight)?;
 		let bias = Parameter::new("{{bias_name}}", bias)?;
+		let (running_mean, running_variance) = if copy_running_state {
+			(running_mean.copy()?, running_variance.copy()?)
+		} else {
+			(running_mean, running_variance)
+		};
 		let mut registry = ModuleRegistry::new();
 		registry.register_parameter("{{weight_name}}", weight.clone())?;
 		registry.register_parameter("{{bias_name}}", bias.clone())?;
@@ -136,7 +155,7 @@ impl {{name}} {
 
 	/// Normalize one NCHW Matrix according to the module's current mode.
 	///
-	/// Training computes batch statistics and functionally advances both running
+	/// Training computes batch statistics and advances both persistent running
 	/// buffers. Evaluation reads the current running statistics without changing
 	/// them. This records GPU work but does not submit or wait.
 	///
@@ -151,19 +170,23 @@ impl {{name}} {
 			let result = {{operation}}(input, &weight_value, &bias_value, self.epsilon)?;
 			let running_mean = self.running_mean.data();
 			let running_variance = self.running_variance.data();
-			let (updated_mean, updated_variance) = {{running_update_operation}}(
+			{{running_update_operation}}(
 				&running_mean,
 				&running_variance,
 				&result.mean,
 				&result.variance,
 				self.momentum,
 			)?;
-			self.running_mean.replace_data(updated_mean)?;
-			self.running_variance.replace_data(updated_variance)?;
 			(result.output, result.mean, result.variance)
 		} else {
 			let mean = self.running_mean.data();
 			let variance = self.running_variance.data();
+			// A later training forward may advance the live state before backward.
+			let (mean, variance) = if autograd::recording_active() {
+				(mean.copy()?, variance.copy()?)
+			} else {
+				(mean, variance)
+			};
 			let output = {{inference_operation}}(
 				input,
 				&mean,
@@ -214,12 +237,12 @@ impl {{name}} {
 		self.bias.clone()
 	}
 
-	/// Return a handle to the current running channel mean.
+	/// Return the running channel mean buffer, updated in place during training.
 	pub fn running_mean(&self) -> Matrix {
 		self.running_mean.data()
 	}
 
-	/// Return a handle to the current running channel variance.
+	/// Return the running channel variance buffer, updated in place during training.
 	pub fn running_variance(&self) -> Matrix {
 		self.running_variance.data()
 	}

@@ -55,6 +55,19 @@ pub trait Dataset {
 		Ok(Sample::new(self.get_item(index)?))
 	}
 
+	/// Retrieve and collate the given sample indices in order.
+	///
+	/// # Errors
+	///
+	/// Returns sample or collation errors.
+	fn get_batch(&self, indices: &[i64]) -> Result<Batch> {
+		let samples = indices
+			.iter()
+			.map(|&index| self.get_sample(index))
+			.collect::<Result<Vec<_>>>()?;
+		collate(&samples)
+	}
+
 	/// Retrieve one input `Matrix` by index.
 	fn get_item(&self, index: i64) -> Result<Matrix>;
 
@@ -238,10 +251,141 @@ impl Batch {
 ///
 /// Corresponds to `oa::DataLoader`.
 pub struct DataLoader<'ds> {
-	dataset: &'ds dyn Dataset,
+	dataset: DatasetSource<'ds>,
 	config: DataLoaderConfig,
 	indices: Vec<i64>,
 	current_batch: i64,
+}
+
+enum DatasetSource<'ds> {
+	Borrowed(&'ds dyn Dataset),
+	Owned(Box<dyn Dataset + 'ds>),
+}
+
+impl DatasetSource<'_> {
+	fn get(&self) -> &dyn Dataset {
+		match self {
+			Self::Borrowed(dataset) => *dataset,
+			Self::Owned(dataset) => dataset.as_ref(),
+		}
+	}
+}
+
+struct ClassificationDataset {
+	runtime: Runtime,
+	input: Matrix,
+	rows: Matrix,
+	start: usize,
+	labels: Vec<u32>,
+}
+
+impl Dataset for ClassificationDataset {
+	fn len(&self) -> i64 {
+		self.labels.len() as i64
+	}
+
+	fn get_item(&self, index: i64) -> Result<Matrix> {
+		let batch = self.get_batch(&[index])?;
+		batch.x.squeeze(0)
+	}
+
+	fn get_sample(&self, index: i64) -> Result<Sample> {
+		let batch = self.get_batch(&[index])?;
+		Ok(Sample {
+			x: batch.x.squeeze(0)?,
+			y: batch.y,
+		})
+	}
+
+	fn get_batch(&self, indices: &[i64]) -> Result<Batch> {
+		let mut rows = Vec::with_capacity(indices.len());
+		let mut labels = Vec::with_capacity(indices.len());
+		for &index in indices {
+			let row = u32::try_from(index)
+				.map_err(|_| Error::out_of_range("classification batch index is invalid"))?;
+			let label = self
+				.labels
+				.get(row as usize)
+				.ok_or_else(|| Error::out_of_range("classification batch index is outside the dataset"))?;
+			rows.push(row + self.start as u32);
+			labels.push(*label);
+		}
+		let shape = [rows.len()];
+		let indices = Matrix::new_from_slice_on(&self.runtime, shape, &rows)?;
+		let y = Matrix::new_from_slice_on(&self.runtime, shape, &labels)?;
+		let mut batch_shape = self.input.shape().to_vec();
+		batch_shape[0] = rows.len();
+		let x = self.rows.gather(&indices)?.reshape(batch_shape)?;
+		Ok(Batch { x, y: Some(y) })
+	}
+}
+
+impl DataLoader<'static> {
+	/// Batch dense FP32 inputs and host class indices with one device row gather.
+	///
+	/// The input is `[N, ...]`. Each output target is a U32 vector with one
+	/// class index per sample. Shuffle, epoch seeds and partial batches follow
+	/// the ordinary loader configuration.
+	///
+	/// # Errors
+	///
+	/// Returns an error for invalid shape, count, runtime ownership or loader configuration.
+	pub fn classification(
+		runtime: &Runtime,
+		input: Matrix,
+		labels: Vec<u32>,
+		config: DataLoaderConfig,
+	) -> Result<Self> {
+		if input.shape().first() != Some(&labels.len()) {
+			return Err(Error::invalid_argument(
+				"classification inputs and labels must have the same sample count",
+			));
+		}
+		Self::classification_subset(runtime, input, 0, labels, config)
+	}
+
+	/// Batch a contiguous subset of a shared dense input without copying the split.
+	///
+	/// Labels correspond to the rows beginning at `start`. Shuffle and epoch
+	/// reset apply to those rows only.
+	///
+	/// # Errors
+	///
+	/// Returns an error for invalid shape, range, runtime ownership, or loader configuration.
+	pub fn classification_subset(
+		runtime: &Runtime,
+		input: Matrix,
+		start: usize,
+		labels: Vec<u32>,
+		config: DataLoaderConfig,
+	) -> Result<Self> {
+		let count = input.shape().first().copied().unwrap_or(0);
+		if labels.is_empty()
+			|| count > u32::MAX as usize
+			|| start
+				.checked_add(labels.len())
+				.is_none_or(|end| end > count)
+			|| input.dtype() != crate::DType::F32
+			|| !runtime.owns_matrix(&input)
+			|| input.num_elements() == 0
+		{
+			return Err(Error::invalid_argument(
+				"classification loader requires a nonempty range with matching labels and FP32 inputs on the selected runtime",
+			));
+		}
+
+		let rows = input.reshape([count, input.num_elements() / count])?;
+		Self::from_source(
+			DatasetSource::Owned(Box::new(ClassificationDataset {
+				runtime: runtime.clone(),
+				input,
+				rows,
+				start,
+				labels,
+			})),
+			config,
+		)
+	}
 }
 
 impl<'ds> DataLoader<'ds> {
@@ -252,6 +396,10 @@ impl<'ds> DataLoader<'ds> {
 	/// Returns an error for a non-positive batch size, a negative dataset length,
 	/// index allocation failure, or an unavailable clock for seed zero.
 	pub fn new(dataset: &'ds dyn Dataset, config: DataLoaderConfig) -> Result<Self> {
+		Self::from_source(DatasetSource::Borrowed(dataset), config)
+	}
+
+	fn from_source(dataset: DatasetSource<'ds>, config: DataLoaderConfig) -> Result<Self> {
 		if config.batch_size <= 0 {
 			return Err(Error::invalid_argument(
 				"data loader batch size must be positive",
@@ -280,11 +428,10 @@ impl<'ds> DataLoader<'ds> {
 		// The cursor is below num_batches, so start is inside the allocated index list.
 		let start = self.current_batch as usize * self.config.batch_size as usize;
 		let count = (self.config.batch_size as usize).min(self.indices.len() - start);
-		let samples = self.indices[start..start + count]
-			.iter()
-			.map(|&index| self.dataset.get_sample(index))
-			.collect::<Result<Vec<_>>>()?;
-		let batch = collate(&samples)?;
+		let batch = self
+			.dataset
+			.get()
+			.get_batch(&self.indices[start..start + count])?;
 		self.current_batch += 1;
 		Ok(Some(batch))
 	}
@@ -298,7 +445,7 @@ impl<'ds> DataLoader<'ds> {
 	/// Returns the index-building errors described by [`Self::new`]. A failed
 	/// reset leaves the existing order and cursor unchanged.
 	pub fn reset(&mut self) -> Result<()> {
-		let mut indices = make_indices(checked_len(self.dataset)?)?;
+		let mut indices = make_indices(checked_len(self.dataset.get())?)?;
 		if self.config.shuffle {
 			shuffle(&mut indices, self.config.seed)?;
 		}
@@ -317,7 +464,7 @@ impl<'ds> DataLoader<'ds> {
 	/// Returns the index-building errors described by [`Self::new`]. A failed
 	/// reset leaves the existing order and cursor unchanged.
 	pub fn reset_epoch(&mut self, epoch: u64) -> Result<()> {
-		let mut indices = make_indices(checked_len(self.dataset)?)?;
+		let mut indices = make_indices(checked_len(self.dataset.get())?)?;
 		if self.config.shuffle {
 			shuffle(&mut indices, self.config.seed.wrapping_add(epoch))?;
 		}
@@ -336,6 +483,36 @@ impl<'ds> DataLoader<'ds> {
 	/// Index of the next batch that will be returned.
 	pub fn current_batch(&self) -> i64 {
 		self.current_batch
+	}
+
+	/// Restore a recorded loader position: rebuild the deterministic shuffle
+	/// order for `epoch` exactly as [`Self::reset_epoch`] would, then place the
+	/// batch cursor at `cursor`. Together with the configured seed this
+	/// reproduces the exact sample sequence a checkpointed run would have
+	/// consumed next, which is the loader half of exact training resume.
+	/// `cursor` may equal the epoch's batch count, denoting an exhausted epoch.
+	///
+	/// # Errors
+	///
+	/// Returns the index-building errors described by [`Self::new`], or an
+	/// invalid-argument error when `cursor` exceeds the epoch's batch count.
+	/// A failed seek leaves the existing order and cursor unchanged.
+	pub fn seek(&mut self, epoch: u64, cursor: i64) -> Result<()> {
+		let mut indices = make_indices(checked_len(self.dataset.get())?)?;
+		if self.config.shuffle {
+			shuffle(&mut indices, self.config.seed.wrapping_add(epoch))?;
+		}
+		let n = indices.len() as i64;
+		let b = i64::from(self.config.batch_size);
+		let num_batches = n / b + i64::from(!self.config.drop_last && n % b != 0);
+		if cursor < 0 || cursor > num_batches {
+			return Err(Error::invalid_argument(
+				"data loader seek cursor outside the epoch",
+			));
+		}
+		self.indices = indices;
+		self.current_batch = cursor;
+		Ok(())
 	}
 }
 

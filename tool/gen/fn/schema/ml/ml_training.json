@@ -11763,10 +11763,13 @@
 					"read_inputs",
 					"write_outputs"
 				],
-				"mutated_inputs": [],
+				"mutated_inputs": [
+					0,
+					1
+				],
 				"output_alias_inputs": [
-					-1,
-					-1
+					0,
+					1
 				],
 				"lowering": "compute_dispatch"
 			},

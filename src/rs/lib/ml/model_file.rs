@@ -14,7 +14,8 @@ use std::{
 
 use crate::{DType, Error, Result};
 
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
+const LEGACY_WRITE_VERSION: u32 = 3;
 const MIN_VERSION: u32 = 1;
 const MAGIC: u32 = 0x004d_414f;
 const PAGE_SIZE: usize = 4096;
@@ -294,6 +295,7 @@ pub(crate) struct Optimizer {
 	pub(crate) epsilon: f32,
 	pub(crate) weight_decay: f32,
 	pub(crate) step: i64,
+	pub(crate) applied_step: Option<u64>,
 	pub(crate) first_moment: Vec<f32>,
 	pub(crate) second_moment: Vec<f32>,
 }
@@ -399,7 +401,16 @@ impl ModelFile {
 
 		let total_size =
 			u64::try_from(offset).map_err(|_| Error::resource_exhausted(".oam file size exceeds u64"))?;
-		let mut header = encode_file_header(payloads.len(), total_size, 0)?;
+		let version = if self
+			.optimizer
+			.as_ref()
+			.is_some_and(|optimizer| optimizer.applied_step.is_some())
+		{
+			VERSION
+		} else {
+			LEGACY_WRITE_VERSION
+		};
+		let mut header = encode_file_header(version, payloads.len(), total_size, 0)?;
 		let section_table = encode_section_table(&sections);
 		let mut manifest = header.clone();
 		manifest.extend_from_slice(&section_table);
@@ -556,8 +567,16 @@ impl ModelFile {
 		let optimizer = sections
 			.iter()
 			.find(|section| section.kind == SectionKind::Optimizer)
-			.map(|_| decode_optimizer(payload(SectionKind::Optimizer).expect("located section")))
+			.map(|_| {
+				decode_optimizer(
+					payload(SectionKind::Optimizer).expect("located section"),
+					version,
+				)
+			})
 			.transpose()?;
+		if version >= 4 && optimizer.is_none() {
+			return Err(corrupt(".oam version 4 requires an AdamW optimizer"));
+		}
 		let progress = decode_progress(payload(SectionKind::Progress)?)?;
 		Ok(Self {
 			config,
@@ -577,10 +596,15 @@ struct Section {
 	checksum: u64,
 }
 
-fn encode_file_header(count: usize, total_size: u64, checksum: u64) -> Result<Vec<u8>> {
+fn encode_file_header(
+	version: u32,
+	count: usize,
+	total_size: u64,
+	checksum: u64,
+) -> Result<Vec<u8>> {
 	let mut bytes = Vec::with_capacity(FILE_HEADER_SIZE);
 	push_u32(&mut bytes, MAGIC);
-	push_u32(&mut bytes, VERSION);
+	push_u32(&mut bytes, version);
 	push_u32(
 		&mut bytes,
 		u32::try_from(count).map_err(|_| Error::resource_exhausted("too many .oam sections"))?,
@@ -830,7 +854,18 @@ fn encode_optimizer(optimizer: &Optimizer) -> Result<Vec<u8>> {
 		u64::try_from(optimizer.first_moment.len())
 			.map_err(|_| Error::resource_exhausted("optimizer state exceeds u64"))?,
 	);
-	bytes.extend_from_slice(&[0; 16]);
+	if let Some(applied) = optimizer.applied_step {
+		if optimizer.kind != "AdamW" || !u64::try_from(optimizer.step).is_ok_and(|step| applied < step)
+		{
+			return Err(Error::invalid_argument(
+				"invalid AdamW applied step in .oam optimizer",
+			));
+		}
+		push_u64(&mut bytes, applied);
+		bytes.extend_from_slice(&[0; 8]);
+	} else {
+		bytes.extend_from_slice(&[0; 16]);
+	}
 	for values in [&optimizer.first_moment, &optimizer.second_moment] {
 		for value in values {
 			push_f32(&mut bytes, *value);
@@ -839,7 +874,7 @@ fn encode_optimizer(optimizer: &Optimizer) -> Result<Vec<u8>> {
 	Ok(bytes)
 }
 
-fn decode_optimizer(bytes: &[u8]) -> Result<Optimizer> {
+fn decode_optimizer(bytes: &[u8], version: u32) -> Result<Optimizer> {
 	if bytes.len() < OPTIMIZER_SIZE {
 		return Err(corrupt("invalid optimizer header"));
 	}
@@ -856,7 +891,19 @@ fn decode_optimizer(bytes: &[u8]) -> Result<Optimizer> {
 	let step = reader.i64()?;
 	let count =
 		usize::try_from(reader.u64()?).map_err(|_| corrupt("optimizer count exceeds usize"))?;
-	reader.skip(16)?;
+	let applied_step = if version >= 4 {
+		let applied = reader.u64()?;
+		if reader.u64()? != 0
+			|| kind != "AdamW"
+			|| !u64::try_from(step).is_ok_and(|step| applied < step)
+		{
+			return Err(corrupt("invalid AdamW applied step in .oam optimizer"));
+		}
+		Some(applied)
+	} else {
+		reader.skip(16)?;
+		None
+	};
 	let arrays = if kind == "Muon" { 1 } else { 2 };
 	let expected = count
 		.checked_mul(arrays)
@@ -881,6 +928,7 @@ fn decode_optimizer(bytes: &[u8]) -> Result<Optimizer> {
 		epsilon,
 		weight_decay,
 		step,
+		applied_step,
 		first_moment,
 		second_moment,
 	})

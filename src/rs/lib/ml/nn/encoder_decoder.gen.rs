@@ -158,6 +158,39 @@ impl EncoderDecoderBlock {
 		matrix::add(&residual, &projected)
 	}
 
+	/// Evaluate the block with an additive cross-attention key-padding mask.
+	///
+	/// `cross_mask` is the additive `[B*H*S_target, S_source]` mask broadcast
+	/// into the cross-attention scores, built with 0 at visible source
+	/// positions and a large negative value at padding. Decoder self-attention
+	/// stays causal-only: under the right-padding contract padding positions
+	/// follow valid ones, so causal visibility already excludes them.
+	///
+	/// # Errors
+	///
+	/// Returns an error under the [`Self::forward`] contract or when the mask
+	/// does not match the cross-attention score geometry.
+	pub fn forward_masked(
+		&self,
+		input: &Matrix,
+		encoder_output: &Matrix,
+		cross_mask: &Matrix,
+	) -> Result<Matrix> {
+		let normalized = self.norm_self_attention.forward(input)?;
+		let attended = self.self_attention.forward(&normalized)?;
+		let residual = matrix::add(input, &attended)?;
+		let normalized = self.norm_cross_attention.forward(&residual)?;
+		let attended =
+			self
+				.cross_attention
+				.forward_kv_masked(&normalized, encoder_output, cross_mask)?;
+		let residual = matrix::add(&residual, &attended)?;
+		let normalized = self.norm_feed_forward.forward(&residual)?;
+		let hidden = gelu(&self.feed_forward_input.forward(&normalized)?)?;
+		let projected = self.feed_forward_output.forward(&hidden)?;
+		matrix::add(&residual, &projected)
+	}
+
 	pub const fn model_width(&self) -> usize {
 		self.model_width
 	}
@@ -465,6 +498,109 @@ impl EncoderDecoder {
 	/// contracts.
 	pub fn forward(&self, source: &Matrix, target: &Matrix) -> Result<Matrix> {
 		self.decode(target, &self.encode(source)?)
+	}
+
+	/// Encode `source` with an additive encoder self-attention key-padding
+	/// mask.
+	///
+	/// `source_mask` is the additive `[B*H*S_source, S_source]` mask with 0 at
+	/// visible positions and a large negative value at padding, preventing
+	/// bidirectional encoder attention from reading padding keys.
+	///
+	/// # Errors
+	///
+	/// Returns an error under the [`Self::encode`] contract or when the mask
+	/// does not match the encoder score geometry.
+	pub fn encode_masked(&self, tokens: &Matrix, source_mask: &Matrix) -> Result<Matrix> {
+		let (batch, sequence) = Self::token_geometry(tokens, self.source_context_length)?;
+		let rows = batch
+			.checked_mul(sequence)
+			.ok_or_else(|| Error::invalid_argument("EncoderDecoder row count overflows usize"))?;
+		let mut value = self.embed(
+			tokens,
+			&self.source_token_embedding,
+			&self.source_position_embedding,
+			rows,
+			self.source_context_length,
+		)?;
+		for block in &self.encoder_blocks {
+			value = block.forward_masked(&value, source_mask)?;
+		}
+		self.encoder_norm.forward(&value)
+	}
+
+	/// Decode `target` against a masked-encoding output with an additive
+	/// cross-attention key-padding mask.
+	///
+	/// `cross_mask` is the additive `[B*H*S_target, S_source]` mask over
+	/// source keys. Under the right-padding contract decoder self-attention
+	/// needs no padding mask because causal visibility already excludes
+	/// trailing padding.
+	///
+	/// # Errors
+	///
+	/// Returns an error under the [`Self::decode`] contract or when the mask
+	/// does not match the cross-attention score geometry.
+	pub fn decode_masked(
+		&self,
+		tokens: &Matrix,
+		encoder_output: &Matrix,
+		cross_mask: &Matrix,
+	) -> Result<Matrix> {
+		let (batch, sequence) = Self::token_geometry(tokens, self.target_context_length)?;
+		let [encoder_rows, encoder_width] = encoder_output.shape() else {
+			return Err(Error::invalid_argument(
+				"EncoderDecoder encoder output must have shape [batch*source_context, D]",
+			));
+		};
+		if encoder_output.dtype() != DType::F32
+			|| *encoder_width != self.model_width
+			|| *encoder_rows != batch * self.source_context_length
+			|| !tokens.runtime().same_as(encoder_output.runtime())
+		{
+			return Err(Error::invalid_argument(format!(
+				"EncoderDecoder requires same-runtime F32 encoder output [{}, {}]; found {:?} {}",
+				batch * self.source_context_length,
+				self.model_width,
+				encoder_output.shape(),
+				encoder_output.dtype().token(),
+			)));
+		}
+		let rows = batch
+			.checked_mul(sequence)
+			.ok_or_else(|| Error::invalid_argument("EncoderDecoder row count overflows usize"))?;
+		let mut value = self.embed(
+			tokens,
+			&self.target_token_embedding,
+			&self.target_position_embedding,
+			rows,
+			self.target_context_length,
+		)?;
+		for block in &self.decoder_blocks {
+			value = block.forward_masked(&value, encoder_output, cross_mask)?;
+		}
+		self.head.forward(&self.decoder_norm.forward(&value)?)
+	}
+
+	/// Encode and decode with key-padding masks on both source visibility
+	/// routes, returning `[batch*target_context, target_vocab]` logits.
+	///
+	/// # Errors
+	///
+	/// Returns an error under the [`Self::encode_masked`] and
+	/// [`Self::decode_masked`] contracts.
+	pub fn forward_masked(
+		&self,
+		source: &Matrix,
+		target: &Matrix,
+		source_mask: &Matrix,
+		cross_mask: &Matrix,
+	) -> Result<Matrix> {
+		self.decode_masked(
+			target,
+			&self.encode_masked(source, source_mask)?,
+			cross_mask,
+		)
 	}
 
 	fn token_geometry(tokens: &Matrix, context_length: usize) -> Result<(usize, usize)> {

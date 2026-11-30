@@ -211,7 +211,15 @@ test_vk!(dropout_module_obeys_train_and_eval_modes, runtime, {
 	dropout.eval();
 	assert_eq!(dropout.forward(&input)?.read_f32()?, vec![1.0; 257]);
 	dropout.train(true);
-	assert_eq!(dropout.forward(&input)?.read_f32()?, training);
+	// Training forwards stream fresh mask positions per draw rather than
+	// repeating one static pattern, and eval passes consume no draws.
+	let second = dropout.forward(&input)?.read_f32()?;
+	assert_ne!(second, training);
+	// A fresh module with the same seed reproduces the identical draw
+	// sequence — cross-run reproducibility survives per-forward streaming.
+	let replayed = oa::ml::nn::Dropout::new_with_seed(0.5, 0x4452_4f50)?;
+	assert_eq!(replayed.forward(&input)?.read_f32()?, training);
+	assert_eq!(replayed.forward(&input)?.read_f32()?, second);
 	assert_eq!(dropout.probability(), 0.5);
 	assert_eq!(
 		oa::ml::nn::Dropout::new(f32::NAN)
@@ -314,3 +322,155 @@ test_vk!(
 		Ok(())
 	}
 );
+
+#[test]
+fn scoped_eval_restores_mixed_module_modes() -> oa::Result<()> {
+	let child = Rc::new(Branch {
+		registry: ModuleRegistry::new(),
+	});
+	let mut registry = ModuleRegistry::new();
+	registry.register_module("child", child.clone())?;
+	let root = Branch { registry };
+	root.train(true);
+	child.eval();
+
+	{
+		let _scope = root.scoped_eval();
+		assert!(!root.is_training());
+		assert!(!child.is_training());
+	}
+	assert!(root.is_training());
+	assert!(!child.is_training());
+	Ok(())
+}
+
+test_vk!(
+	frozen_parameter_receives_no_gradient_while_trainable_does,
+	runtime,
+	{
+		// y = x @ frozen.weight + x @ trainable.weight composed through two
+		// independent linear layers; freezing must block only the frozen
+		// leaf while the trainable leaf and downstream paths keep flowing.
+		let frozen_layer = oa::ml::nn::Linear::new_from_matrices(
+			oa::Matrix::new_from_f32([1, 1], &[2.0])?,
+			oa::Matrix::new_from_f32([1], &[0.0])?,
+		)?;
+		let trainable_layer = oa::ml::nn::Linear::new_from_matrices(
+			oa::Matrix::new_from_f32([1, 1], &[3.0])?,
+			oa::Matrix::new_from_f32([1], &[0.0])?,
+		)?;
+		frozen_layer.weight().set_requires_grad(false);
+		let input = oa::Matrix::new_from_f32([1, 1], &[1.5])?;
+		let target = oa::Matrix::new_from_f32([1, 1], &[0.0])?;
+		let tape = oa::ml::GradientTape::new();
+		let left = frozen_layer.forward(&input)?;
+		let right = trainable_layer.forward(&input)?;
+		let output = oa::matrix::add(&left, &right)?;
+		let loss = oa::ml::loss::mse(&output, &target)?;
+		tape.backward(&loss)?;
+		drop(tape);
+		runtime.checkpoint()?.wait()?;
+		assert!(
+			frozen_layer.weight().gradient().is_none(),
+			"frozen parameter must not accumulate a gradient"
+		);
+		// d loss/d trainable_weight = 2 * output * x = 2 * 7.5 * 1.5 = 22.5
+		let gradient = trainable_layer
+			.weight()
+			.gradient()
+			.expect("trainable gradient")
+			.read_f32()?;
+		assert!(
+			(gradient[0] - 22.5).abs() < 1.0e-3,
+			"trainable gradient wrong: {}",
+			gradient[0]
+		);
+		Ok(())
+	}
+);
+
+test_vk!(
+	shared_module_accumulates_contributions_from_both_uses,
+	runtime,
+	{
+		// One module instance applied at two independent graph positions —
+		// the tied-weight pattern. The single parameter object participates
+		// in both operations; backward must sum both adjoint contributions
+		// into the leaf rather than keeping only one.
+		let layer = oa::ml::nn::Linear::new_from_matrices(
+			oa::Matrix::new_from_f32([1, 1], &[2.0])?,
+			oa::Matrix::new_from_f32([1], &[0.0])?,
+		)?;
+		let a = oa::Matrix::new_from_f32([1, 1], &[3.0])?;
+		let b = oa::Matrix::new_from_f32([1, 1], &[5.0])?;
+		let target = oa::Matrix::new_from_f32([1, 1], &[0.0])?;
+		let tape = oa::ml::GradientTape::new();
+		let y1 = layer.forward(&a)?;
+		let y2 = layer.forward(&b)?;
+		let loss1 = oa::ml::loss::mse(&y1, &target)?;
+		let loss2 = oa::ml::loss::mse(&y2, &target)?;
+		let total = oa::matrix::add(&loss1, &loss2)?;
+		tape.backward(&total)?;
+		drop(tape);
+		runtime.checkpoint()?.wait()?;
+		// d/dw = 2*y1*x1 + 2*y2*x2 = 2*6*3 + 2*10*5 = 36 + 100 = 136
+		let gradient = layer
+			.weight()
+			.gradient()
+			.expect("tied gradient")
+			.read_f32()?;
+		assert!(
+			(gradient[0] - 136.0).abs() < 1.0e-2,
+			"shared module parameter must sum both contributions, got {}",
+			gradient[0]
+		);
+		Ok(())
+	}
+);
+
+test_vk!(
+	raw_composition_accumulates_gradient_when_parameter_is_watched,
+	runtime,
+	{
+		// The audit finding: `parameter.data()` in raw matrix operations
+		// records graph edges but no leaf, so backward silently dropped the
+		// adjoint. `tape.watch` is the explicit registration path.
+		let parameter = oa::ml::Parameter::new("raw", oa::Matrix::new_from_f32([1], &[2.0])?)?;
+		let input = oa::Matrix::new_from_f32([1], &[3.0])?;
+		let target = oa::Matrix::new_from_f32([1], &[0.0])?;
+		let tape = oa::ml::GradientTape::new();
+		tape.watch(&parameter)?;
+		let output = oa::matrix::mul(&input, &parameter.data())?;
+		let loss = oa::ml::loss::mse(&output, &target)?;
+		tape.backward(&loss)?;
+		drop(tape);
+		runtime.checkpoint()?.wait()?;
+		// d/dp mse(3p) = 2 * 3p * 3 = 18p = 36 at p = 2
+		let gradient = parameter.gradient().expect("watched gradient").read_f32()?;
+		assert!(
+			(gradient[0] - 36.0).abs() < 1.0e-3,
+			"watched raw-composition gradient wrong: {}",
+			gradient[0]
+		);
+		Ok(())
+	}
+);
+
+test_vk!(raw_composition_without_watch_drops_gradient, runtime, {
+	// The pre-fix behavior pinned as documented semantics: an unwatched
+	// parameter used through raw operations accumulates nothing.
+	let parameter = oa::ml::Parameter::new("unwatched", oa::Matrix::new_from_f32([1], &[2.0])?)?;
+	let input = oa::Matrix::new_from_f32([1], &[3.0])?;
+	let target = oa::Matrix::new_from_f32([1], &[0.0])?;
+	let tape = oa::ml::GradientTape::new();
+	let output = oa::matrix::mul(&input, &parameter.data())?;
+	let loss = oa::ml::loss::mse(&output, &target)?;
+	tape.backward(&loss)?;
+	drop(tape);
+	runtime.checkpoint()?.wait()?;
+	assert!(
+		parameter.gradient().is_none(),
+		"unwatched parameter must not accumulate a gradient"
+	);
+	Ok(())
+});

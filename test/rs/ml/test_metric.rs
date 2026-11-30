@@ -84,3 +84,479 @@ fn bleu_matches_nltk_style_corpus_oracle() -> oa::Result<()> {
 	assert!(oa::ml::metric::bleu(&references, &[vec![1, 2], vec![3]], 2).is_err());
 	Ok(())
 }
+
+#[test]
+fn weighted_mean_partitioned_aggregation_agrees_with_whole() -> oa::Result<()> {
+	// Uneven batches: mean-of-means is wrong by construction; the additive form is exact.
+	let batches = [(2.0, 4.0), (1.0, 1.0)]; // (batch mean loss, weight)
+	let mean_of_means = (batches[0].0 + batches[1].0) / 2.0;
+	let mut whole = oa::ml::metric::WeightedMean::new();
+	let mut merged = oa::ml::metric::WeightedMean::new();
+	for &(mean, weight) in &batches {
+		whole.update(mean * weight, weight)?;
+		let mut part = oa::ml::metric::WeightedMean::new();
+		part.update(mean * weight, weight)?;
+		merged.merge(&part);
+	}
+	assert!((whole.result() - 1.8).abs() < 1.0e-12);
+	assert_eq!(whole, merged);
+	assert!(
+		(mean_of_means - whole.result()).abs() > 0.1,
+		"the oracle must distinguish weighted means from mean-of-means"
+	);
+	Ok(())
+}
+
+#[test]
+fn weighted_mean_empty_denominator_is_nan_and_merge_noop() -> oa::Result<()> {
+	let empty = oa::ml::metric::WeightedMean::new();
+	assert!(empty.result().is_nan());
+	let mut nonempty = oa::ml::metric::WeightedMean::new();
+	nonempty.update(3.0, 2.0)?;
+	let before = nonempty;
+	nonempty.merge(&empty);
+	assert_eq!(nonempty, before, "merging empty state changed the metric");
+	nonempty.reset();
+	assert!(nonempty.result().is_nan());
+	Ok(())
+}
+
+#[test]
+fn weighted_mean_rejects_invalid_weights() -> oa::Result<()> {
+	let mut metric = oa::ml::metric::WeightedMean::new();
+	for weight in [-1.0, f64::NAN, f64::INFINITY] {
+		let error = metric
+			.update(1.0, weight)
+			.expect_err("invalid weight was accepted");
+		assert_eq!(error.kind(), oa::ErrorKind::InvalidArgument);
+	}
+	assert!(
+		metric.result().is_nan(),
+		"rejected updates accumulated state"
+	);
+	Ok(())
+}
+
+test_vk!(
+	accuracy_count_partitioned_resolution_agrees_with_whole,
+	runtime,
+	{
+		// 6 samples, 3 classes; predictions [0,1,0, 0,1,2] vs labels [0,0,0, 1,1,2] → correct 1+3=4.
+		let logits = oa::Matrix::new_from_f32(
+			[6, 3],
+			&[
+				3.0, 1.0, 0.0, 1.0, 4.0, 0.0, 2.0, 1.0, 0.0, //
+				5.0, 1.0, 0.0, 0.0, 3.0, 1.0, 1.0, 2.0, 4.0,
+			],
+		)?;
+		let labels = oa::Matrix::new_from_slice([6], &[0_u32, 0, 0, 1, 1, 2])?;
+
+		let mut whole = oa::ml::metric::AccuracyCount::new();
+		whole.record(oa::matrix::categorical_accuracy_count(&logits, &labels)?, 6);
+
+		// Arbitrary uneven partition 4+2 of the same rows.
+		let mut merged = oa::ml::metric::AccuracyCount::new();
+		let first_logits = oa::Matrix::new_from_f32(
+			[4, 3],
+			&[3.0, 1.0, 0.0, 1.0, 4.0, 0.0, 2.0, 1.0, 0.0, 5.0, 1.0, 0.0],
+		)?;
+		let first_labels = oa::Matrix::new_from_slice([4], &[0_u32, 0, 0, 1])?;
+		let second_logits = oa::Matrix::new_from_f32([2, 3], &[0.0, 3.0, 1.0, 1.0, 2.0, 4.0])?;
+		let second_labels = oa::Matrix::new_from_slice([2], &[1_u32, 2])?;
+		for (l, y, n) in [
+			(&first_logits, &first_labels, 4),
+			(&second_logits, &second_labels, 2),
+		] {
+			let mut part = oa::ml::metric::AccuracyCount::new();
+			part.record(oa::matrix::categorical_accuracy_count(l, y)?, n);
+			merged.merge(&mut part);
+		}
+
+		assert!(merged.has_pending());
+		let whole_result = whole.result()?;
+		let merged_result = merged.result()?;
+		assert!(
+			(whole_result - 4.0 / 6.0).abs() < 1.0e-12,
+			"whole {whole_result}"
+		);
+		assert_eq!(whole_result, merged_result);
+		assert!(!merged.has_pending());
+		assert_eq!(merged.counts(), (4, 6));
+
+		merged.reset();
+		assert!(merged.result()?.is_nan());
+		Ok(())
+	}
+);
+
+test_vk!(
+	confusion_counts_match_the_host_oracle_and_merge_exactly,
+	runtime,
+	{
+		// Same fixture as the precision_recall_f1 oracle: predictions [2,1,0,0], labels [2,0,0,1].
+		let logits = oa::Matrix::new_from_f32(
+			[4, 3],
+			&[1.0, 2.0, 4.0, 0.5, 3.0, 1.0, 2.0, 1.0, 0.5, 4.0, 0.0, 1.0],
+		)?;
+		let labels = oa::Matrix::new_from_slice([4], &[2_u32, 0, 0, 1])?;
+
+		let mut confusion = oa::ml::metric::ConfusionCounts::new(3);
+		confusion.update_device(&logits, &labels)?;
+
+		// Class 0: TP=1, FP=1, FN=1 — the same counts the host oracle reports.
+		assert_eq!(confusion.class_counts(0), (1, 1, 1));
+		let (precision, recall, _) = confusion.micro();
+		assert!((confusion.macro_f1() - 0.5).abs() < 1.0e-12);
+		assert!(
+			(confusion.macro_f1() - f64::from(oa::ml::metric::macro_f1(&logits, &labels, 3)?)).abs()
+				< 1.0e-6,
+			"mergeable and host-oracle macro F1 disagree"
+		);
+		assert!(
+			(precision - recall).abs() < 1.0e-12,
+			"single-label micro P/R must coincide"
+		);
+		assert!((confusion.accuracy() - 0.5).abs() < 1.0e-12);
+
+		// Uneven partition 3+1 of the same batch merges to identical counts.
+		let mut merged = oa::ml::metric::ConfusionCounts::new(3);
+		let first_logits =
+			oa::Matrix::new_from_f32([3, 3], &[1.0, 2.0, 4.0, 0.5, 3.0, 1.0, 2.0, 1.0, 0.5])?;
+		let first_labels = oa::Matrix::new_from_slice([3], &[2_u32, 0, 0])?;
+		let second_logits = oa::Matrix::new_from_f32([1, 3], &[4.0, 0.0, 1.0])?;
+		let second_labels = oa::Matrix::new_from_slice([1], &[1_u32])?;
+		for (l, y) in [
+			(&first_logits, &first_labels),
+			(&second_logits, &second_labels),
+		] {
+			let mut part = oa::ml::metric::ConfusionCounts::new(3);
+			part.update_device(l, y)?;
+			merged.merge(&part)?;
+		}
+		assert_eq!(
+			merged, confusion,
+			"partitioned merge disagrees with whole evaluation"
+		);
+
+		// Diagonal sum equals the device accuracy count over the same batch.
+		let correct = oa::matrix::categorical_accuracy_count(&logits, &labels)?.read::<u32>()?[0];
+		let diagonal: u64 = (0..3).map(|c| merged.table()[c * 3 + c]).sum();
+		assert_eq!(diagonal, u64::from(correct));
+
+		// Empty state: NaN accuracy, zeroed table after reset.
+		let mut empty = oa::ml::metric::ConfusionCounts::new(3);
+		assert!(empty.accuracy().is_nan());
+		empty.merge(&confusion)?;
+		assert_eq!(
+			empty.table(),
+			confusion.table(),
+			"merging into empty state is not identity"
+		);
+		empty.reset();
+		assert!(empty.table().iter().all(|&count| count == 0));
+		Ok(())
+	}
+);
+
+#[test]
+fn confusion_counts_reject_mismatched_geometry() -> oa::Result<()> {
+	let mut confusion = oa::ml::metric::ConfusionCounts::new(2);
+	assert_eq!(
+		confusion
+			.update(&[0], &[0, 1])
+			.expect_err("unpaired input was accepted")
+			.kind(),
+		oa::ErrorKind::InvalidArgument
+	);
+	assert_eq!(
+		confusion
+			.update(&[2], &[0])
+			.expect_err("out-of-range class was accepted")
+			.kind(),
+		oa::ErrorKind::InvalidArgument
+	);
+	let mut other = oa::ml::metric::ConfusionCounts::new(3);
+	assert_eq!(
+		confusion
+			.merge(&other)
+			.expect_err("mismatched merge was accepted")
+			.kind(),
+		oa::ErrorKind::InvalidArgument
+	);
+	other.reset();
+	Ok(())
+}
+
+test_vk!(
+	regression_errors_match_hand_computed_moments_and_merge_exactly,
+	runtime,
+	{
+		// errors: [-1, 0.5, 2, -0.5] → |e| sum 4, e² sum 5.5, 4 samples.
+		let prediction = oa::Matrix::new_from_f32([2, 2], &[1.0, 2.5, 4.0, 1.5])?;
+		let target = oa::Matrix::new_from_f32([2, 2], &[2.0, 2.0, 2.0, 2.0])?;
+		let mut errors = oa::ml::metric::RegressionErrors::new();
+		errors.update_device(&prediction, &target)?;
+		assert!((errors.mae() - 1.0).abs() < 1.0e-5, "mae {}", errors.mae());
+		assert!(
+			(errors.rmse() - (5.5_f64 / 4.0).sqrt()).abs() < 1.0e-5,
+			"rmse {}",
+			errors.rmse()
+		);
+		assert_eq!(errors.samples(), 4);
+
+		// A disjoint second batch merges to exactly the whole-batch answer.
+		let half_a = oa::Matrix::new_from_f32([1, 2], &[1.0, 2.5])?;
+		let half_b = oa::Matrix::new_from_f32([1, 2], &[4.0, 1.5])?;
+		let target_a = oa::Matrix::new_from_f32([1, 2], &[2.0, 2.0])?;
+		let target_b = oa::Matrix::new_from_f32([1, 2], &[2.0, 2.0])?;
+		let mut partitioned = oa::ml::metric::RegressionErrors::new();
+		partitioned.update_device(&half_a, &target_a)?;
+		let mut rest = oa::ml::metric::RegressionErrors::new();
+		rest.update_device(&half_b, &target_b)?;
+		partitioned.merge(&rest);
+		assert_eq!(partitioned.samples(), errors.samples());
+		assert!(
+			(partitioned.mae() - errors.mae()).abs() < 1.0e-12,
+			"partitioned mae diverged"
+		);
+		assert!(
+			(partitioned.rmse() - errors.rmse()).abs() < 1.0e-12,
+			"partitioned rmse diverged"
+		);
+		Ok(())
+	}
+);
+
+test_vk!(regression_errors_empty_is_nan_and_reset_clears, runtime, {
+	let errors = oa::ml::metric::RegressionErrors::new();
+	assert!(errors.mae().is_nan());
+	assert!(errors.rmse().is_nan());
+	assert_eq!(errors.samples(), 0);
+	let mut accumulated = oa::ml::metric::RegressionErrors::new();
+	let prediction = oa::Matrix::new_from_f32([1], &[3.0])?;
+	let target = oa::Matrix::new_from_f32([1], &[1.0])?;
+	accumulated.update_device(&prediction, &target)?;
+	accumulated.reset();
+	assert!(accumulated.mae().is_nan());
+	assert_eq!(accumulated.samples(), 0);
+	Ok(())
+});
+
+test_vk!(regression_errors_reject_mismatched_inputs, runtime, {
+	let mut errors = oa::ml::metric::RegressionErrors::new();
+	let prediction = oa::Matrix::new_from_f32([2], &[1.0, 2.0])?;
+	let wrong_shape = oa::Matrix::new_from_f32([3], &[1.0, 2.0, 3.0])?;
+	assert_eq!(
+		errors
+			.update_device(&prediction, &wrong_shape)
+			.expect_err("shape mismatch was accepted")
+			.kind(),
+		oa::ErrorKind::InvalidArgument
+	);
+	assert_eq!(errors.samples(), 0, "rejected update accumulated state");
+	Ok(())
+});
+
+test_vk!(
+	perplexity_is_token_weighted_not_mean_of_batch_perplexities,
+	runtime,
+	{
+		// Batch A: mean NLL ln(2) over 3 tokens → per-batch perplexity 2.
+		// Batch B: mean NLL ln(8) over 1 token → per-batch perplexity 8.
+		// Corpus: exp((3 ln2 + ln8) / 4) = exp(ln(2³·8)/4) = exp(ln(64)/4) = 64^0.25.
+		let ln2 = 2.0_f64.ln();
+		let ln8 = 8.0_f64.ln();
+		let mut corpus = oa::ml::metric::Perplexity::new();
+		corpus.update(ln2, 3)?;
+		corpus.update(ln8, 1)?;
+		let expected = 64.0_f64.powf(0.25);
+		assert!(
+			(corpus.result() - expected).abs() < 1.0e-10,
+			"corpus perplexity {} expected {expected}",
+			corpus.result()
+		);
+		let naive_mean_of_batch_perplexities = (2.0 + 8.0) / 2.0;
+		assert!(
+			(corpus.result() - naive_mean_of_batch_perplexities).abs() > 0.5,
+			"token weighting did not diverge from the incorrect batch-mean"
+		);
+		assert_eq!(corpus.tokens(), 4.0);
+
+		// Partitioned evaluation merges to exactly the whole-corpus answer.
+		let mut whole = oa::ml::metric::Perplexity::new();
+		whole.update((3.0 * ln2 + ln8) / 4.0, 4)?;
+		assert!((whole.result() - corpus.result()).abs() < 1.0e-10);
+
+		// Device scalar observations take the same evaluation plane.
+		let nll = oa::Matrix::new_from_f32([1], &[ln2 as f32])?;
+		let mut device_observed = oa::ml::metric::Perplexity::new();
+		device_observed.update_device(&nll, 3)?;
+		device_observed.update(ln8, 1)?;
+		assert!(
+			(device_observed.result() - corpus.result()).abs() < 1.0e-4,
+			"device observation diverged"
+		);
+
+		// Empty is NaN; reset clears; non-finite input is rejected.
+		assert!(oa::ml::metric::Perplexity::new().result().is_nan());
+		assert!(corpus.update(f64::NAN, 1).is_err());
+		assert_eq!(corpus.tokens(), 4.0, "rejected update accumulated");
+		corpus.reset();
+		assert!(corpus.result().is_nan());
+		Ok(())
+	}
+);
+
+test_vk!(topk_accuracy_counts_inclusive_threshold_ties, runtime, {
+	// Row 0 [4,4,1]: top-1 correct — ties at the maximum count inclusively.
+	// Row 1 [2,3,1] label 2: two strictly above → top-2 wrong, top-3 right.
+	// Row 2 [0,1,3] label 1: one strictly above → top-2 correct.
+	let logits = oa::Matrix::new_from_f32([3, 3], &[4.0, 4.0, 1.0, 2.0, 3.0, 1.0, 0.0, 1.0, 3.0])?;
+	let labels = oa::Matrix::new_from_slice([3], &[0_u32, 2, 1])?;
+
+	let mut top1 = oa::ml::metric::TopKAccuracy::new(1);
+	top1.update_device(&logits, &labels)?;
+	assert!(
+		(top1.result()? - 1.0 / 3.0).abs() < 1.0e-12,
+		"top1 {}",
+		top1.result()?
+	);
+
+	let mut top2 = oa::ml::metric::TopKAccuracy::new(2);
+	top2.update_device(&logits, &labels)?;
+	assert!(
+		(top2.result()? - 2.0 / 3.0).abs() < 1.0e-12,
+		"top2 {}",
+		top2.result()?
+	);
+
+	// k ≥ classes is trivially perfect.
+	let mut top3 = oa::ml::metric::TopKAccuracy::new(3);
+	top3.update_device(&logits, &labels)?;
+	assert_eq!(top3.result()?, 1.0);
+
+	// Partitioned evaluation merges exactly.
+	let mut partitioned = oa::ml::metric::TopKAccuracy::new(1);
+	partitioned.update_device(&logits, &labels)?;
+	let mut first = oa::ml::metric::TopKAccuracy::new(1);
+	let row0 = oa::Matrix::new_from_f32([1, 3], &[4.0, 4.0, 1.0])?;
+	let label0 = oa::Matrix::new_from_slice([1], &[0_u32])?;
+	first.update_device(&row0, &label0)?;
+	let mut rest = oa::ml::metric::TopKAccuracy::new(1);
+	let rows12 = oa::Matrix::new_from_f32([2, 3], &[2.0, 3.0, 1.0, 0.0, 1.0, 3.0])?;
+	let labels12 = oa::Matrix::new_from_slice([2], &[2_u32, 1])?;
+	rest.update_device(&rows12, &labels12)?;
+	first.merge(&mut rest)?;
+	assert_eq!(first.result()?, partitioned.result()?);
+
+	// Rank mismatch and label overflow are rejected; empty is NaN.
+	let mut wrong_rank = oa::ml::metric::TopKAccuracy::new(2);
+	assert!(first.merge(&mut wrong_rank).is_err());
+	assert!(oa::ml::metric::TopKAccuracy::new(1).result()?.is_nan());
+	let overflow_label = oa::Matrix::new_from_slice([1], &[3_u32])?;
+	assert_eq!(
+		oa::ml::metric::TopKAccuracy::new(1)
+			.update_device(&row0, &overflow_label)
+			.expect_err("out-of-range label was accepted")
+			.kind(),
+		oa::ErrorKind::InvalidArgument
+	);
+	Ok(())
+});
+
+test_vk!(
+	captured_metric_accumulation_counts_across_replays_without_per_step_readback,
+	runtime,
+	{
+		const INPUTS: [[f32; 4]; 4] = [
+			[1.0, 0.0, 0.0, 1.0],
+			[-1.0, 0.5, 0.25, -0.75],
+			[0.5, 1.0, -0.5, -1.0],
+			[0.25, -0.5, 1.0, 0.75],
+		];
+		const TARGETS: [[u32; 2]; 4] = [[0, 1], [1, 0], [0, 1], [1, 0]];
+		let input = oa::Matrix::new_from_f32([2, 2], &INPUTS[0])?;
+		let target = oa::Matrix::new_from_slice([2], &TARGETS[0])?;
+		let layer = oa::ml::nn::Linear::new_with_seed(2, 2, 0x5447)?;
+		let mut optimizer = oa::ml::AdamW::new(layer.parameters(), 0.01)?;
+		// Mirrored eager layer: same seed and optimizer advance identically, so
+		// its per-step pre-update logits mirror the captured forward exactly.
+		let eager_layer = oa::ml::nn::Linear::new_with_seed(2, 2, 0x5447)?;
+		let mut eager_optimizer = oa::ml::AdamW::new(eager_layer.parameters(), 0.01)?;
+		// Run-scoped metric state: persistent accumulator, constant cursors.
+		let accumulator = oa::Matrix::new_from_f32([1], &[0.0])?;
+		let accumulate_cursor = oa::Matrix::new_from_slice([2], &[0_u32, 0])?;
+		let mut expected_correct = 0_u64;
+		let mut nonzero_steps = 0_u32;
+		let mut program = oa::ml::TrainingProgram::capture(&runtime, &mut optimizer, || {
+			let tape = oa::ml::GradientTape::new();
+			let logits = layer.forward(&input)?;
+			let loss = oa::ml::loss::cross_entropy(&logits, &target)?;
+			tape.backward(&loss)?;
+			let count = oa::matrix::categorical_accuracy_count(&logits, &target)?;
+			let count_f32 = oa::matrix::cast_i32_f32(&count)?;
+			oa::ml::matrix::training_accumulate(&accumulator, &count_f32, &accumulate_cursor, 1.0)?;
+			Ok(loss)
+		})?;
+		// The accumulation retains semantic ownership with aliased mutation.
+		let semantic = program.semantic_graph();
+		let accumulate = semantic
+			.operations()
+			.iter()
+			.find(|operation| operation.name() == "oa::ml::matrix::training_accumulate")
+			.expect("captured accumulation must retain semantic ownership");
+		assert_eq!(accumulate.mutated_inputs().len(), 1);
+		assert_eq!(accumulate.aliases().len(), 1);
+
+		for step in 0..INPUTS.len() {
+			if step != 0 {
+				program.upload_input(&input, &INPUTS[step])?;
+				program.upload_input(&target, &TARGETS[step])?;
+			}
+			program.replay_and_wait(&runtime, &mut optimizer)?;
+			// Mirrored eager oracle: forward the pre-update weights, count
+			// correct host-side, then advance the mirror identically.
+			let oracle_input = oa::Matrix::new_from_f32([2, 2], &INPUTS[step])?;
+			let oracle_target = oa::Matrix::new_from_slice([2], &TARGETS[step])?;
+			eager_optimizer.zero_grad();
+			let tape = oa::ml::GradientTape::new();
+			let oracle_logits = eager_layer.forward(&oracle_input)?;
+			let oracle_loss = oa::ml::loss::cross_entropy(&oracle_logits, &oracle_target)?;
+			let step_correct = oa::matrix::categorical_accuracy_count(&oracle_logits, &oracle_target)?
+				.read::<u32>()?[0] as u64;
+			if step_correct > 0 {
+				nonzero_steps += 1;
+			}
+			expected_correct += step_correct;
+			tape.backward(&oracle_loss)?;
+			drop(oracle_loss);
+			eager_optimizer.step()?;
+		}
+		// One readback at the boundary — never per step. The accumulated count
+		// must equal the mirrored oracle exactly, proving both that replay
+		// executes the accumulation and that counts compound across replays
+		// rather than overwriting.
+		let accumulated = accumulator.read_f32()?[0];
+		assert_eq!(
+			accumulated, expected_correct as f32,
+			"accumulated count {accumulated} != mirrored oracle {expected_correct}"
+		);
+		assert!(expected_correct > 0, "oracle fixture is degenerate");
+		assert!(
+			nonzero_steps >= 2,
+			"fixture must have at least two nonzero-count steps to exclude overwrite coincidence"
+		);
+
+		// Reset executes as a device operation in overwrite mode: no host
+		// write touches the accumulator after allocation.
+		let zeros = oa::Matrix::new_from_f32([1], &[0.0])?;
+		let overwrite_cursor = oa::Matrix::new_from_slice([2], &[0_u32, 1])?;
+		oa::ml::matrix::training_accumulate(&accumulator, &zeros, &overwrite_cursor, 1.0)?;
+		let reset_value = accumulator.read_f32()?[0];
+		assert_eq!(
+			reset_value, 0.0,
+			"overwrite-mode reset did not zero the accumulator"
+		);
+		Ok(())
+	}
+);

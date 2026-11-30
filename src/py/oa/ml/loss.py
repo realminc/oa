@@ -2,12 +2,40 @@
 
 from .._native import (
 	ml_loss_bce as bce,
+	ml_loss_cosine_embedding as cosine_embedding,
 	ml_loss_cross_entropy as cross_entropy,
 	ml_loss_ctc as ctc,
+	ml_loss_gaussian_nll as gaussian_nll,
+	ml_loss_kl_div as kl_div,
 	ml_loss_l1 as l1,
+	ml_loss_margin_ranking as margin_ranking,
 	ml_loss_masked_cross_entropy as masked_cross_entropy,
 	ml_loss_mse as mse,
+	ml_loss_multi_label_soft_margin as multi_label_soft_margin,
+	ml_loss_multi_margin as multi_margin,
+	ml_loss_nll as nll,
+	ml_loss_poisson_nll as poisson_nll,
 	ml_loss_smooth_l1 as smooth_l1,
+	ml_loss_soft_margin as soft_margin,
+	ml_loss_triplet_margin as triplet_margin,
 )
 
-__all__ = ["bce", "cross_entropy", "ctc", "l1", "masked_cross_entropy", "mse", "smooth_l1"]
+__all__ = [
+	"bce",
+	"cosine_embedding",
+	"cross_entropy",
+	"ctc",
+	"gaussian_nll",
+	"kl_div",
+	"l1",
+	"margin_ranking",
+	"masked_cross_entropy",
+	"mse",
+	"multi_label_soft_margin",
+	"multi_margin",
+	"nll",
+	"poisson_nll",
+	"smooth_l1",
+	"soft_margin",
+	"triplet_margin",
+]

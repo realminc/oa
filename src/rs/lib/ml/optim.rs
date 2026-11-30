@@ -9,12 +9,71 @@ mod sgd;
 
 pub use adam::Adam;
 pub use adamw::{AdamW, AdamWProgramSignature};
-pub use grad_scaler::GradScaler;
+pub use grad_scaler::{GradScaler, GradScalerState};
 pub use muon::Muon;
 pub use optimizer::{
 	CheckpointOptimizer, NoOpOptimizer, Optimizer, OptimizerCheckpoint, OptimizerRestore,
 };
 pub use sgd::Sgd;
+
+/// A named parameter group for differential optimizer treatment.
+///
+/// Groups are construction-time configuration: `lr_scale` multiplies the
+/// optimizer's base learning rate for member parameters, `weight_decay`
+/// replaces the optimizer-level decay when present (`Some(0.0)` is the decay
+/// exclusion), and `frozen` parameters keep both their values and their
+/// optimizer moments untouched across updates. The name is diagnostic; it
+/// participates in validation errors. Group membership must be disjoint and
+/// cover the optimizer's whole parameter set.
+#[derive(Clone)]
+pub struct ParameterGroup {
+	/// Diagnostic group name.
+	pub name: String,
+	/// Member parameters; disjoint across groups.
+	pub parameters: Vec<Parameter>,
+	/// Multiplier on the base learning rate.
+	pub lr_scale: f32,
+	/// Per-group weight decay replacing the optimizer default.
+	pub weight_decay: Option<f32>,
+	/// Frozen members skip value and moment updates entirely.
+	pub frozen: bool,
+}
+
+impl ParameterGroup {
+	/// Construct a group with default treatment — unit learning-rate scale,
+	/// optimizer-level weight decay, unfrozen.
+	#[must_use]
+	pub fn new(name: impl Into<String>, parameters: Vec<Parameter>) -> Self {
+		Self {
+			name: name.into(),
+			parameters,
+			lr_scale: 1.0,
+			weight_decay: None,
+			frozen: false,
+		}
+	}
+
+	/// Multiplier on the base learning rate for member parameters.
+	#[must_use]
+	pub fn with_lr_scale(mut self, lr_scale: f32) -> Self {
+		self.lr_scale = lr_scale;
+		self
+	}
+
+	/// Per-group weight decay; zero excludes members from decay.
+	#[must_use]
+	pub fn with_weight_decay(mut self, weight_decay: f32) -> Self {
+		self.weight_decay = Some(weight_decay);
+		self
+	}
+
+	/// Freeze member parameters and their optimizer moments.
+	#[must_use]
+	pub fn frozen(mut self) -> Self {
+		self.frozen = true;
+		self
+	}
+}
 
 use crate::ml::Parameter;
 use crate::ml::matrix::detach;
@@ -141,9 +200,9 @@ pub fn clip_grad_norm(gradients: &[Matrix], max_norm: f32) -> Result<()> {
 /// that stores a detached replacement gradient.
 ///
 /// Call between backward and the optimizer step. Inside
-/// [`crate::ml::ItTraining::step`] the call belongs in the `record` closure so
+/// [`crate::ml::Training::step`] the call belongs in the `record` closure so
 /// the rescale is captured into the training program; in eager steps it
-/// belongs before [`crate::ml::ItTraining::complete_step`].
+/// belongs before [`crate::ml::Training::complete_step`].
 ///
 /// # Errors
 ///

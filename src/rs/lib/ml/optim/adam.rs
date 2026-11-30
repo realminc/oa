@@ -121,6 +121,17 @@ pub struct Adam {
 	pub(super) beta2: f32,
 	pub(super) epsilon: f32,
 	pub(super) step: u32,
+	/// Group index per parameter, parallel to `parameters`; empty when the
+	/// optimizer was constructed uniformly.
+	pub(super) param_group: Vec<usize>,
+	pub(super) groups: Vec<AdamGroupMeta>,
+}
+
+/// Construction-time treatment of one named parameter group. Adam applies
+/// no weight decay, so group decay replacements are vacuously satisfied.
+pub(super) struct AdamGroupMeta {
+	pub(super) lr_scale: f32,
+	pub(super) frozen: bool,
 }
 
 impl Adam {
@@ -216,7 +227,62 @@ impl Adam {
 			beta2,
 			epsilon,
 			step: 0,
+			param_group: Vec::new(),
+			groups: Vec::new(),
 		})
+	}
+
+	/// Bind Adam over named parameter groups following the AdamW contract.
+	/// Adam applies no weight decay, so group decay replacements are
+	/// vacuously satisfied; `lr_scale` and `frozen` carry the differential
+	/// treatment.
+	///
+	/// # Errors
+	///
+	/// Returns the construction errors of the uniform constructor plus
+	/// overlapping membership, empty groups, and invalid group scales.
+	pub fn new_with_groups(
+		groups: Vec<crate::ml::optim::ParameterGroup>,
+		learning_rate: f32,
+		beta1: f32,
+		beta2: f32,
+		epsilon: f32,
+	) -> Result<Self> {
+		if groups.is_empty() {
+			return Err(Error::invalid_argument(
+				"Adam requires at least one parameter group",
+			));
+		}
+		let mut parameters = Vec::new();
+		let mut param_group = Vec::new();
+		let mut metas = Vec::new();
+		for (group_index, group) in groups.into_iter().enumerate() {
+			if group.parameters.is_empty() {
+				return Err(Error::invalid_argument(format!(
+					"Adam group '{}' must not be empty",
+					group.name
+				)));
+			}
+			if !group.lr_scale.is_finite() || group.lr_scale < 0.0 {
+				return Err(Error::invalid_argument(format!(
+					"Adam group '{}' learning-rate scale must be finite and non-negative",
+					group.name
+				)));
+			}
+			for parameter in group.parameters {
+				parameters.push(parameter);
+				param_group.push(group_index);
+			}
+			metas.push(AdamGroupMeta {
+				lr_scale: group.lr_scale,
+				frozen: group.frozen,
+			});
+		}
+		let mut optimizer =
+			Self::new_with_hyperparameters(parameters, learning_rate, beta1, beta2, epsilon)?;
+		optimizer.param_group = param_group;
+		optimizer.groups = metas;
+		Ok(optimizer)
 	}
 
 	/// Discard every currently accumulated parameter gradient.
@@ -247,17 +313,31 @@ impl Adam {
 		let updates = self
 			.parameters
 			.iter()
-			.filter_map(|state| {
+			.enumerate()
+			.filter(|(index, _state)| {
+				!self
+					.param_group
+					.get(*index)
+					.is_some_and(|group| self.groups[*group].frozen)
+			})
+			.filter_map(|(index, state)| {
 				state
 					.parameter
 					.gradient()
-					.map(|gradient| (state, state.parameter.data(), gradient))
+					.map(|gradient| (index, state, state.parameter.data(), gradient))
 			})
 			.collect::<Vec<_>>();
-		for (state, _, _) in &updates {
+		for (_, state, _, _) in &updates {
 			state.parameter.validate_can_update()?;
 		}
-		for (state, parameter, gradient) in &updates {
+		for (index, state, parameter, gradient) in &updates {
+			let scalars = match self.param_group.get(*index) {
+				Some(group) => AdamScalars {
+					learning_rate: self.learning_rate * self.groups[*group].lr_scale,
+					..scalars
+				},
+				None => scalars,
+			};
 			adam(
 				parameter,
 				gradient,
@@ -266,7 +346,7 @@ impl Adam {
 				scalars,
 			)?;
 		}
-		for (state, _, _) in &updates {
+		for (_, state, _, _) in &updates {
 			state.parameter.mark_updated()?;
 		}
 		self.step = step;
@@ -306,6 +386,7 @@ impl Adam {
 		Ok(OptimizerCheckpoint {
 			kind: "Adam",
 			step: u64::from(self.step),
+			applied_step: None,
 			learning_rate: self.learning_rate,
 			beta1: self.beta1,
 			beta2: self.beta2,

@@ -694,6 +694,7 @@ impl Muon {
 		Ok(OptimizerCheckpoint {
 			kind: "Muon",
 			step: self.step,
+			applied_step: None,
 			learning_rate: self.learning_rate,
 			beta1: self.beta,
 			beta2: 0.0,

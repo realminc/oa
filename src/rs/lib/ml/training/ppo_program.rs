@@ -1,6 +1,6 @@
 //! Bounded PPO update replay. Donor objective/schedule: oa/ml/ppoTrainer.cpp.
 //! Reuses OA capture, GradientTape and TrainingProgram; never owns execution.
-use super::{ItRolloutTraining, PpoTrainerConfig, PpoTrainerMetrics, TrainingProgram};
+use super::{PpoTrainerConfig, PpoTrainerMetrics, RolloutTraining, TrainingProgram};
 use crate::ml::{ActorCritic, GradientTape, Parameter, RolloutBatch, advantage, loss, policy};
 use crate::{Error, Event, ExecutionPlan, Matrix, Result, Runtime, matrix};
 use std::time::Duration;
@@ -30,6 +30,13 @@ struct State {
 	epochs: u64,
 }
 impl PpoUpdateProgram {
+	/// Construct an uncompiled PPO update program.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
+
 	/// Discard captured update graphs while retaining the reusable rollout storage.
 	///
 	/// Call between completed trainers when loss parameters change. The next update
@@ -66,7 +73,7 @@ impl PpoUpdateProgram {
 		model: &dyn ActorCritic,
 		config: &PpoTrainerConfig,
 		rollout: &RolloutBatch,
-		training: &mut ItRolloutTraining<'_, '_>,
+		training: &mut RolloutTraining<'_, '_>,
 	) -> Result<PpoTrainerMetrics> {
 		let batch = config
 			.horizon
@@ -181,6 +188,13 @@ impl PpoUpdateProgram {
 			policy_loss: metrics[1],
 			value_loss: metrics[2],
 			entropy: metrics[3],
+			// The compiled update route accumulates its metrics inside the
+			// captured programs; ratio-dependent signals are not yet composed
+			// in-graph (clip fraction needs comparison reduction the operation
+			// catalog does not expose). NaN marks the absent signal honestly
+			// rather than publishing a zero that reads as real data.
+			approx_kl: f32::NAN,
+			clip_fraction: f32::NAN,
 		})
 	}
 }
@@ -190,7 +204,7 @@ impl State {
 		model: &dyn ActorCritic,
 		config: &PpoTrainerConfig,
 		inputs: [Matrix; 5],
-		training: &mut ItRolloutTraining<'_, '_>,
+		training: &mut RolloutTraining<'_, '_>,
 	) -> Result<Self> {
 		let parameters = model.all_parameters()?;
 		let ids = parameters.iter().map(|p| p.data().value_id()).collect();

@@ -2,7 +2,7 @@
 //!
 //! Port provenance: `oa/core/callback.h`, `oa/core/iterator.h`.
 //!
-//! [`Callback`] is the Keras-style hook interface used by `TrainingLoop` and
+//! [`Callback`] is the Keras-style hook interface used by `Training` and
 //! any future `ItBatch` / `ItInference` session types. All three methods have
 //! default no-op implementations so callers only override what they need.
 //!
@@ -31,7 +31,7 @@
 /// Object-safe view of an iterator's current state, passed to every [`Callback`]
 /// hook.
 ///
-/// The concrete iterator (e.g. `TrainingLoop`) implements this privately; the
+/// The concrete iterator (e.g. `Training`) implements this privately; the
 /// callback only needs the interface.
 pub trait IteratorContext {
 	/// Step index, zero-based. Matches the C++ `Iterator::index()`.

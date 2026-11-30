@@ -1,12 +1,12 @@
 //! Environment-neutral DQN update coordinator.
 //!
 //! Port provenance: OA C++ `oa/ml/dqnTrainer.{h,cpp}`. The trainer composes
-//! replay, modules, reverse mode, an optimizer, and [`ItTraining`]; it owns no
+//! replay, modules, reverse mode, an optimizer, and [`Training`]; it owns no
 //! second scheduler or execution runtime.
 
 use crate::{DType, Error, Result, Runtime, matrix};
 
-use super::{ItTraining, ItTrainingConfig, Optimizer, TrainingCallback, TrainingMetric, target};
+use super::{Optimizer, Training, TrainingCallback, TrainingConfig, TrainingMetric, target};
 pub use crate::ml::types::DqnTrainerConfig;
 use crate::ml::{GradientTape, Module, ReplayBuffer, loss};
 
@@ -30,6 +30,18 @@ pub struct DqnTrainerMetrics {
 	pub update: u64,
 	/// Last mean Smooth-L1 Bellman loss.
 	pub loss: f32,
+	/// Last mean absolute temporal-difference error across the update batch
+	/// — the DQN learning-progress signal. Zero before the first update.
+	pub mean_abs_td_error: f32,
+}
+
+impl DqnTrainerMetrics {
+	/// Construct metrics for zero completed updates.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
 }
 
 /// Stateful DQN training coordinator over caller-owned components.
@@ -46,8 +58,9 @@ pub struct DqnTrainer<'runtime, 'hooks> {
 	replay: &'runtime ReplayBuffer,
 	config: DqnTrainerConfig,
 	observation_elements: usize,
-	training: ItTraining<'runtime, 'hooks>,
+	training: Training<'runtime, 'hooks>,
 	metrics: DqnTrainerMetrics,
+	last_mean_abs_td_error: f32,
 }
 
 impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
@@ -71,14 +84,14 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 		target::sync_exact(runtime, &[(online, target)], "DQN")?;
 		let batch_size = u64::try_from(config.batch_size)
 			.map_err(|_| Error::resource_exhausted("DQN batch size exceeds u64"))?;
-		let training = ItTraining::new_eager(
+		let training = Training::new_eager(
 			runtime,
 			optimizer,
-			ItTrainingConfig {
+			TrainingConfig {
 				total_steps: config.updates,
 				batch_size,
 				timer_name: "dqn_update".into(),
-				..ItTrainingConfig::default()
+				..TrainingConfig::default()
 			},
 		)?;
 		Ok(Self {
@@ -90,6 +103,7 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 			observation_elements,
 			training,
 			metrics: DqnTrainerMetrics::default(),
+			last_mean_abs_td_error: 0.0,
 		})
 	}
 
@@ -136,6 +150,7 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 		self.metrics = DqnTrainerMetrics {
 			update,
 			loss: self.training.snapshot().last_loss().unwrap_or(0.0),
+			mean_abs_td_error: self.last_mean_abs_td_error,
 		};
 		if update.is_multiple_of(self.config.target_update_interval) {
 			self.sync_target()?;
@@ -168,8 +183,21 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 			sampled.truncated(),
 			self.config.loss,
 		)?;
+		// Mean absolute TD error across the batch — composed from the loss
+		// result's exposed selected/target Q values before backward. The
+		// readback waits for complete_step's synchronization boundary; host
+		// synchronization inside the open step frame is not admitted.
+		let td_error = result.selected_q.sub(&result.target_q)?.abs()?.mean(-1)?;
 		tape.backward(&result.loss)?;
-		self.training.complete_step(&result.loss)
+		self.training.complete_step(&result.loss)?;
+		let td_scalar = td_error.read_f32()?[0];
+		if !td_scalar.is_finite() {
+			return Err(Error::failed_precondition(
+				"DQN TD-error metric is not finite",
+			));
+		}
+		self.last_mean_abs_td_error = td_scalar;
+		Ok(())
 	}
 
 	/// Deep-copy every online parameter into its matching target parameter.
@@ -193,12 +221,12 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 	}
 
 	/// Borrow the composed lifecycle for callbacks, sessions, and diagnostics.
-	pub const fn training_loop(&self) -> &ItTraining<'runtime, 'hooks> {
+	pub const fn training_loop(&self) -> &Training<'runtime, 'hooks> {
 		&self.training
 	}
 
 	/// Mutably borrow the composed lifecycle before or between steps.
-	pub fn training_loop_mut(&mut self) -> &mut ItTraining<'runtime, 'hooks> {
+	pub fn training_loop_mut(&mut self) -> &mut Training<'runtime, 'hooks> {
 		&mut self.training
 	}
 

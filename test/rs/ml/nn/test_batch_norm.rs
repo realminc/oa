@@ -181,8 +181,8 @@ test_vk!(
 		assert!(named_buffers.iter().all(|entry| entry.persistent()));
 
 		module.eval();
-		let before_mean = module.running_mean();
-		let before_variance = module.running_variance();
+		let before_mean = module.running_mean().read_f32()?;
+		let before_variance = module.running_variance().read_f32()?;
 		let eval_output = module.forward(&input)?;
 		let expected = host_batch_norm(
 			&[1.0, 2.0, 3.0, 4.0],
@@ -194,16 +194,69 @@ test_vk!(
 			EPSILON,
 		);
 		assert_close(&eval_output.read_f32()?, &expected, 2.0e-5);
-		assert_close(
-			&module.running_mean().read_f32()?,
-			&before_mean.read_f32()?,
-			0.0,
-		);
+		assert_close(&module.running_mean().read_f32()?, &before_mean, 0.0);
 		assert_close(
 			&module.running_variance().read_f32()?,
-			&before_variance.read_f32()?,
+			&before_variance,
 			0.0,
 		);
+		Ok(())
+	}
+);
+
+test_vk!(batch_norm_2d_owns_supplied_running_statistics, runtime, {
+	let shared = oa::Matrix::new_from_f32([1], &[1.0])?;
+	let module = oa::ml::nn::BatchNorm2d::new_from_matrices(
+		shared.clone(),
+		oa::Matrix::new_from_f32([1], &[0.0])?,
+		shared.clone(),
+		shared.clone(),
+		EPSILON,
+		0.5,
+	)?;
+	let input = oa::Matrix::new_from_f32([1, 1, 2, 2], &[1.0, 1.0, 5.0, 5.0])?;
+	module.forward(&input)?;
+	assert_close(&module.running_mean().read_f32()?, &[2.0], 0.0);
+	assert_close(&module.running_variance().read_f32()?, &[2.5], 0.0);
+	assert_close(&shared.read_f32()?, &[1.0], 0.0);
+	Ok(())
+});
+
+test_vk!(
+	batch_norm_2d_replay_accumulates_running_statistics,
+	runtime,
+	{
+		let shape = [1, 1, 2, 2];
+		let first = [1.0_f32, 1.0, 3.0, 3.0];
+		let second = [10.0_f32, 10.0, 14.0, 14.0];
+		let input = oa::Matrix::new_from_f32(shape, &first)?;
+		let captured = oa::ml::nn::BatchNorm2d::new_on(&runtime, 1)?;
+		let eager = oa::ml::nn::BatchNorm2d::new_on(&runtime, 1)?;
+		let mean = captured.running_mean();
+		let variance = captured.running_variance();
+		let rejected = runtime.capture(|| {
+			captured.forward(&input)?;
+			Err::<(), _>(oa::Error::invalid_argument("cancel the capture"))
+		});
+		assert!(rejected.is_err());
+		assert_close(&mean.read_f32()?, &[0.0], 0.0);
+		assert_close(&variance.read_f32()?, &[1.0], 0.0);
+
+		let (mut plan, _) = runtime.capture(|| captured.forward(&input))?;
+		for (values, expected_mean, expected_variance) in [(first, 0.2, 1.0), (second, 1.38, 1.3)] {
+			let replay_input = oa::Matrix::new_from_f32(shape, &values)?;
+			plan.bind_matrix_input(&input, &replay_input)?;
+			runtime.submit(&plan)?.wait()?;
+			eager.forward(&replay_input)?;
+			assert_close(&mean.read_f32()?, &[expected_mean], 1.0e-6);
+			assert_close(&variance.read_f32()?, &[expected_variance], 1.0e-6);
+			assert_close(&mean.read_f32()?, &eager.running_mean().read_f32()?, 1.0e-6);
+			assert_close(
+				&variance.read_f32()?,
+				&eager.running_variance().read_f32()?,
+				1.0e-6,
+			);
+		}
 		Ok(())
 	}
 );
@@ -317,6 +370,9 @@ test_vk!(
 		let target = oa::Matrix::new_from_f32(shape, &target_values)?;
 		let tape = oa::ml::GradientTape::new();
 		let loss = oa::ml::loss::mse(&module.forward(&embedding.forward(&indices)?)?, &target)?;
+		module.train(true);
+		let next_batch = oa::Matrix::new_from_f32(shape, &[2.0, 2.0, 6.0, 6.0])?;
+		module.forward(&next_batch)?;
 		tape.backward(&loss)?;
 		assert_close(
 			&embedding

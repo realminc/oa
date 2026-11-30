@@ -2,12 +2,12 @@
 //!
 //! Port provenance: OA C++ `oa/ml/ppoTrainer.{h,cpp}`. Environment stepping
 //! remains caller-owned; this trainer composes one retained rollout, the
-//! Actor-Critic behavior contract, reverse mode, and [`ItRolloutTraining`].
+//! Actor-Critic behavior contract, reverse mode, and [`RolloutTraining`].
 
 use crate::{DType, Error, Matrix, Result, Runtime, matrix};
 
 use super::{
-	ItRolloutTraining, ItRolloutTrainingConfig, Optimizer, RolloutTrainingPhase, TrainingCallback,
+	Optimizer, RolloutTraining, RolloutTrainingConfig, RolloutTrainingPhase, TrainingCallback,
 	TrainingMetric, TrainingSnapshot,
 };
 pub use crate::ml::types::PpoTrainerConfig;
@@ -31,6 +31,27 @@ pub struct PpoTrainerMetrics {
 	pub value_loss: f32,
 	/// Last synchronized mean categorical entropy.
 	pub entropy: f32,
+	/// Last synchronized K3-estimator approximate KL divergence between the
+	/// sampling policy and the current policy — the standard PPO
+	/// early-stopping signal. Weighted across minibatches exactly like the
+	/// loss metrics.
+	pub approx_kl: f32,
+	/// Last synchronized fraction of samples whose probability ratio left
+	/// the clip range `±clip_epsilon` — the PPO clipping activity signal.
+	///
+	/// The compiled capture/update route does not yet compose
+	/// ratio-dependent signals in-graph and reports NaN for both
+	/// `approx_kl` and `clip_fraction`.
+	pub clip_fraction: f32,
+}
+
+impl PpoTrainerMetrics {
+	/// Construct metrics for zero completed rollouts.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
 }
 
 /// Complete caller-driven categorical PPO lifecycle.
@@ -45,7 +66,7 @@ pub struct PpoTrainer<'runtime, 'hooks> {
 	config: PpoTrainerConfig,
 	observation_elements: usize,
 	rollout: RolloutBuffer,
-	training: ItRolloutTraining<'runtime, 'hooks>,
+	training: RolloutTraining<'runtime, 'hooks>,
 	metrics: PpoTrainerMetrics,
 	action_index: u64,
 	collection_action_index: u64,
@@ -79,7 +100,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 		optimizer: &'runtime mut dyn Optimizer,
 		config: PpoTrainerConfig,
 	) -> Result<Self> {
-		let training = ItRolloutTraining::new(runtime, optimizer, rollout_training_config(&config))?;
+		let training = RolloutTraining::new(runtime, optimizer, rollout_training_config(&config))?;
 		Self::new_with_training(runtime, model, config, training, None)
 	}
 
@@ -96,7 +117,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 		config: PpoTrainerConfig,
 	) -> Result<Self> {
 		let training =
-			ItRolloutTraining::new_compiled(runtime, optimizer, rollout_training_config(&config))?;
+			RolloutTraining::new_compiled(runtime, optimizer, rollout_training_config(&config))?;
 		Self::new_with_training(runtime, model, config, training, Some(program))
 	}
 
@@ -104,7 +125,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 		runtime: &'runtime Runtime,
 		model: &'runtime dyn ActorCritic,
 		config: PpoTrainerConfig,
-		mut training: ItRolloutTraining<'runtime, 'hooks>,
+		mut training: RolloutTraining<'runtime, 'hooks>,
 		mut compiled: Option<&'hooks mut super::PpoUpdateProgram>,
 	) -> Result<Self> {
 		let observation_elements = validate_config(&config)?;
@@ -649,7 +670,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 			self.config.update_minibatch_size
 		};
 		self.training.update_loop().zero_grad();
-		let mut metrics = [0.0_f64; 4];
+		let mut metrics = [0.0_f64; 6];
 		let mut device_prefix = std::time::Duration::ZERO;
 		for start in (0..batch).step_by(minibatch) {
 			let end = start.saturating_add(minibatch).min(batch);
@@ -703,7 +724,29 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 			} else {
 				self.runtime.checkpoint()?.wait()?;
 			}
-			for (sum, value) in metrics.iter_mut().zip([
+			// Algorithm signals: the K3 KL estimate composes on-device
+			// (mean(exp(r) − 1 − r) over the log-ratio), while the clip
+			// fraction counts ratio excursions host-side from the same small
+			// vector — the update loop is already host-gated per minibatch,
+			// so the bounded readback adds no new synchronization class.
+			let log_ratio = policy.log_probability.sub(&old_logs)?;
+			let ratio = log_ratio.exp()?;
+			let kl = ratio.sub_scalar(1.0)?.sub(&log_ratio)?.mean(-1)?;
+			let kl_scalar = kl.read_f32()?[0];
+			if !kl_scalar.is_finite() {
+				return Err(Error::failed_precondition(
+					"PPO update metric is not finite",
+				));
+			}
+			metrics[4] += weight * f64::from(kl_scalar);
+			let ratio_host = ratio.read_f32()?;
+			let epsilon = f64::from(self.config.loss.clip_epsilon);
+			let clipped = ratio_host
+				.iter()
+				.filter(|value| (f64::from(**value) - 1.0).abs() > epsilon)
+				.count();
+			metrics[5] += weight * clipped as f64 / ratio_host.len().max(1) as f64;
+			for (sum, value) in metrics.iter_mut().take(4).zip([
 				&total_loss,
 				&loss.policy_loss,
 				&loss.value_loss,
@@ -731,6 +774,8 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 			policy_loss: metrics[1] as f32,
 			value_loss: metrics[2] as f32,
 			entropy: metrics[3] as f32,
+			approx_kl: metrics[4] as f32,
+			clip_fraction: metrics[5] as f32,
 		};
 		Ok(())
 	}
@@ -766,7 +811,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 	}
 
 	/// Borrow the shared optimizer/update lifecycle.
-	pub const fn training_loop(&self) -> &super::ItTraining<'runtime, 'hooks> {
+	pub const fn training_loop(&self) -> &super::Training<'runtime, 'hooks> {
 		self.training.update_loop()
 	}
 
@@ -831,8 +876,8 @@ fn validate_config(config: &PpoTrainerConfig) -> Result<usize> {
 	Ok(elements)
 }
 
-fn rollout_training_config(config: &PpoTrainerConfig) -> ItRolloutTrainingConfig {
-	ItRolloutTrainingConfig {
+fn rollout_training_config(config: &PpoTrainerConfig) -> RolloutTrainingConfig {
+	RolloutTrainingConfig {
 		rollouts: config.rollouts,
 		horizon: config.horizon,
 		environments: config.environments,

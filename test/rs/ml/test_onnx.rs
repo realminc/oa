@@ -261,3 +261,205 @@ test_vk!(
 		Ok(())
 	}
 );
+
+test_vk!(onnx_file_load_round_trips_the_bytes_path, runtime, {
+	// The disk-import path must reproduce the in-memory evaluation exactly —
+	// this is the artifact-import contract external tools actually exercise.
+	let w = vec![0.5_f32, -0.25, 0.75, 0.1];
+	let b = vec![0.05_f32, -0.15];
+	let nodes = vec![
+		onnx_node("MatMul", &["x", "w"], "m", &[]),
+		onnx_node("Add", &["m", "b"], "y", &[]),
+	];
+	let initializers = vec![onnx_tensor("w", &[2, 2], &w), onnx_tensor("b", &[2], &b)];
+	let model = onnx_model(&nodes, &initializers, "x", "y");
+	let dir = std::env::temp_dir().join(format!("oa_onnx_import_{}", std::process::id()));
+	std::fs::create_dir_all(&dir).expect("fixture dir");
+	let path = dir.join("model.onnx");
+	std::fs::write(&path, &model).expect("write fixture");
+	let graph = oa::ml::OnnxGraph::load_on(&runtime, &path)?;
+	let input = oa::Matrix::new_from_f32([1, 2], &[0.6, -0.4])?;
+	let logits = graph.forward(&input)?.read_f32()?;
+	// x @ w + b = [0.6*0.5 + -0.4*0.75 + 0.05, 0.6*-0.25 + -0.4*0.1 + -0.15]
+	//           = [0.05, -0.34]
+	assert!((logits[0] - 0.05).abs() <= 1.0e-6, "got {}", logits[0]);
+	assert!((logits[1] - -0.34).abs() <= 1.0e-6, "got {}", logits[1]);
+	std::fs::remove_dir_all(&dir).ok();
+	// A truncated artifact fails closed rather than evaluating partial nodes.
+	let bad_path = dir.join("truncated.onnx");
+	std::fs::create_dir_all(&dir).expect("fixture dir");
+	std::fs::write(&bad_path, &model[..model.len() / 2]).expect("write fixture");
+	assert!(oa::ml::OnnxGraph::load_on(&runtime, &bad_path).is_err());
+	std::fs::remove_dir_all(&dir).ok();
+	Ok(())
+});
+
+test_vk!(
+	safetensors_translation_and_onnx_evaluation_agree_on_one_mlp,
+	runtime,
+	{
+		// The small verified import artifact: one two-layer MLP represented
+		// in both formats. SafeTensors carries weights in the PyTorch Linear
+		// layout [out, in] — the translation transposes explicitly per the
+		// import contract — while ONNX embeds the same weights as Gemm
+		// initializers with transB=1. Both evaluations must agree with the
+		// host reference computed in plain arithmetic.
+		#[allow(clippy::type_complexity)]
+		let w1_out_in = vec![
+			0.4_f32, -0.2, 0.1, // out 0
+			-0.1, 0.3, -0.3, // out 1
+			0.2, 0.0, 0.5, // out 2
+			-0.4, 0.1, -0.2, // out 3
+		];
+		let b1 = vec![0.05_f32, -0.1, 0.02, 0.0];
+		let w2_out_in = vec![
+			0.3_f32, -0.1, 0.2, -0.2, // out 0
+			-0.2, 0.4, 0.1, 0.3, // out 1
+		];
+		let b2 = vec![0.01_f32, -0.03];
+		let input_values = vec![0.7_f32, -0.4, 0.2];
+
+		// Host reference in plain arithmetic: h = relu(x @ w1^T + b1),
+		// y = h @ w2^T + b2. Weights are [out, in], so x @ w^T sums over in.
+		let mut hidden = [0.0_f32; 4];
+		for out in 0..4 {
+			let mut acc = b1[out];
+			for input_index in 0..3 {
+				acc += input_values[input_index] * w1_out_in[out * 3 + input_index];
+			}
+			hidden[out] = acc.max(0.0);
+		}
+		let mut expected = [0.0_f32; 2];
+		for out in 0..2 {
+			let mut acc = b2[out];
+			for hidden_index in 0..4 {
+				acc += hidden[hidden_index] * w2_out_in[out * 4 + hidden_index];
+			}
+			expected[out] = acc;
+		}
+
+		// Route one — ONNX Gemm initializers with transB=1 ([out, in] layout).
+		let nodes = vec![
+			onnx_node(
+				"Gemm",
+				&["x", "w1", "b1"],
+				"g1",
+				&[onnx_attribute_i("transB", 1)],
+			),
+			onnx_node("Relu", &["g1"], "h", &[]),
+			onnx_node(
+				"Gemm",
+				&["h", "w2", "b2"],
+				"y",
+				&[onnx_attribute_i("transB", 1)],
+			),
+		];
+		let initializers = vec![
+			onnx_tensor("w1", &[4, 3], &w1_out_in),
+			onnx_tensor("b1", &[4], &b1),
+			onnx_tensor("w2", &[2, 4], &w2_out_in),
+			onnx_tensor("b2", &[2], &b2),
+		];
+		let model = onnx_model(&nodes, &initializers, "x", "y");
+		let graph = oa::ml::OnnxGraph::from_bytes_on(&runtime, &model)?;
+		let input = oa::Matrix::new_from_f32([1, 3], &input_values)?;
+		let onnx_output = graph.forward(&input)?.read_f32()?;
+		for (index, (actual, reference)) in onnx_output.iter().zip(expected.iter()).enumerate() {
+			assert!(
+				(actual - reference).abs() <= 1.0e-5,
+				"onnx output {index}: {actual} vs reference {reference}"
+			);
+		}
+
+		// Route two — SafeTensors translation with explicit axis handling.
+		let dir = std::env::temp_dir().join(format!("oa_import_mlp_{}", std::process::id()));
+		std::fs::create_dir_all(&dir).expect("fixture dir");
+		let path = dir.join("mlp.safetensors");
+		write_safetensors_fixture(
+			&path,
+			&[
+				("layer1.weight", &[4, 3], &w1_out_in),
+				("layer1.bias", &[4], &b1),
+				("layer2.weight", &[2, 4], &w2_out_in),
+				("layer2.bias", &[2], &b2),
+			],
+		);
+		let source = oa::ml::SafeTensorsSource::open(&path)?;
+		// Axis translation is explicit either way: the OA Linear weight
+		// contract is [out, in] — the same layout PyTorch and the Gemm
+		// transB=1 semantics use — so this translation is a verified
+		// no-transpose upload rather than a hidden reinterpretation.
+		assert_eq!(source.shape("layer1.weight"), Some(&[4_usize, 3][..]));
+		assert_eq!(source.shape("layer2.weight"), Some(&[2_usize, 4][..]));
+		let layer1 = oa::ml::nn::Linear::new_from_matrices(
+			oa::Matrix::new_from_f32([4, 3], &read_f32_values(&source, "layer1.weight")?)?,
+			oa::Matrix::new_from_f32([4], &read_f32_values(&source, "layer1.bias")?)?,
+		)?;
+		let layer2 = oa::ml::nn::Linear::new_from_matrices(
+			oa::Matrix::new_from_f32([2, 4], &read_f32_values(&source, "layer2.weight")?)?,
+			oa::Matrix::new_from_f32([2], &read_f32_values(&source, "layer2.bias")?)?,
+		)?;
+		let hidden_matrix = oa::ml::matrix::relu(&layer1.forward(&input)?)?;
+		let translated_output = layer2.forward(&hidden_matrix)?.read_f32()?;
+		for (index, (actual, reference)) in translated_output.iter().zip(expected.iter()).enumerate() {
+			assert!(
+				(actual - reference).abs() <= 1.0e-5,
+				"translated output {index}: {actual} vs reference {reference}"
+			);
+		}
+		// Both import routes agree with each other, not just the reference.
+		for (index, (onnx_value, translated)) in
+			onnx_output.iter().zip(translated_output.iter()).enumerate()
+		{
+			assert!(
+				(onnx_value - translated).abs() <= 1.0e-6,
+				"route disagreement at {index}: onnx {onnx_value} vs translated {translated}"
+			);
+		}
+		std::fs::remove_dir_all(&dir).ok();
+		Ok(())
+	}
+);
+
+fn write_safetensors_fixture(path: &std::path::Path, entries: &[(&str, &[usize], &[f32])]) {
+	let mut header = String::from("{");
+	let mut offset = 0_usize;
+	let mut payload = Vec::new();
+	for (index, (name, shape, values)) in entries.iter().enumerate() {
+		if index > 0 {
+			header.push(',');
+		}
+		let shape_json = shape
+			.iter()
+			.map(usize::to_string)
+			.collect::<Vec<_>>()
+			.join(",");
+		let bytes = values.len() * 4;
+		header.push_str(&format!(
+			"\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{shape_json}],\"data_offsets\":[{offset},{}]}}",
+			offset + bytes
+		));
+		for value in values.iter() {
+			payload.extend_from_slice(&value.to_le_bytes());
+		}
+		offset += bytes;
+	}
+	header.push('}');
+	let mut file = Vec::new();
+	file.extend_from_slice(&(header.len() as u64).to_le_bytes());
+	file.extend_from_slice(header.as_bytes());
+	file.extend_from_slice(&payload);
+	std::fs::write(path, file).expect("write safetensors fixture");
+}
+
+fn read_f32_values(source: &oa::ml::SafeTensorsSource, name: &str) -> oa::Result<Vec<f32>> {
+	let bytes = source.f32_bytes(name)?;
+	Ok(
+		bytes
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.map(|chunk| f32::from_le_bytes(*chunk))
+			.collect(),
+	)
+}

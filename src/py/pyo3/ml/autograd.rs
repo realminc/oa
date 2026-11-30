@@ -83,6 +83,15 @@ impl PythonGradientTape {
 		self.inner.backward(&root.inner).map_err(python_error)
 	}
 
+	/// Watch a parameter so backward accumulates its adjoint into the leaf.
+	///
+	/// Module forwards register their parameters automatically; raw
+	/// matrix-operation compositions that use `parameter.data` directly must
+	/// watch the parameter explicitly or its gradient is silently dropped.
+	pub fn watch(&self, parameter: &PythonParameter) -> PyResult<()> {
+		self.inner.watch(&parameter.inner).map_err(python_error)
+	}
+
 	/// Close the recording scope without running backward.
 	pub fn close(&self) {
 		self.inner.close();

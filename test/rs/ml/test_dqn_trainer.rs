@@ -18,7 +18,7 @@ test_vk!(
 	dqn_trainer_matches_donor_update_and_target_cadence,
 	runtime,
 	{
-		let mut replay = ReplayBuffer::new(
+		let replay = ReplayBuffer::new(
 			&runtime,
 			ReplayConfig {
 				capacity: 8,

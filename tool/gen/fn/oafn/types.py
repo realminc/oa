@@ -44,12 +44,17 @@ def validate_types_schema(schema: dict[str, Any]) -> None:
 	names: set[str] = set()
 	for record in types:
 		where = f"{domain.title()} types"
-		require(isinstance(record, dict) and set(record) in (_TYPE_RECORD_KEYS, _TYPE_RECORD_KEYS | {"mappings"}), f"{where} record is incomplete or unknown")
+		require(isinstance(record, dict) and _TYPE_RECORD_KEYS <= record.keys()
+			and record.keys() <= _TYPE_RECORD_KEYS | {"mappings", "default_constructor"},
+			f"{where} record is incomplete or unknown")
 		name = record["name"]
 		require(isinstance(name, str) and IDENTIFIER.fullmatch(name), f"{where} name is invalid")
 		validate_unique(name, names, where)
 		require(isinstance(record["kind"], str) and record["kind"] in {"struct", "enum"} and isinstance(record["visibility"], str) and record["visibility"] in {"pub", ""}, f"{where} {name} kind/visibility is invalid")
 		validate_type_class(name, record["class"], record["kind"], record["visibility"] == "pub", f"{where} {name}")
+		if "default_constructor" in record:
+			require(record["default_constructor"] is True and record["kind"] == "struct"
+				and record["visibility"] == "pub", f"{where} {name} default constructor requires a public struct")
 		require(isinstance(record["doc"], str) and "\n" not in record["doc"], f"{where} {name} docs are invalid")
 		derives = record["derive"]
 		require(isinstance(derives, list) and all(
@@ -64,5 +69,13 @@ def generate_types_file(schema: dict[str, Any], schema_hash: str, schema_name: s
 	imports = schema.get("imports") or []
 	if imports:
 		text += "\n".join(imports) + "\n"
-	text += "\n".join(generate_type(record) + "\n" for record in schema["types"])
+	for record in schema["types"]:
+		text += generate_type(record) + "\n"
+		if record.get("default_constructor"):
+			text += (
+				f"impl {record['name']} {{\n"
+				"/// Construct the default value.\n"
+				"#[inline]\n#[must_use]\n"
+				"pub fn new() -> Self {\nSelf::default()\n}\n}\n\n"
+			)
 	return text

@@ -1,5 +1,19 @@
 //! Explicit host observations for machine-learning metrics.
 
+mod classification;
+mod confusion;
+mod perplexity;
+mod regression;
+mod topk;
+mod weighted;
+
+pub use classification::AccuracyCount;
+pub use confusion::ConfusionCounts;
+pub use perplexity::Perplexity;
+pub use regression::RegressionErrors;
+pub use topk::TopKAccuracy;
+pub use weighted::WeightedMean;
+
 use crate::{DType, Error, Matrix, Result, matrix};
 
 /// Read one scalar FP32 loss value.

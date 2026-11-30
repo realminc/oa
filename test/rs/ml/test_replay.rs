@@ -42,7 +42,7 @@ test_vk!(
 	replay_buffer_wraparound_and_seeded_sampling_match_donor_oracle,
 	runtime,
 	{
-		let mut replay = ReplayBuffer::new(
+		let replay = ReplayBuffer::new(
 			&runtime,
 			ReplayConfig {
 				capacity: 5,
@@ -145,7 +145,7 @@ test_vk!(
 	replay_buffer_reset_and_contract_failures_are_explicit,
 	runtime,
 	{
-		let mut replay = ReplayBuffer::new(
+		let replay = ReplayBuffer::new(
 			&runtime,
 			ReplayConfig {
 				capacity: 3,

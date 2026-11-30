@@ -42,6 +42,64 @@ impl Module for CheckpointModule {
 	}
 }
 
+#[test]
+fn run_state_round_trips_and_rejects_corruption() {
+	let directory = std::env::temp_dir().join(format!("oars-runstate-{}", std::process::id()));
+	std::fs::create_dir_all(&directory).expect("create run state directory");
+	let path = directory.join("run.state");
+	let state = oa::ml::RunState {
+		epoch: 7,
+		loader_cursor: 13,
+		scaler: Some(oa::ml::optim::GradScalerState {
+			scale: 1024.0,
+			growth_tracker: 41,
+		}),
+	};
+	oa::ml::save_run_state(&path, &state).expect("save run state");
+	let loaded = oa::ml::load_run_state(&path).expect("load run state");
+	assert_eq!(loaded, state);
+	// Scaler-free runs round-trip the absent state, not a zeroed one.
+	let bare = oa::ml::RunState {
+		scaler: None,
+		..state
+	};
+	oa::ml::save_run_state(&path, &bare).expect("save bare");
+	assert_eq!(oa::ml::load_run_state(&path).expect("load bare"), bare);
+	// Corruption fails closed: magic, truncation, and trailing bytes all reject.
+	let good = std::fs::read(&path).expect("read committed bytes");
+	let mut bad_magic = good.clone();
+	bad_magic[0] ^= 0xff;
+	std::fs::write(&path, &bad_magic).expect("write bad magic");
+	assert!(oa::ml::load_run_state(&path).is_err());
+	std::fs::write(&path, &good[..good.len() - 1]).expect("write truncated");
+	assert!(oa::ml::load_run_state(&path).is_err());
+	let mut extended = good.clone();
+	extended.push(0);
+	std::fs::write(&path, &extended).expect("write extended");
+	assert!(oa::ml::load_run_state(&path).is_err());
+	std::fs::remove_dir_all(&directory).expect("remove run state directory");
+}
+
+#[test]
+fn run_state_commit_leaves_no_temporary_file() {
+	let directory = std::env::temp_dir().join(format!("oars-runstate-atomic-{}", std::process::id()));
+	std::fs::create_dir_all(&directory).expect("create directory");
+	let path = directory.join("run.state");
+	let state = oa::ml::RunState {
+		epoch: 0,
+		loader_cursor: 0,
+		scaler: None,
+	};
+	oa::ml::save_run_state(&path, &state).expect("save");
+	let entries = std::fs::read_dir(&directory)
+		.expect("read dir")
+		.collect::<std::result::Result<Vec<_>, _>>()
+		.expect("collect");
+	assert_eq!(entries.len(), 1);
+	assert_eq!(entries[0].file_name(), "run.state");
+	std::fs::remove_dir_all(&directory).expect("remove directory");
+}
+
 test_vk!(
 	native_oam_roundtrip_integrity_and_legacy_checksums,
 	runtime,
@@ -226,14 +284,164 @@ test_vk!(
 		train_linear_once(&muon_destination, &input, &targets, &mut restored_muon)?;
 		assert_module_parameters_equal(&muon_source, &muon_destination)?;
 
+		// Momentum SGD round-trips its live momentum buffers: after restore,
+		// continuation training must reproduce the uninterrupted run exactly.
 		let momentum_model = oa::ml::nn::Linear::new_with_seed(2, 2, 0x4d4f_4d45)?;
 		let mut momentum = Sgd::new(momentum_model.all_parameters()?, 0.05, 0.9, 0.0)?;
 		train_linear_once(&momentum_model, &input, &targets, &mut momentum)?;
-		let error = oa::ml::save_checkpoint(directory.join("momentum.oam"), &momentum_model, &momentum)
-			.expect_err("live SGD momentum was silently omitted from .oam");
-		assert_eq!(error.kind(), oa::ErrorKind::FailedPrecondition);
+		let momentum_path = directory.join("momentum.oam");
+		oa::ml::save_checkpoint(&momentum_path, &momentum_model, &momentum)?;
+		let momentum_destination = oa::ml::nn::Linear::new_with_seed(2, 2, 17)?;
+		let mut restored_momentum = Sgd::new(momentum_destination.all_parameters()?, 0.5, 0.9, 0.0)?;
+		oa::ml::load_checkpoint(
+			&momentum_path,
+			&momentum_destination,
+			&mut restored_momentum,
+		)?;
+		assert_eq!(restored_momentum.step_count(), 1);
+		assert_eq!(restored_momentum.learning_rate(), 0.05);
+		assert_module_parameters_equal(&momentum_model, &momentum_destination)?;
+		// The continuation step is momentum-dominated: with coefficient 0.9 the
+		// carried velocity drives most of the update, so equal post-restore
+		// parameters prove the momentum buffers themselves round-tripped.
+		train_linear_once(&momentum_model, &input, &targets, &mut momentum)?;
+		train_linear_once(
+			&momentum_destination,
+			&input,
+			&targets,
+			&mut restored_momentum,
+		)?;
+		assert_module_parameters_equal(&momentum_model, &momentum_destination)?;
+
+		// Grouped AdamW: differential construction does not change the wire
+		// contract — moments and step round-trip and continuation agrees.
+		let grouped_model = oa::ml::nn::Linear::new_with_seed(2, 2, 0x4752_5050)?;
+		let mut grouped_parameters = grouped_model.all_parameters()?;
+		let second = grouped_parameters.split_off(1);
+		let mut grouped = AdamW::new_with_groups(
+			vec![
+				oa::ml::optim::ParameterGroup::new("first", grouped_parameters),
+				oa::ml::optim::ParameterGroup::new("second", second).with_lr_scale(2.0),
+			],
+			0.02,
+			0.9,
+			0.999,
+			1.0e-8,
+			0.01,
+		)?;
+		train_linear_once(&grouped_model, &input, &targets, &mut grouped)?;
+		let grouped_path = directory.join("grouped.oam");
+		oa::ml::save_checkpoint(&grouped_path, &grouped_model, &grouped)?;
+		let grouped_destination = oa::ml::nn::Linear::new_with_seed(2, 2, 29)?;
+		let mut dest_parameters = grouped_destination.all_parameters()?;
+		let dest_second = dest_parameters.split_off(1);
+		let mut restored_grouped = AdamW::new_with_groups(
+			vec![
+				oa::ml::optim::ParameterGroup::new("first", dest_parameters),
+				oa::ml::optim::ParameterGroup::new("second", dest_second).with_lr_scale(2.0),
+			],
+			0.5,
+			0.9,
+			0.999,
+			1.0e-8,
+			0.01,
+		)?;
+		oa::ml::load_checkpoint(&grouped_path, &grouped_destination, &mut restored_grouped)?;
+		assert_eq!(restored_grouped.step_count(), 1);
+		assert_eq!(restored_grouped.learning_rate(), 0.02);
+		train_linear_once(&grouped_model, &input, &targets, &mut grouped)?;
+		train_linear_once(
+			&grouped_destination,
+			&input,
+			&targets,
+			&mut restored_grouped,
+		)?;
+		assert_module_parameters_equal(&grouped_model, &grouped_destination)?;
 
 		std::fs::remove_dir_all(directory).expect("remove optimizer checkpoint directory");
+		Ok(())
+	}
+);
+
+test_vk!(
+	checkpoint_manager_commits_and_rotates_run_state_pairs,
+	runtime,
+	{
+		let directory = std::env::temp_dir().join(format!(
+			"oars-checkpoint-runstate-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.expect("system clock predates Unix epoch")
+				.as_nanos()
+		));
+		let config = oa::ml::CheckpointManagerConfig {
+			directory: directory.clone(),
+			model_name: "Tiny".to_owned(),
+			context: "train".to_owned(),
+			max_keep: 1,
+			save_best: false,
+			metric_name: "loss".to_owned(),
+			lower_is_better: true,
+		};
+		let source = CheckpointModule::new(&runtime, 4.0, 9, 0)?;
+		let mut optimizer = AdamW::new(source.all_parameters()?, 0.01)?;
+		let mut manager = oa::ml::CheckpointManager::new(&runtime, config)?;
+		// Two commits: retention keeps one, so the first pair must rotate away.
+		for epoch in 0..2_u64 {
+			optimizer.step()?;
+			let state = oa::ml::RunState {
+				epoch,
+				loader_cursor: 3 + epoch as i64,
+				scaler: None,
+			};
+			manager.save_incremental_with_run_state(
+				&source,
+				&optimizer,
+				u64::from(optimizer.step_count()),
+				1.0,
+				None,
+				Some(&state),
+			)?;
+		}
+		// The latest commit's sibling round-trips through the manager.
+		let latest = manager.load_latest_run_state()?;
+		assert_eq!(latest.epoch, 1);
+		assert_eq!(latest.loader_cursor, 4);
+		// Rotation removed the evicted pair together: exactly one .oam and one
+		// .runstate survive, with matching stems.
+		let entries = std::fs::read_dir(manager.incremental_directory())
+			.expect("read incremental directory")
+			.collect::<std::io::Result<Vec<_>>>()
+			.expect("collect entries");
+		let mut stems: Vec<_> = entries
+			.iter()
+			.map(|entry| {
+				entry
+					.path()
+					.file_stem()
+					.expect("stem")
+					.to_string_lossy()
+					.into_owned()
+			})
+			.collect();
+		stems.sort_unstable();
+		assert_eq!(entries.len(), 2);
+		assert_eq!(stems[0], stems[1]);
+		let mut extensions: Vec<_> = entries
+			.iter()
+			.map(|entry| {
+				entry
+					.path()
+					.extension()
+					.expect("extension")
+					.to_string_lossy()
+					.into_owned()
+			})
+			.collect();
+		extensions.sort_unstable();
+		assert_eq!(extensions, ["oam", "runstate"]);
+		std::fs::remove_dir_all(&directory).expect("remove checkpoint directory");
 		Ok(())
 	}
 );

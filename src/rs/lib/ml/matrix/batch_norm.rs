@@ -329,7 +329,7 @@ pub(in crate::ml) fn batch_norm_2d_running_update(
 	batch_mean: &Matrix,
 	batch_variance: &Matrix,
 	momentum: f32,
-) -> Result<(Matrix, Matrix)> {
+) -> Result<()> {
 	let contract = crate::core::operation::ml::BATCH_NORM_2D_RUNNING_UPDATE;
 	let operation = contract.name();
 	let [channels] = running_mean.shape() else {
@@ -356,25 +356,15 @@ pub(in crate::ml) fn batch_norm_2d_running_update(
 		&[running_mean, running_variance, batch_mean, batch_variance],
 	)?;
 	let channels = shader_u32(*channels, "channel count", operation)?;
-	let updated_mean = Matrix::allocate(
-		running_mean.runtime(),
-		running_mean.shape().to_vec(),
-		running_mean.num_elements(),
-		DType::F32,
-	)?;
-	let updated_variance = Matrix::allocate(
-		running_mean.runtime(),
-		running_mean.shape().to_vec(),
-		running_mean.num_elements(),
-		DType::F32,
-	)?;
+	// Each invocation reads and writes its own channel. Both output bindings
+	// alias persistent state so the next execution consumes this update.
 	let buffers = [
 		BufferBinding::read(running_mean.storage()),
 		BufferBinding::read(running_variance.storage()),
 		BufferBinding::read(batch_mean.storage()),
 		BufferBinding::read(batch_variance.storage()),
-		BufferBinding::write(updated_mean.storage()),
-		BufferBinding::write(updated_variance.storage()),
+		BufferBinding::write(running_mean.storage()),
+		BufferBinding::write(running_variance.storage()),
 	];
 	let push_constants = [PushConstant::U32(channels), PushConstant::F32(momentum)];
 	let attributes = [OpAttribute::Float {
@@ -383,7 +373,7 @@ pub(in crate::ml) fn batch_norm_2d_running_update(
 	}];
 	{
 		let inputs: &[&Matrix] = &[running_mean, running_variance, batch_mean, batch_variance];
-		let outputs: &[&Matrix] = &[&updated_mean, &updated_variance];
+		let outputs: &[&Matrix] = &[running_mean, running_variance];
 		let attributes: &[OpAttribute] = &attributes;
 		let dispatch = ComputeDispatch {
 			kernel: KernelId::MlBatchNorm2dRunningUpdateF32,
@@ -411,8 +401,7 @@ pub(in crate::ml) fn batch_norm_2d_running_update(
 				attributes,
 			},
 		)
-	}?;
-	Ok((updated_mean, updated_variance))
+	}
 }
 
 #[allow(

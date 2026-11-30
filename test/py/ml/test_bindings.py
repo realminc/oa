@@ -6,9 +6,9 @@ Coverage strategy
 * Plain config/metrics structs verify all getter values against the
   constructor arguments (round-trip contract).
 * Enum types verify member identity and token() strings.
-* Stateful objects (LossMetric, EarlyStopping, ValidationMetric,
-  ValidationResult, Validation, LearningRateScheduler, PhaseSchedule,
-  SequentialScheduler, ProgressBar, TrainingSummary, CsvLogger) exercise
+* Stateful objects (LossMetric, EarlyStoppingCallback, ValidationMetric,
+  ValidationResult, ValidationCallback, LearningRateCallback, PhaseCallback,
+  SequentialScheduler, ProgressBarCallback, SummaryCallback, CsvLoggerCallback) exercise
   their public methods with minimal realistic inputs.
 * CheckpointManagerConfig round-trips all fields (the full manager requires
   a running Runtime with GPU, so it is guarded by a hardware-availability
@@ -20,6 +20,7 @@ Coverage strategy
 """
 
 import math
+import os
 import unittest
 
 import oa
@@ -54,21 +55,21 @@ class MlExportInventoryTest(unittest.TestCase):
 		# Training data / callbacks
 		"GpuTimingStats",
 		"TrainingSnapshot",
-		"ItTrainingConfig",
+		"TrainingConfig",
 		"LossAggregation",
 		"LossMetric",
 		"EarlyStopMode",
-		"ProgressBar",
-		"TrainingSummary",
-		"EarlyStopping",
-		"ItRolloutTrainingConfig",
-		"CsvLogger",
+		"ProgressBarCallback",
+		"SummaryCallback",
+		"EarlyStoppingCallback",
+		"RolloutTrainingConfig",
+		"CsvLoggerCallback",
 		"ValidationResult",
 		"ValidationMetric",
-		"Validation",
-		"LearningRateScheduler",
+		"ValidationCallback",
+		"LearningRateCallback",
 		"TrainingPhase",
-		"PhaseSchedule",
+		"PhaseCallback",
 		"SequentialScheduler",
 		# RL trainer configs / metrics
 		"PpoTrainerConfig",
@@ -171,9 +172,9 @@ class GpuTimingStatsTest(unittest.TestCase):
 		self.assertTrue(hasattr(oa.ml, "GpuTimingStats"))
 
 
-class ItTrainingConfigTest(unittest.TestCase):
+class TrainingConfigTest(unittest.TestCase):
 	def test_round_trips_all_constructor_args(self) -> None:
-		cfg = oa.ml.ItTrainingConfig(
+		cfg = oa.ml.TrainingConfig(
 			total_steps=1000,
 			initial_step=10,
 			steps_per_epoch=100,
@@ -195,17 +196,22 @@ class ItTrainingConfigTest(unittest.TestCase):
 		self.assertEqual(cfg.source_unit, "byte")
 		self.assertEqual(cfg.timer_name, "my_step")
 		self.assertTrue(cfg.enable_gpu_timing)
-		self.assertIn("ItTrainingConfig", repr(cfg))
+		self.assertIn("TrainingConfig", repr(cfg))
 
 	def test_defaults_produce_valid_object(self) -> None:
-		cfg = oa.ml.ItTrainingConfig()
+		cfg = oa.ml.TrainingConfig()
 		self.assertEqual(cfg.total_steps, 0)
 		self.assertFalse(cfg.enable_gpu_timing)
 
 
-class ItRolloutTrainingConfigTest(unittest.TestCase):
+class RolloutTrainingConfigTest(unittest.TestCase):
+	def test_default_construction(self) -> None:
+		cfg = oa.ml.RolloutTrainingConfig()
+		self.assertEqual(cfg.rollouts, 0)
+		self.assertEqual(cfg.timer_name, "rl_update")
+
 	def test_round_trips_all_fields(self) -> None:
-		cfg = oa.ml.ItRolloutTrainingConfig(
+		cfg = oa.ml.RolloutTrainingConfig(
 			rollouts=50,
 			horizon=200,
 			environments=4,
@@ -219,7 +225,7 @@ class ItRolloutTrainingConfigTest(unittest.TestCase):
 		self.assertEqual(cfg.update_epochs, 8)
 		self.assertEqual(cfg.timer_name, "rl_step")
 		self.assertFalse(cfg.enable_gpu_timing)
-		self.assertIn("ItRolloutTrainingConfig", repr(cfg))
+		self.assertIn("RolloutTrainingConfig", repr(cfg))
 
 
 class LossAggregationTest(unittest.TestCase):
@@ -250,21 +256,43 @@ class EarlyStopModeTest(unittest.TestCase):
 		self.assertNotEqual(oa.ml.EarlyStopMode.Min, oa.ml.EarlyStopMode.Max)
 
 
-class EarlyStoppingTest(unittest.TestCase):
+class EarlyStoppingCallbackTest(unittest.TestCase):
 	def test_constructs_with_defaults(self) -> None:
-		es = oa.ml.EarlyStopping()
+		es = oa.ml.EarlyStoppingCallback()
 		self.assertFalse(es.should_stop)
 		self.assertTrue(math.isfinite(es.best) or math.isinf(es.best))
 		self.assertEqual(es.bad_epochs, 0)
-		self.assertIn("EarlyStopping", repr(es))
+		self.assertIn("EarlyStoppingCallback", repr(es))
 
 	def test_rejects_invalid_patience(self) -> None:
 		with self.assertRaises(Exception):
-			oa.ml.EarlyStopping(patience=0)
+			oa.ml.EarlyStoppingCallback(patience=0)
 
 	def test_rejects_negative_min_delta(self) -> None:
 		with self.assertRaises(Exception):
-			oa.ml.EarlyStopping(min_delta=-1.0)
+			oa.ml.EarlyStoppingCallback(min_delta=-1.0)
+
+	def test_with_validation_metric_constructs(self) -> None:
+		def _evaluate(_snap: oa.ml.TrainingSnapshot) -> oa.ml.ValidationResult:
+			return oa.ml.ValidationResult(loss=0.5, batches=1, samples=16)
+
+		validation = oa.ml.ValidationCallback(_evaluate, metric_name="val_loss")
+		es = oa.ml.EarlyStoppingCallback.with_validation_metric(
+			2, 0.0, oa.ml.EarlyStopMode.Min, validation.metric(),
+		)
+		self.assertFalse(es.should_stop)
+		self.assertEqual(es.bad_epochs, 0)
+		self.assertIn("EarlyStoppingCallback", repr(es))
+
+	def test_with_validation_metric_rejects_invalid_patience(self) -> None:
+		def _evaluate(_snap: oa.ml.TrainingSnapshot) -> oa.ml.ValidationResult:
+			return oa.ml.ValidationResult(loss=0.5, batches=1, samples=16)
+
+		validation = oa.ml.ValidationCallback(_evaluate, metric_name="val_loss")
+		with self.assertRaises(Exception):
+			oa.ml.EarlyStoppingCallback.with_validation_metric(
+				0, 0.0, oa.ml.EarlyStopMode.Min, validation.metric(),
+			)
 
 
 class ValidationResultTest(unittest.TestCase):
@@ -288,7 +316,7 @@ class ValidationMetricTest(unittest.TestCase):
 		def _evaluate(_snap: oa.ml.TrainingSnapshot) -> oa.ml.ValidationResult:
 			return oa.ml.ValidationResult(loss=0.5, batches=1, samples=16)
 
-		v = oa.ml.Validation(_evaluate, metric_name="val_loss", step_interval=0)
+		v = oa.ml.ValidationCallback(_evaluate, metric_name="val_loss", step_interval=0)
 		metric = v.metric()
 		self.assertIsInstance(metric, oa.ml.ValidationMetric)
 		self.assertEqual(metric.name, "val_loss")
@@ -297,7 +325,7 @@ class ValidationMetricTest(unittest.TestCase):
 		self.assertIn("ValidationMetric", repr(metric))
 
 
-class ValidationTest(unittest.TestCase):
+class ValidationCallbackTest(unittest.TestCase):
 	def test_constructs_and_exposes_metric_handle(self) -> None:
 		call_count = [0]
 
@@ -305,22 +333,22 @@ class ValidationTest(unittest.TestCase):
 			call_count[0] += 1
 			return oa.ml.ValidationResult(loss=0.1 * call_count[0], batches=1, samples=8)
 
-		v = oa.ml.Validation(_evaluate, metric_name="test_val")
+		v = oa.ml.ValidationCallback(_evaluate, metric_name="test_val")
 		metric = v.metric()
 		self.assertEqual(metric.name, "test_val")
-		self.assertIn("Validation", repr(v))
+		self.assertIn("ValidationCallback", repr(v))
 
 	def test_raises_on_non_callable(self) -> None:
 		with self.assertRaises((TypeError, Exception)):
 			# Should raise because we pass an int, not a callable.
-			oa.ml.Validation(42)  # type: ignore[arg-type]
+			oa.ml.ValidationCallback(42)  # type: ignore[arg-type]
 
 
-class CsvLoggerTest(unittest.TestCase):
+class CsvLoggerCallbackTest(unittest.TestCase):
 	def test_stores_path(self) -> None:
-		logger = oa.ml.CsvLogger("/tmp/test_training.csv")
+		logger = oa.ml.CsvLoggerCallback("/tmp/test_training.csv")
 		self.assertEqual(logger.path(), "/tmp/test_training.csv")
-		self.assertIn("CsvLogger", repr(logger))
+		self.assertIn("CsvLoggerCallback", repr(logger))
 
 
 class TrainingPhaseTest(unittest.TestCase):
@@ -336,17 +364,17 @@ class TrainingPhaseTest(unittest.TestCase):
 			oa.ml.TrainingPhase("", 1, 10)
 
 
-class PhaseScheduleTest(unittest.TestCase):
+class PhaseCallbackTest(unittest.TestCase):
 	def test_empty_schedule_has_zero_totals(self) -> None:
-		ps = oa.ml.PhaseSchedule()
+		ps = oa.ml.PhaseCallback()
 		self.assertEqual(ps.total_epochs(), 0)
 		self.assertEqual(ps.total_steps(), 0)
 		self.assertEqual(len(ps.phases()), 0)
 		self.assertIsNone(ps.current_phase())
-		self.assertIn("PhaseSchedule", repr(ps))
+		self.assertIn("PhaseCallback", repr(ps))
 
 	def test_add_phase_accumulates_totals(self) -> None:
-		ps = oa.ml.PhaseSchedule()
+		ps = oa.ml.PhaseCallback()
 		ps.add_phase("warmup", 2, 200)
 		ps.add_phase("train", 8, 800)
 		self.assertEqual(ps.total_epochs(), 10)
@@ -356,29 +384,174 @@ class PhaseScheduleTest(unittest.TestCase):
 		self.assertEqual(ps.phases()[1].id, "train")
 
 	def test_hook_is_accepted(self) -> None:
-		ps = oa.ml.PhaseSchedule()
+		ps = oa.ml.PhaseCallback()
 		ps.add_phase("p1", 1, 10)
 		received = []
 		ps.set_on_phase_begin(lambda idx, phase: received.append((idx, phase.id)))
 		# The hook is not called until the schedule is driven by a training loop.
 		self.assertEqual(len(ps.phases()), 1)
 
+	@unittest.skipUnless(
+		HAS_GPU or "OA_TEST_DEVICE_INDEX" in os.environ, "requires a Vulkan compute device",
+	)
+	def test_training_invokes_registered_phase_hook(self) -> None:
+		device = os.environ.get("OA_TEST_DEVICE_INDEX")
+		runtime = oa.Runtime(device=int(device) if device is not None else None)
+		model = oa.ml.Linear(1, 1, seed=0, runtime=runtime)
+		optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.001)
+		config = oa.ml.TrainingConfig(total_steps=1, steps_per_epoch=1, batch_size=1)
+		training = oa.ml.Training(optimizer, config, runtime=runtime)
+		phase = oa.ml.PhaseCallback()
+		phase.add_phase("warmup", 1, 1)
+		entered = []
+		phase.set_on_phase_begin(lambda index, value: entered.append((index, value.id)))
+		training.add_callback(phase)
 
-class LearningRateSchedulerTest(unittest.TestCase):
+		inputs = oa.Matrix.new_from_f32([1, 1], [1.0], runtime=runtime)
+		targets = oa.Matrix.new_from_f32([1, 1], [0.0], runtime=runtime)
+
+		def record(batch):
+			with oa.ml.GradientTape() as tape:
+				loss = oa.ml.loss.mse(model.forward(batch), targets)
+				tape.backward(loss)
+			return loss
+
+		self.assertTrue(training.step(lambda: inputs, record))
+		training.finish()
+		self.assertEqual(entered, [(0, "warmup")])
+
+
+class CommittedMetricsBusTest(unittest.TestCase):
+	"""Python callbacks participate in the committed-metrics history bus."""
+
+	@unittest.skipUnless(
+		HAS_GPU or "OA_TEST_DEVICE_INDEX" in os.environ, "requires a Vulkan compute device",
+	)
+	def test_custom_callback_commits_and_reads_the_bus(self) -> None:
+		device = os.environ.get("OA_TEST_DEVICE_INDEX")
+		runtime = oa.Runtime(device=int(device) if device is not None else None)
+		model = oa.ml.Linear(1, 1, seed=0, runtime=runtime)
+		optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.001)
+		config = oa.ml.TrainingConfig(total_steps=2, steps_per_epoch=1, batch_size=1)
+		training = oa.ml.Training(optimizer, config, runtime=runtime)
+
+		stashed = []
+		observed = []
+
+		class AccuracyCommit:
+			def on_epoch_end(self, snapshot, ctx):
+				# Train loss auto-commit lands before any callback commit.
+				observed.append(ctx.latest_committed("train", "loss"))
+				ctx.commit_metric("train", "accuracy", 0.5 + snapshot.epoch * 0.1)
+				stashed.append(ctx)
+
+		training.add_callback(AccuracyCommit())
+
+		inputs = oa.Matrix.new_from_f32([1, 1], [1.0], runtime=runtime)
+		targets = oa.Matrix.new_from_f32([1, 1], [0.0], runtime=runtime)
+
+		def record(batch):
+			with oa.ml.GradientTape() as tape:
+				loss = oa.ml.loss.mse(model.forward(batch), targets)
+				tape.backward(loss)
+			return loss
+
+		training.step(lambda: inputs, record)
+		training.step(lambda: inputs, record)
+		training.finish()
+
+		# Both boundaries saw the lifecycle's own train/loss commit first.
+		self.assertEqual(len(observed), 2)
+		self.assertTrue(all(value is not None for value in observed))
+
+		entries = training.committed_metrics()
+		accuracy = [e for e in entries if e.name == "accuracy"]
+		self.assertEqual(len(accuracy), 2)
+		self.assertEqual([e.epoch for e in accuracy], [1, 2])
+		self.assertAlmostEqual(accuracy[0].value, 0.6)
+		self.assertAlmostEqual(accuracy[1].value, 0.7)
+		self.assertEqual(accuracy[0].split, "train")
+		self.assertIn("accuracy", repr(accuracy[0]))
+
+		# The read surface agrees: latest-by-name lookup returns epoch 2.
+		self.assertAlmostEqual(training.committed_metric("train", "accuracy"), 0.7)
+		self.assertIsNone(training.committed_metric("validation", "accuracy"))
+
+		# Loss entries exist per boundary and order before the accuracy commits.
+		loss = [e for e in entries if e.name == "loss" and e.split == "train"]
+		self.assertEqual(len(loss), 2)
+		for epoch in (1, 2):
+			names = [e.name for e in entries if e.epoch == epoch]
+			self.assertLess(names.index("loss"), names.index("accuracy"))
+
+		# A stashed context fails closed after the hook returns.
+		with self.assertRaises(Exception):
+			stashed[0].commit_metric("train", "late", 1.0)
+
+
+class AccuracyMetricTest(unittest.TestCase):
+	"""Device-resident accuracy metric commits through the lifecycle."""
+
+	@unittest.skipUnless(
+		HAS_GPU or "OA_TEST_DEVICE_INDEX" in os.environ, "requires a Vulkan compute device",
+	)
+	def test_accuracy_metric_commits_per_epoch_in_order(self) -> None:
+		device = os.environ.get("OA_TEST_DEVICE_INDEX")
+		runtime = oa.Runtime(device=int(device) if device is not None else None)
+		model = oa.ml.Linear(2, 2, seed=0, runtime=runtime)
+		optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.01)
+		config = oa.ml.TrainingConfig(total_steps=4, steps_per_epoch=2, batch_size=2)
+		training = oa.ml.Training(optimizer, config, runtime=runtime)
+		accuracy = oa.ml.AccuracyMetric("accuracy", runtime=runtime)
+		self.assertIn("accuracy", repr(accuracy))
+		observer = accuracy.observer()
+		training.add_metric(accuracy)
+
+		def prepare():
+			return (
+				oa.Matrix.new_from_f32([2, 2], [1.0, 0.0, 0.0, 1.0], runtime=runtime),
+				oa.Matrix.new_from_u32([2], [0, 1], runtime),
+			)
+
+		def record(prepared):
+			inputs, targets = prepared
+			with oa.ml.GradientTape() as tape:
+				logits = model.forward(inputs)
+				loss = oa.ml.loss.cross_entropy(logits, targets)
+				tape.backward(loss)
+			observer.observe(logits, targets)
+			return loss
+
+		for _ in range(4):
+			if not training.step(prepare, record):
+				break
+		entries = training.committed_metrics()
+		training.finish()
+
+		accuracy_entries = [e for e in entries if e.name == "accuracy"]
+		self.assertEqual(len(accuracy_entries), 2)
+		self.assertTrue(all(e.split == "train" for e in accuracy_entries))
+		self.assertTrue(all(0.0 <= e.value <= 1.0 for e in accuracy_entries))
+		for epoch in (1, 2):
+			names = [e.name for e in entries if e.epoch == epoch]
+			self.assertLess(names.index("loss"), names.index("accuracy"))
+
+
+class LearningRateCallbackTest(unittest.TestCase):
 	def test_wraps_cosine_scheduler(self) -> None:
 		cosine = oa.ml.CosineScheduler(
 			initial_lr=0.1, final_lr=0.0, total_steps=1000
 		)
-		wrapper = oa.ml.LearningRateScheduler(cosine)
-		self.assertIn("LearningRateScheduler", repr(wrapper))
+		wrapper = oa.ml.LearningRateCallback(cosine)
+		self.assertIn("LearningRateCallback", repr(wrapper))
 
 	def test_wraps_arbitrary_python_object(self) -> None:
 		class ConstantSchedule:
 			def learning_rate(self, step: int) -> float:
 				return 0.01
 
-		wrapper = oa.ml.LearningRateScheduler(ConstantSchedule())
-		self.assertIn("LearningRateScheduler", repr(wrapper))
+		wrapper = oa.ml.LearningRateCallback(ConstantSchedule())
+		self.assertIn("LearningRateCallback", repr(wrapper))
 
 
 class SequentialSchedulerTest(unittest.TestCase):
@@ -405,17 +578,17 @@ class SequentialSchedulerTest(unittest.TestCase):
 			oa.ml.SequentialScheduler([], milestones=[])
 
 
-class ProgressBarTest(unittest.TestCase):
+class ProgressBarCallbackTest(unittest.TestCase):
 	@require_gpu
 	def test_render_line_returns_non_empty_string(self) -> None:
 		runtime = oa.Runtime()
 		# Instead, just verify render_line accepts the right argument types.
-		cfg = oa.ml.ItTrainingConfig(
+		cfg = oa.ml.TrainingConfig(
 			total_steps=10, steps_per_epoch=5, batch_size=1
 		)
-		pb = oa.ml.ProgressBar(width=10)
+		pb = oa.ml.ProgressBarCallback(width=10)
 		pb.set_show_epoch_header(False)
-		self.assertIn("ProgressBar", repr(pb))
+		self.assertIn("ProgressBarCallback", repr(pb))
 
 
 class RolloutTrainingPhaseTest(unittest.TestCase):
@@ -713,12 +886,73 @@ class TrainingProgramTest(unittest.TestCase):
 		prog = oa.ml.TrainingProgram.capture(self.optimizer, self._step_fn, runtime=self.runtime)
 		self.assertIn("TrainingProgram", repr(prog))
 
+	def test_margin_and_probabilistic_losses_match_host_oracles(self) -> None:
+		"""Python parity: the margin/probabilistic loss family binds with exact values."""
+		from oa.ml import loss as losses
+
+		runtime = self.runtime
+		a = oa.Matrix.new_from_f32([2], [1.0, 2.0], runtime=runtime)
+		b = oa.Matrix.new_from_f32([2], [1.5, 1.0], runtime=runtime)
+		target_pm = oa.Matrix.new_from_f32([2], [1.0, -1.0], runtime=runtime)
+
+		# margin_ranking: max(0, -y*(x1-x2) + margin) elementwise-mean.
+		# x1-x2 = [-0.5, 1.0], y = [1, -1] → losses [1.0, 1.5] → mean 1.25.
+		value = losses.margin_ranking(a, b, target_pm, 0.5).read_f32()[0]
+		self.assertAlmostEqual(value, 1.25, places=5)
+
+		# soft_margin: mean(log(1 + exp(-y*x)))
+		import math
+
+		expected = (math.log1p(math.exp(-1.0)) + math.log1p(math.exp(2.0))) / 2.0
+		value = losses.soft_margin(a, target_pm).read_f32()[0]
+		self.assertAlmostEqual(value, expected, places=5)
+
+		# kl_div / nll / poisson_nll produce finite scalars on valid inputs
+		logged = oa.Matrix.new_from_f32([1, 2], [math.log(0.5), math.log(0.25)], runtime=runtime)
+		classes = oa.Matrix.new_from_i32([1, 1], [0], runtime=runtime)
+		self.assertAlmostEqual(losses.nll(logged, classes).read_f32()[0], -math.log(0.5), places=5)
+		positive = oa.Matrix.new_from_f32([2], [0.5, 0.5], runtime=runtime)
+		self.assertTrue(math.isfinite(losses.poisson_nll(a, positive).read_f32()[0]))
+		logged_target = oa.Matrix.new_from_f32([1, 2], [0.5, 0.25], runtime=runtime)
+		self.assertTrue(math.isfinite(losses.kl_div(logged, logged_target).read_f32()[0]))
+
+		# triplet/cosine embedding and multi-margin bind with correct arity
+		anchor = oa.Matrix.new_from_f32([1, 2], [1.0, 0.0], runtime=runtime)
+		positive_row = oa.Matrix.new_from_f32([1, 2], [0.9, 0.1], runtime=runtime)
+		negative_row = oa.Matrix.new_from_f32([1, 2], [-1.0, 0.0], runtime=runtime)
+		self.assertTrue(
+			math.isfinite(losses.triplet_margin(anchor, positive_row, negative_row, 1.0).read_f32()[0])
+		)
+		cos_target = oa.Matrix.new_from_f32([1, 1], [1.0], runtime=runtime)
+		self.assertTrue(
+			math.isfinite(losses.cosine_embedding(anchor, positive_row, cos_target, 0.0).read_f32()[0])
+		)
+		multi_input = oa.Matrix.new_from_f32([1, 3], [0.5, 1.0, -0.5], runtime=runtime)
+		multi_target = oa.Matrix.new_from_i32([1, 1], [1], runtime=runtime)
+		self.assertTrue(math.isfinite(losses.multi_margin(multi_input, multi_target, 1.0).read_f32()[0]))
+		full_var = oa.Matrix.new_from_f32([2], [1.0, 1.0], runtime=runtime)
+		self.assertTrue(math.isfinite(losses.gaussian_nll(a, b, full_var, 1e-6, False).read_f32()[0]))
+		mlsm_target = oa.Matrix.new_from_f32([1, 3], [0.0, 1.0, 0.0], runtime=runtime)
+		self.assertTrue(math.isfinite(losses.multi_label_soft_margin(multi_input, mlsm_target, None).read_f32()[0]))
+
 	def test_loss_matrix_is_scalar_f32(self) -> None:
 		prog = oa.ml.TrainingProgram.capture(self.optimizer, self._step_fn, runtime=self.runtime)
 		loss_mat = prog.loss()
 		self.assertIsInstance(loss_mat, oa.Matrix)
 		self.assertEqual(loss_mat.dtype, "f32")
 		self.assertEqual(loss_mat.shape, [])
+
+	def test_loss_only_step_fails_gradient_precondition(self) -> None:
+		"""Backward is caller-owned: a step that skips tape.backward must fail."""
+
+		def loss_only() -> "oa.Matrix":
+			x = oa.Matrix.new_from_f32([1, 4], [1.0, 2.0, 3.0, 4.0], runtime=self.runtime)
+			target = oa.Matrix.new_from_f32([1, 1], [0.0], runtime=self.runtime)
+			with oa.ml.GradientTape():
+				return oa.ml.loss.mse(self.linear(x), target)
+
+		with self.assertRaises(Exception):
+			oa.ml.TrainingProgram.capture(self.optimizer, loss_only, runtime=self.runtime)
 
 
 
@@ -1109,17 +1343,17 @@ class TrainerMetricsFromGpuTest(unittest.TestCase):
 		self.assertIn("DqnTrainerMetrics", repr(m))
 
 
-# ── TrainingSummary ────────────────────────────────────────────────────────────
+# ── SummaryCallback ────────────────────────────────────────────────────────────
 
-class TrainingSummaryTest(unittest.TestCase):
+class SummaryCallbackTest(unittest.TestCase):
 	def test_constructs_and_repr(self) -> None:
-		summary = oa.ml.TrainingSummary()
-		self.assertIn("TrainingSummary", repr(summary))
+		summary = oa.ml.SummaryCallback()
+		self.assertIn("SummaryCallback", repr(summary))
 
 	def test_render_report_returns_non_empty_string(self) -> None:
 		# Build a minimal snapshot for rendering.
-		cfg = oa.ml.ItTrainingConfig(total_steps=100, batch_size=8, steps_per_epoch=50)
-		summary = oa.ml.TrainingSummary(track_initial_loss=False)
+		cfg = oa.ml.TrainingConfig(total_steps=100, batch_size=8, steps_per_epoch=50)
+		summary = oa.ml.SummaryCallback(track_initial_loss=False)
 		# render_report requires a TrainingSnapshot; we need a GPU to produce one
 		# so just verify the method exists.
 		self.assertTrue(hasattr(summary, "render_report"))
@@ -1912,8 +2146,265 @@ class ParameterAndGradientTapeTest(unittest.TestCase):
 			self.assertTrue(hasattr(snap_cls, attr), f"TrainingSessionSnapshot.{attr} missing")
 
 
+class TrainingAccumulateTest(unittest.TestCase):
+	def test_training_accumulate_compounds_and_overwrites(self) -> None:
+		if not HAS_GPU:
+			self.skipTest("requires an admitted Vulkan runtime")
+		runtime = oa.Runtime()
+		target = oa.Matrix.new_from_f32([2], [1.0, 2.0], runtime=runtime)
+		value = oa.Matrix.new_from_f32([2], [0.5, 0.25], runtime=runtime)
+		accumulate_cursor = oa.Matrix.new_from_u32([2], [0, 0], runtime)
+		overwrite_cursor = oa.Matrix.new_from_u32([2], [0, 1], runtime)
 
+		# Accumulation compounds across calls: (1, 2) + 2x(0.5, 0.25) = (2, 2.5).
+		oa.ml.matrix.training_accumulate(target, value, accumulate_cursor, 1.0)
+		oa.ml.matrix.training_accumulate(target, value, accumulate_cursor, 1.0)
+		self.assertEqual(target.read_f32(), [2.0, 2.5])
+
+		# Scale applies to the increment; overwrite mode discards prior state.
+		zeros = oa.Matrix.new_from_f32([2], [0.0, 0.0], runtime=runtime)
+		oa.ml.matrix.training_accumulate(target, zeros, overwrite_cursor, 1.0)
+		self.assertEqual(target.read_f32(), [0.0, 0.0])
+		oa.ml.matrix.training_accumulate(target, value, overwrite_cursor, 2.0)
+		self.assertEqual(target.read_f32(), [1.0, 0.5])
+
+		# Shape violations are rejected without mutating the target.
+		with self.assertRaises(Exception):
+			oa.ml.matrix.training_accumulate(
+				target,
+				oa.Matrix.new_from_f32([3], [0.0, 0.0, 0.0], runtime=runtime),
+				accumulate_cursor,
+				1.0,
+			)
+		self.assertEqual(target.read_f32(), [1.0, 0.5])
+
+
+class ManagedTrainingTest(unittest.TestCase):
+	def test_fit_with_uses_shared_metrics_and_weighted_evaluation(self) -> None:
+		index = os.environ.get("OA_TEST_DEVICE_INDEX")
+		if index is None and not HAS_GPU:
+			self.skipTest("requires an admitted Vulkan runtime")
+		runtime = oa.Runtime(device=int(index) if index is not None else None)
+
+		model = oa.ml.Linear(1, 1, seed=0, runtime=runtime)
+		optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.05)
+		x = oa.Matrix.new_from_f32([3, 1], [-1, 0, 1], runtime)
+		y = oa.Matrix.new_from_f32([3, 1], [-1, 1, 3], runtime)
+		batches = [(x.slice(0, 0, 2), y.slice(0, 0, 2)), (x.slice(0, 2, 3), y.slice(0, 2, 3))]
+		evaluation = oa.ml.Training.evaluate(model.forward, iter(batches), oa.ml.loss.mse)
+		expected = oa.ml.metric.scalar_loss(oa.ml.loss.mse(model.forward(x), y))
+		self.assertAlmostEqual(evaluation.loss, expected, places=6)
+		self.assertEqual((evaluation.batches, evaluation.samples), (2, 3))
+
+		training = oa.ml.Training(optimizer, runtime=runtime)
+		training.add_metric(oa.ml.LossMetric("batch loss", oa.ml.LossAggregation.Mean))
+		history = training.fit_with(batches, lambda inputs, targets: oa.ml.loss.mse(model.forward(inputs), targets), epochs=2)
+		self.assertEqual((history.snapshot.step_count, history.snapshot.total_samples), (4, 6))
+		self.assertEqual([(epoch.batches, epoch.samples) for epoch in history.epochs], [(2, 3), (2, 3)])
+		self.assertEqual(history.epochs[0].metrics[0][0], "batch loss")
+		self.assertLess(oa.ml.Training.evaluate(model.forward, batches, oa.ml.loss.mse).loss, expected)
+
+
+	def test_fit_exact_resume_matches_uninterrupted_run(self) -> None:
+		index = os.environ.get("OA_TEST_DEVICE_INDEX")
+		if index is None and not HAS_GPU:
+			self.skipTest("requires an admitted Vulkan runtime")
+		runtime = oa.Runtime(device=int(index) if index is not None else None)
+		x = oa.Matrix.new_from_f32([8, 1], [-4, -3, -2, -1, 0, 1, 2, 3], runtime)
+		labels = [0, 0, 0, 0, 1, 1, 1, 1]
+		make_loader = lambda: oa.data.DataLoader.classification(
+			x, labels, batch_size=2, shuffle=True, seed=42, runtime=runtime
+		)
+		loss = oa.ml.loss.cross_entropy
+
+		def weights_of(model):
+			return [v for p in model.all_parameters() for v in p.data().read_f32()]
+
+		# Uninterrupted reference: four epochs in one run.
+		model = oa.ml.Linear(1, 2, seed=17, runtime=runtime)
+		optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.02)
+		oa.ml.Training(optimizer, runtime=runtime).fit(model, make_loader(), loss, epochs=4)
+		reference = weights_of(model)
+
+		from tempfile import TemporaryDirectory
+		with TemporaryDirectory() as directory:
+			config = oa.ml.CheckpointManagerConfig(directory=directory, model_name="resume")
+			manager = oa.ml.CheckpointManager(config, runtime=runtime)
+			model = oa.ml.Linear(1, 2, seed=17, runtime=runtime)
+			optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.02)
+			calls = []
+
+			def validate():
+				report = oa.ml.Training.evaluate(model.forward, make_loader(), loss)
+				calls.append(1)
+				return oa.ml.ValidationResult(10.0 - len(calls), report.batches, report.samples)
+
+			oa.ml.Training(optimizer, runtime=runtime).fit(
+				model, make_loader(), loss, epochs=2, validation=validate, checkpoint=manager
+			)
+			# Fresh-process-shaped resume: new model and optimizer restored
+			# through the checkpoint pair, fitting the remaining budget.
+			model = oa.ml.Linear(1, 2, seed=0xFFFF, runtime=runtime)
+			optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.5)
+			# Python checkpoints flow through positional parameter lists; the
+			# latest incremental is the highest-step artifact in the directory.
+			import glob
+			artifacts = glob.glob(os.path.join(directory, "resume", "checkpoint", "*.oam"))
+			self.assertTrue(artifacts)
+			latest = max(artifacts)
+			oa.ml.load_checkpoint(latest, model.all_parameters(), optimizer, runtime=runtime)
+			state = manager.load_latest_run_state()
+			self.assertEqual((state.epoch, state.loader_cursor), (2, 0))
+			history = oa.ml.Training(optimizer, runtime=runtime).fit(
+				model, make_loader(), loss, epochs=4, resume=state
+			)
+			self.assertEqual([epoch.epoch for epoch in history.epochs], [3, 4])
+			self.assertEqual(weights_of(model), reference)
+
+	def test_data_loader_seek_restores_exact_batch_sequence(self) -> None:
+		index = os.environ.get("OA_TEST_DEVICE_INDEX")
+		if index is None and not HAS_GPU:
+			self.skipTest("requires an admitted Vulkan runtime")
+		runtime = oa.Runtime(device=int(index) if index is not None else None)
+		x = oa.Matrix.new_from_f32([16, 1], [float(i) for i in range(16)], runtime)
+		labels = [0] * 16
+		make = lambda: oa.data.DataLoader.classification(
+			x, labels, batch_size=4, shuffle=True, seed=11, runtime=runtime
+		)
+		original = make()
+		original.reset_epoch(1)
+		original.next_batch()
+		original.next_batch()
+		cursor = original.current_batch()
+		self.assertEqual(cursor, 2)
+		restored = make()
+		restored.seek(1, cursor)
+		self.assertEqual(restored.current_batch(), cursor)
+		continued, remaining = [], []
+		while True:
+			batch = restored.next_batch()
+			if batch is None:
+				break
+			continued.extend(batch[0].read_f32())
+		while True:
+			batch = original.next_batch()
+			if batch is None:
+				break
+			remaining.extend(batch[0].read_f32())
+		self.assertEqual(continued, remaining)
+		self.assertEqual(len(continued), 8)
+		with self.assertRaises(Exception):
+			restored.seek(1, 5)
+
+	def test_classification_loader_validation_and_checkpoint(self) -> None:
+		from tempfile import TemporaryDirectory
+
+		index = os.environ.get("OA_TEST_DEVICE_INDEX")
+		if index is None and not HAS_GPU:
+			self.skipTest("requires an admitted Vulkan runtime")
+		runtime = oa.Runtime(device=int(index) if index is not None else None)
+		x = oa.Matrix.new_from_f32([5, 1], [-2, -1, 0, 1, 2], runtime)
+		labels = [0, 0, 0, 1, 1]
+		loader = oa.data.DataLoader.classification
+		train = loader(x, labels, batch_size=2, shuffle=True, seed=42, runtime=runtime)
+		valid = loader(x, labels, batch_size=2, runtime=runtime)
+		subset = loader(x, labels[2:], start=2, batch_size=2, runtime=runtime)
+		inputs, targets = subset.next_batch()
+		self.assertEqual(inputs.read_f32(), [0.0, 1.0])
+		self.assertEqual(targets.read_u32(), [0, 1])
+		self.assertEqual(len(train), 3)
+		model = oa.ml.Linear(1, 2, seed=17, runtime=runtime)
+		optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.02)
+		loss = oa.ml.loss.cross_entropy
+		results = []
+		best = []
+
+		def evaluate():
+			report = oa.ml.Training.evaluate(model.forward, valid, loss, categorical_accuracy=True)
+			self.assertEqual((report.samples, report.batches), (5, 3))
+			results.append(report)
+			if len(results) == 1:
+				best.extend(model.forward(x).read_f32())
+			return oa.ml.ValidationResult(float(len(results)), report.batches, report.samples, correct=report.correct)
+
+		with TemporaryDirectory() as directory:
+			manager = oa.ml.CheckpointManager(
+				oa.ml.CheckpointManagerConfig(directory=directory, model_name="classifier"),
+				runtime=runtime,
+			)
+			run = oa.ml.Training(optimizer, runtime=runtime).fit(
+				model, train, loss, epochs=2, categorical_accuracy=True,
+				validation=evaluate, checkpoint=manager,
+			)
+			self.assertEqual(run.best_epoch, 1)
+			self.assertEqual(run.snapshot.step_count, 6)
+			self.assertEqual(optimizer.step_count, 3)
+			self.assertEqual(run.epochs[0].validation.accuracy, results[0].accuracy)
+			self.assertIn("accuracy", dict(run.epochs[0].metrics))
+			self.assertEqual(model.forward(x).read_f32(), best)
+
+	def test_training_accepts_every_native_optimizer(self) -> None:
+		index = os.environ.get("OA_TEST_DEVICE_INDEX")
+		if index is None and not HAS_GPU:
+			self.skipTest("requires an admitted Vulkan runtime")
+		runtime = oa.Runtime(device=int(index) if index is not None else None)
+		x = oa.Matrix.new_from_f32([3, 1], [-1, 0, 1], runtime)
+		y = oa.Matrix.new_from_f32([3, 1], [-1, 1, 3], runtime)
+		batches = [(x, y)]
+		constructors = [
+			lambda params: oa.ml.Sgd(params, 0.05),
+			lambda params: oa.ml.Adam(params, learning_rate=0.05),
+			lambda params: oa.ml.AdamW(params, learning_rate=0.05),
+			lambda params: oa.ml.Muon(params, learning_rate=0.02),
+		]
+		for construct in constructors:
+			with self.subTest(optimizer=construct):
+				model = oa.ml.Linear(1, 1, seed=0, runtime=runtime)
+				optimizer = construct(model.all_parameters())
+				training = oa.ml.Training(optimizer, runtime=runtime)
+				history = training.fit(
+					model, batches, oa.ml.loss.mse, epochs=2,
+				)
+				self.assertEqual(history.snapshot.step_count, 2)
+				self.assertLess(
+					oa.ml.Training.evaluate(model.forward, batches, oa.ml.loss.mse).loss,
+					oa.ml.loss.mse(oa.Matrix.new_from_f32([3, 1], [0, 0, 0], runtime), y).read_f32()[0],
+				)
+		model = oa.ml.Linear(1, 1, seed=0, runtime=runtime)
+		with self.assertRaises(TypeError):
+			oa.ml.Training(object(), runtime=runtime)
 
 
 if __name__ == "__main__":
 	unittest.main()
+
+class GradientTapeWatchTest(unittest.TestCase):
+	def setUp(self) -> None:
+		self.runtime = oa.Runtime()
+
+	def test_watch_raw_composition(self) -> None:
+		parameter = oa.ml.Parameter("raw", oa.Matrix.new_from_f32([1], [2.0], runtime=self.runtime))
+		tape = oa.ml.GradientTape()
+		tape.watch(parameter)
+		inp = oa.Matrix.new_from_f32([1], [3.0], runtime=self.runtime)
+		target = oa.Matrix.new_from_f32([1], [0.0], runtime=self.runtime)
+		output = oa.matrix.mul(inp, parameter.data())
+		loss = oa.ml.loss.mse(output, target)
+		tape.backward(loss)
+		tape.close()
+		gradient = parameter.gradient()
+		self.assertIsNotNone(gradient)
+		self.assertAlmostEqual(gradient.read_f32()[0], 36.0, places=3)
+
+	def test_unwatched_drops_gradient(self) -> None:
+		parameter = oa.ml.Parameter(
+			"unwatched", oa.Matrix.new_from_f32([1], [2.0], runtime=self.runtime)
+		)
+		tape = oa.ml.GradientTape()
+		inp = oa.Matrix.new_from_f32([1], [3.0], runtime=self.runtime)
+		target = oa.Matrix.new_from_f32([1], [0.0], runtime=self.runtime)
+		output = oa.matrix.mul(inp, parameter.data())
+		loss = oa.ml.loss.mse(output, target)
+		tape.backward(loss)
+		tape.close()
+		self.assertIsNone(parameter.gradient())

@@ -2,6 +2,65 @@ use pyo3::prelude::*;
 
 use crate::{error::python_error, runtime::PythonRuntime};
 
+/// Exact-resume training-loop position committed beside an incremental
+/// checkpoint.
+#[pyclass(name = "RunState")]
+#[derive(Clone)]
+pub(crate) struct PythonRunState {
+	pub(crate) inner: oa::ml::RunState,
+}
+
+#[pymethods]
+impl PythonRunState {
+	#[new]
+	#[pyo3(signature = (epoch, loader_cursor, scale=None, growth_tracker=None))]
+	pub fn new(
+		epoch: u64,
+		loader_cursor: i64,
+		scale: Option<f32>,
+		growth_tracker: Option<u64>,
+	) -> Self {
+		let scaler = scale.map(|scale| oa::ml::optim::GradScalerState {
+			scale,
+			growth_tracker: growth_tracker.unwrap_or(0),
+		});
+		Self {
+			inner: oa::ml::RunState {
+				epoch,
+				loader_cursor,
+				scaler,
+			},
+		}
+	}
+
+	#[getter]
+	pub fn epoch(&self) -> u64 {
+		self.inner.epoch
+	}
+
+	#[getter]
+	pub fn loader_cursor(&self) -> i64 {
+		self.inner.loader_cursor
+	}
+
+	#[getter]
+	pub fn scale(&self) -> Option<f32> {
+		self.inner.scaler.map(|scaler| scaler.scale)
+	}
+
+	#[getter]
+	pub fn growth_tracker(&self) -> Option<u64> {
+		self.inner.scaler.map(|scaler| scaler.growth_tracker)
+	}
+
+	pub fn __repr__(&self) -> String {
+		format!(
+			"RunState(epoch={}, cursor={}, scaler={:?})",
+			self.inner.epoch, self.inner.loader_cursor, self.inner.scaler
+		)
+	}
+}
+
 /// Filesystem and metric policy for checkpointing.
 #[pyclass(name = "CheckpointManagerConfig")]
 #[derive(Clone)]
@@ -102,7 +161,7 @@ pub(crate) struct PythonCheckpointManager {
 	// Keep the runtime allocation alive.
 	_runtime: Py<PythonRuntime>,
 	// 'static is sound because _runtime pins the allocation.
-	inner: oa::ml::CheckpointManager<'static>,
+	pub(crate) inner: oa::ml::CheckpointManager<'static>,
 }
 
 #[pymethods]
@@ -227,6 +286,15 @@ impl PythonCheckpointManager {
 		})
 	}
 
+	/// Load the run state committed beside the latest incremental checkpoint.
+	pub fn load_latest_run_state(&self) -> PyResult<PythonRunState> {
+		self
+			.inner
+			.load_latest_run_state()
+			.map(|inner| PythonRunState { inner })
+			.map_err(python_error)
+	}
+
 	/// Restore the latest incremental state and recover best-metric history.
 	/// Returns the restored step.
 	pub fn resume_latest_into(
@@ -257,8 +325,8 @@ fn with_module_shared_opt<R>(
 	py: Python<'_>,
 	f: impl FnOnce(&dyn oa::ml::Module, &dyn oa::ml::CheckpointOptimizer) -> oa::Result<R>,
 ) -> PyResult<R> {
-	use super::actor_critic::PythonCategoricalActorCritic;
 	use super::optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd};
+	use super::rl::actor_critic::PythonCategoricalActorCritic;
 
 	macro_rules! dispatch_model_shared {
 		([$($mty:ty),+ $(,)?]) => {
@@ -304,8 +372,8 @@ fn with_module_mut_opt<R>(
 	py: Python<'_>,
 	f: impl FnOnce(&dyn oa::ml::Module, &mut dyn oa::ml::CheckpointOptimizer) -> oa::Result<R>,
 ) -> PyResult<R> {
-	use super::actor_critic::PythonCategoricalActorCritic;
 	use super::optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd};
+	use super::rl::actor_critic::PythonCategoricalActorCritic;
 
 	macro_rules! dispatch_model {
 		([$($mty:ty),+ $(,)?]) => {
@@ -339,6 +407,7 @@ fn with_module_mut_opt<R>(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+	module.add_class::<PythonRunState>()?;
 	module.add_class::<PythonCheckpointManagerConfig>()?;
 	module.add_class::<PythonCheckpointManager>()?;
 	Ok(())

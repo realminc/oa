@@ -567,7 +567,7 @@ test_vk!(
 		assert_eq!(semantic.operations().len(), 1);
 		assert_eq!(
 			semantic.operations()[0].name(),
-			"oa::FnMatrix::matmulNtQuantized"
+			"oa::FnMatrix::matMulNtQuantized"
 		);
 		Ok(())
 	}

@@ -39,6 +39,17 @@ struct ScalerDeviceState {
 	flag: Matrix,
 }
 
+/// Resume-relevant GradScaler state: the dynamic scale and the growth
+/// counter tracking consecutive finite steps. Configuration factors are
+/// construction-time constants and do not participate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradScalerState {
+	/// Current loss scale.
+	pub scale: f32,
+	/// Consecutive finite steps toward the next growth doubling.
+	pub growth_tracker: u64,
+}
+
 #[derive(Clone)]
 pub struct GradScaler {
 	scale: f32,
@@ -108,6 +119,73 @@ impl GradScaler {
 		self.scale
 	}
 
+	/// Capture the resume-relevant scaler state.
+	///
+	/// In host mode this reads the struct fields; after `prepare_captured`
+	/// the device owns scale bookkeeping, so capture reads the device scale
+	/// and counter back (one scalar synchronization each — checkpoints are
+	/// infrequent). `found_inf` is transient within a step and deliberately
+	/// absent: a checkpoint commits at completed updates.
+	///
+	/// # Errors
+	///
+	/// Returns an error when device readback fails.
+	pub fn capture_state(&self) -> Result<GradScalerState> {
+		if let Some(state) = &self.device_state {
+			let scale = state
+				.scale
+				.read_f32()?
+				.first()
+				.copied()
+				.ok_or_else(|| Error::internal("GradScaler device scale is empty"))?;
+			let counter = state
+				.counter
+				.read_f32()?
+				.first()
+				.copied()
+				.ok_or_else(|| Error::internal("GradScaler device counter is empty"))?;
+			#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+			return Ok(GradScalerState {
+				scale,
+				growth_tracker: counter as u64,
+			});
+		}
+		Ok(GradScalerState {
+			scale: self.scale,
+			growth_tracker: self.growth_tracker,
+		})
+	}
+
+	/// Restore scaler state captured by [`GradScaler::capture_state`].
+	///
+	/// Host fields always update; when device state exists the scale and
+	/// counter upload into the live device matrices rather than replacing
+	/// them, because the optimizer's finite-gate binding references those
+	/// exact buffers.
+	///
+	/// # Errors
+	///
+	/// Returns an error when the scale is not positive and finite or the
+	/// device upload fails.
+	pub fn restore_state(&mut self, state: GradScalerState) -> Result<()> {
+		if !state.scale.is_finite() || state.scale <= 0.0 {
+			return Err(Error::invalid_argument(
+				"GradScaler restore requires a positive finite scale",
+			));
+		}
+		self.scale = state.scale;
+		self.growth_tracker = state.growth_tracker;
+		self.found_inf = false;
+		if let Some(device) = &self.device_state {
+			device.scale.write_values(&[state.scale])?;
+			#[allow(clippy::cast_precision_loss)]
+			device
+				.counter
+				.write_values(&[state.growth_tracker as f32])?;
+		}
+		Ok(())
+	}
+
 	/// Allocate device-resident scaler state on `runtime` for captured replay.
 	///
 	/// After this call, `scale_loss`, `unscale_gradients`, and
@@ -121,13 +199,35 @@ impl GradScaler {
 	///
 	/// Returns an error when buffer allocation or upload fails.
 	pub fn prepare_captured(&mut self, runtime: &Runtime) -> Result<()> {
+		self.prepare_captured_with_tracker(runtime, 0.0)
+	}
+
+	fn prepare_captured_with_tracker(
+		&mut self,
+		runtime: &Runtime,
+		growth_tracker: f32,
+	) -> Result<()> {
 		let device_state = ScalerDeviceState {
 			scale: Matrix::new_from_slice_on(runtime, vec![], &[self.scale])?,
-			counter: Matrix::new_from_slice_on(runtime, vec![], &[0.0])?,
+			counter: Matrix::new_from_slice_on(runtime, vec![], &[growth_tracker])?,
 			flag: Matrix::new_from_slice_on(runtime, vec![], &[1.0])?,
 		};
 		self.device_state = Some(device_state);
 		Ok(())
+	}
+
+	pub(crate) fn ensure_captured(&mut self, runtime: &Runtime) -> Result<()> {
+		if let Some(state) = &self.device_state {
+			if !runtime.owns_matrix(&state.scale) {
+				return Err(Error::invalid_argument(
+					"GradScaler is already prepared on another Runtime",
+				));
+			}
+			return Ok(());
+		}
+		#[allow(clippy::cast_precision_loss)]
+		let growth_tracker = self.growth_tracker as f32;
+		self.prepare_captured_with_tracker(runtime, growth_tracker)
 	}
 
 	/// Return the device-resident finite flag for optimizer binding.

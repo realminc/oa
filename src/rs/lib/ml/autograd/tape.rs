@@ -82,6 +82,33 @@ impl GradientTape {
 		}
 	}
 
+	/// Watch a parameter so backward accumulates its adjoint into the leaf.
+	///
+	/// Module forwards register their parameters automatically; raw matrix-or
+	/// audio-operation compositions that use `parameter.data()` directly must
+	/// watch the parameter explicitly or its gradient is silently dropped.
+	/// Watching is deduplicated by parameter identity and validates the
+	/// parameter version at backward time, so a parameter mutated in place
+	/// after recording still fails loudly.
+	pub fn watch(&self, parameter: &crate::ml::Parameter) -> crate::Result<()> {
+		let (data, version, requires_grad) = parameter.snapshot();
+		if !requires_grad {
+			return Ok(());
+		}
+		let mut watched = self.recording.watched_parameters.borrow_mut();
+		if !watched
+			.iter()
+			.any(|candidate| candidate.parameter.same_as(parameter))
+		{
+			watched.push(WatchedParameter {
+				parameter: parameter.clone(),
+				data_id: data.value_id(),
+				version,
+			});
+		}
+		Ok(())
+	}
+
 	/// Close recording without constructing a backward pass.
 	pub fn close(&self) {
 		if !self.active.replace(false) {

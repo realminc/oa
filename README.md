@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://github.com/realminc/oa/blob/main/oasdk-dev/asset/docs/readme/realmIdentityAscii.mp4">
-    <img src="https://raw.githubusercontent.com/realminc/oa/main/oasdk-dev/asset/docs/readme/realmIdentityAscii.gif" width="100%" alt="Realm ASCII identity display forming under a right-to-left hover, rippling under three liquid presses, then returning to a sine wave">
+  <a href="https://dev.realm.software/oa">
+    <img src="docs/external/asset/image/coverMl.jpg" width="100%" alt="OA machine learning cover">
   </a>
 </p>
 
@@ -250,3 +250,9 @@ Runnable tutorials, benchmarks, and examples moved to the standalone
 oasdk source companion in v0.17.0 and are not part of this source tree.
 
 OA is licensed under the Business Source License 1.1. See `LICENSE`.
+
+<p align="center">
+  <a href="https://realm.software/">
+    <img src="docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
+  </a>
+</p>

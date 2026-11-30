@@ -9,7 +9,9 @@ use std::{
 use crate::{Error, Result, Runtime};
 
 use super::{
-	CheckpointProgress, load_checkpoint_at_step, load_checkpoint_on, save_checkpoint_with_progress,
+	CheckpointProgress, load_checkpoint_at_step, load_checkpoint_on,
+	run_state::{RunState, load_run_state, save_run_state},
+	save_checkpoint_with_progress,
 };
 use crate::ml::model_file::ModelFile;
 use crate::ml::{CheckpointOptimizer, Module};
@@ -65,6 +67,10 @@ impl<'runtime> CheckpointManager<'runtime> {
 			best_metric,
 			saved: Vec::new(),
 		})
+	}
+
+	pub(crate) const fn saves_best_loss(&self) -> bool {
+		self.config.save_best && self.config.lower_is_better
 	}
 
 	/// Return the directory containing master and incremental checkpoints.
@@ -132,6 +138,41 @@ impl<'runtime> CheckpointManager<'runtime> {
 			return Ok(false);
 		}
 		self.save_incremental(model, optimizer, step, metric, None)?;
+		self.finish_maybe_save(model, optimizer, step, metric, improved)
+	}
+
+	/// `maybe_save` additionally committing exact-resume run state beside the
+	/// incremental checkpoint; see [`Self::save_incremental_with_run_state`].
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Self::maybe_save`] plus run-state commit failure.
+	pub fn maybe_save_with_run_state(
+		&mut self,
+		model: &dyn Module,
+		optimizer: &dyn CheckpointOptimizer,
+		step: u64,
+		metric: f64,
+		force: bool,
+		run_state: &RunState,
+	) -> Result<bool> {
+		validate_metric_step(optimizer, step, metric)?;
+		let improved = self.is_better(metric);
+		if !improved && !force {
+			return Ok(false);
+		}
+		self.save_incremental_with_run_state(model, optimizer, step, metric, None, Some(run_state))?;
+		self.finish_maybe_save(model, optimizer, step, metric, improved)
+	}
+
+	fn finish_maybe_save(
+		&mut self,
+		model: &dyn Module,
+		optimizer: &dyn CheckpointOptimizer,
+		step: u64,
+		metric: f64,
+		improved: bool,
+	) -> Result<bool> {
 		if improved {
 			if self.config.save_best {
 				fs::create_dir_all(self.model_directory())
@@ -162,6 +203,30 @@ impl<'runtime> CheckpointManager<'runtime> {
 		metric: f64,
 		metric_name: Option<&str>,
 	) -> Result<PathBuf> {
+		self.save_incremental_with_run_state(model, optimizer, step, metric, metric_name, None)
+	}
+
+	/// Save a resumable incremental checkpoint together with its exact-resume
+	/// run state. The `.oam` artifact writes first and the run state then
+	/// commits atomically beside it as a same-stem `.runstate` sibling;
+	/// rotation removes the pair together, so a retained checkpoint never
+	/// outlives its training-loop position. A checkpoint whose sibling is
+	/// absent or corrupt fails the resume contract clearly at load time
+	/// rather than guessing a partial position.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Self::save_incremental`] plus run-state
+	/// serialization and commit failures.
+	pub fn save_incremental_with_run_state(
+		&mut self,
+		model: &dyn Module,
+		optimizer: &dyn CheckpointOptimizer,
+		step: u64,
+		metric: f64,
+		metric_name: Option<&str>,
+		run_state: Option<&RunState>,
+	) -> Result<PathBuf> {
 		validate_metric_step(optimizer, step, metric)?;
 		let metric_name = metric_name.unwrap_or(&self.config.metric_name);
 		validate_component(metric_name, "checkpoint metric name")?;
@@ -176,6 +241,9 @@ impl<'runtime> CheckpointManager<'runtime> {
 			optimizer,
 			Some(self.progress(step, metric, metric_name)),
 		)?;
+		if let Some(run_state) = run_state {
+			save_run_state(&run_state_path(&path), run_state)?;
+		}
 		self.saved.retain(|saved| saved.path != path);
 		self.saved.push(SavedCheckpoint {
 			path: path.clone(),
@@ -301,8 +369,26 @@ impl<'runtime> CheckpointManager<'runtime> {
 				self.saved.push(removed);
 				return Err(Error::io("remove rotated checkpoint", source));
 			}
+			let sibling = run_state_path(&removed.path);
+			if sibling.exists() {
+				fs::remove_file(&sibling)
+					.map_err(|source| Error::io("remove rotated run state", source))?;
+			}
 		}
 		Ok(())
+	}
+
+	/// Load the run state committed beside the latest incremental checkpoint.
+	///
+	/// # Errors
+	///
+	/// Returns an error when no incremental checkpoint exists, its sibling
+	/// run state is absent, or the state fails its format contract.
+	pub fn load_latest_run_state(&self) -> Result<RunState> {
+		let path = self
+			.latest_path()?
+			.ok_or_else(|| Error::failed_precondition("no incremental checkpoint exists"))?;
+		load_run_state(&run_state_path(&path))
 	}
 
 	fn latest_path(&self) -> Result<Option<PathBuf>> {
@@ -365,4 +451,9 @@ fn parse_step(path: &Path) -> Option<u64> {
 	let marker = stem.rfind("_step")?;
 	let digits = stem[marker + 5..].split('_').next()?;
 	(!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+}
+
+/// Same-stem `.runstate` sibling of a checkpoint artifact path.
+fn run_state_path(checkpoint: &Path) -> PathBuf {
+	checkpoint.with_extension("runstate")
 }

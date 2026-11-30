@@ -1,12 +1,12 @@
 //! Fixed-temperature Soft Actor-Critic update coordinator.
 //!
 //! Port provenance: OA C++ `oa/ml/sacTrainer.{h,cpp}`. Actor and twin-critic
-//! optimizer units remain separate [`ItTraining`] lifecycles while sharing the
+//! optimizer units remain separate [`Training`] lifecycles while sharing the
 //! caller's one Runtime and replay owner.
 
 use crate::{DType, Error, Matrix, Result, Runtime, matrix};
 
-use super::{ItTraining, ItTrainingConfig, Optimizer, target};
+use super::{Optimizer, Training, TrainingConfig, target};
 pub use crate::ml::types::SacTrainerConfig;
 use crate::ml::{GradientTape, Module, ReplayBuffer, loss, policy};
 
@@ -35,6 +35,20 @@ pub struct SacTrainerMetrics {
 	pub actor_loss: f32,
 	/// Last synchronized twin-critic loss.
 	pub critic_loss: f32,
+	/// The fixed temperature of this run — constant within a run since the
+	/// admitted SAC path is fixed-temperature; surfaced so learning curves
+	/// record it beside the losses. Learned-temperature SAC is qualified
+	/// separately in the roadmap.
+	pub temperature: f32,
+}
+
+impl SacTrainerMetrics {
+	/// Construct metrics for zero completed updates.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
 }
 
 /// Stateful fixed-temperature SAC coordinator over caller-owned components.
@@ -49,8 +63,8 @@ pub struct SacTrainer<'runtime, 'hooks> {
 	replay: &'runtime ReplayBuffer,
 	config: SacTrainerConfig,
 	observation_elements: usize,
-	critic_training: ItTraining<'runtime, 'hooks>,
-	actor_training: ItTraining<'runtime, 'hooks>,
+	critic_training: Training<'runtime, 'hooks>,
+	actor_training: Training<'runtime, 'hooks>,
 	metrics: SacTrainerMetrics,
 }
 
@@ -86,26 +100,27 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 		)?;
 		let batch_size = u64::try_from(config.batch_size)
 			.map_err(|_| Error::resource_exhausted("SAC batch size exceeds u64"))?;
-		let critic_training = ItTraining::new_eager(
+		let critic_training = Training::new_eager(
 			runtime,
 			critic_optimizer,
-			ItTrainingConfig {
+			TrainingConfig {
 				total_steps: config.updates,
 				batch_size,
 				timer_name: "sac_critic_update".into(),
-				..ItTrainingConfig::default()
+				..TrainingConfig::default()
 			},
 		)?;
-		let actor_training = ItTraining::new_eager(
+		let actor_training = Training::new_eager(
 			runtime,
 			actor_optimizer,
-			ItTrainingConfig {
+			TrainingConfig {
 				total_steps: config.updates,
 				batch_size,
 				timer_name: "sac_actor_update".into(),
-				..ItTrainingConfig::default()
+				..TrainingConfig::default()
 			},
 		)?;
+		let temperature = config.loss.entropy_coefficient;
 		Ok(Self {
 			runtime,
 			actor,
@@ -118,7 +133,10 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 			observation_elements,
 			critic_training,
 			actor_training,
-			metrics: SacTrainerMetrics::default(),
+			metrics: SacTrainerMetrics {
+				temperature,
+				..SacTrainerMetrics::default()
+			},
 		})
 	}
 
@@ -141,19 +159,26 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 				"SAC replay does not contain one complete batch",
 			));
 		}
+		// The two coordinated lifecycles must never overlap: each eager training
+		// opens a stable-resource frame at begin_step, and frames cannot nest.
+		// The critic step therefore completes in full before the actor step
+		// begins. Budgets are identical by construction, so the lifecycles
+		// cannot drift.
+		if !self.critic_training.begin_step()? {
+			self.actor_training.request_stop();
+			return Ok(false);
+		}
+		if let Err(error) = self.record_critic_update() {
+			self.runtime.abort_pending_work();
+			return self.critic_training.fail_composed_step(error);
+		}
 		if !self.actor_training.begin_step()? {
 			self.critic_training.request_stop();
 			return Ok(false);
 		}
-		if !self.critic_training.begin_step()? {
-			self.actor_training.cancel_composed_step();
-			return Ok(false);
-		}
-
-		if let Err(error) = self.record_update() {
+		if let Err(error) = self.record_actor_update() {
 			self.runtime.abort_pending_work();
-			self.actor_training.cancel_composed_step();
-			return self.critic_training.fail_composed_step(error);
+			return self.actor_training.fail_composed_step(error);
 		}
 		let update = self.critic_training.snapshot().step_count();
 		self.metrics.update = update;
@@ -163,7 +188,7 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 		Ok(true)
 	}
 
-	fn record_update(&mut self) -> Result<()> {
+	fn record_critic_update(&mut self) -> Result<()> {
 		let update = self.metrics.update;
 		let sample_seed = checked_seed(self.config.seed, update + 1, "replay")?;
 		let sampled = self.replay.sample(self.config.batch_size, sample_seed)?;
@@ -204,6 +229,18 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 		critic_tape.backward(&critic.total_loss)?;
 		self.critic_training.complete_step(&critic.total_loss)?;
 		self.metrics.critic_loss = self.critic_training.snapshot().last_loss().unwrap_or(0.0);
+		Ok(())
+	}
+
+	fn record_actor_update(&mut self) -> Result<()> {
+		// Re-sample with the critic half's identical seed: replay sampling is
+		// a deterministic function of the seed and neither half mutates the
+		// buffer, so the actor update composes over the bitwise same batch.
+		let update = self.metrics.update;
+		let sample_seed = checked_seed(self.config.seed, update + 1, "replay")?;
+		let sampled = self.replay.sample(self.config.batch_size, sample_seed)?;
+		let shape = vec![self.config.batch_size, self.observation_elements];
+		let observation = matrix::reshape(sampled.observation(), shape)?;
 
 		self.actor_training.zero_grad();
 		self.critic_training.zero_grad();
@@ -289,22 +326,22 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 	}
 
 	/// Borrow the primary critic update lifecycle.
-	pub const fn training_loop(&self) -> &ItTraining<'runtime, 'hooks> {
+	pub const fn training_loop(&self) -> &Training<'runtime, 'hooks> {
 		&self.critic_training
 	}
 
 	/// Mutably borrow the primary critic update lifecycle.
-	pub fn training_loop_mut(&mut self) -> &mut ItTraining<'runtime, 'hooks> {
+	pub fn training_loop_mut(&mut self) -> &mut Training<'runtime, 'hooks> {
 		&mut self.critic_training
 	}
 
 	/// Borrow the independently observable actor update lifecycle.
-	pub const fn actor_training_loop(&self) -> &ItTraining<'runtime, 'hooks> {
+	pub const fn actor_training_loop(&self) -> &Training<'runtime, 'hooks> {
 		&self.actor_training
 	}
 
 	/// Mutably borrow the actor update lifecycle.
-	pub fn actor_training_loop_mut(&mut self) -> &mut ItTraining<'runtime, 'hooks> {
+	pub fn actor_training_loop_mut(&mut self) -> &mut Training<'runtime, 'hooks> {
 		&mut self.actor_training
 	}
 

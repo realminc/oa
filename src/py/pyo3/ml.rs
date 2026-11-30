@@ -1,23 +1,14 @@
 use pyo3::prelude::*;
 
-mod actor_critic;
 mod autograd;
 mod checkpoint;
 mod checkpoint_fns;
-mod environment;
-mod iterator;
 mod nn;
 mod ops;
 mod optim;
-mod replay;
-mod rl;
-mod rollout;
+pub(crate) mod rl;
 mod tokenizer;
-mod trainer;
-mod trainer_data;
-mod training_program;
-mod training_schedule;
-mod training_session;
+pub(crate) mod training;
 
 pub(crate) use optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd};
 
@@ -28,17 +19,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	optim::register(module)?;
 	checkpoint::register(module)?;
 	checkpoint_fns::register(module)?;
-	training_schedule::register(module)?;
-	training_session::register(module)?;
-	trainer_data::register(module)?;
-	iterator::register(module)?;
-	trainer::register(module)?;
-	training_program::register(module)?;
+	training::register(module)?;
 	nn::register(module)?;
 	rl::register(module)?;
-	environment::register(module)?;
-	replay::register(module)?;
-	rollout::register(module)?;
-	actor_critic::register(module)?;
 	Ok(())
 }

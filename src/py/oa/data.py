@@ -3,6 +3,7 @@
 from ._native import (
 	DataFrame,
 	DataFrameView,
+	DataLoader,
 	MatrixDataset,
 	OhlcvDataset,
 	OhlcvWindows,
@@ -13,6 +14,7 @@ from ._native import (
 __all__ = [
 	"DataFrame",
 	"DataFrameView",
+	"DataLoader",
 	"MatrixDataset",
 	"OhlcvDataset",
 	"OhlcvWindows",

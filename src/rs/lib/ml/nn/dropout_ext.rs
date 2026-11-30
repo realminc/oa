@@ -50,6 +50,7 @@ macro_rules! channel_dropout {
 		pub struct $name {
 			probability: f32,
 			seed: u64,
+			draw: core::cell::Cell<u64>,
 			registry: ModuleRegistry,
 		}
 
@@ -77,6 +78,7 @@ macro_rules! channel_dropout {
 				Ok(Self {
 					probability,
 					seed,
+					draw: core::cell::Cell::new(0),
 					registry: ModuleRegistry::new(),
 				})
 			}
@@ -98,7 +100,16 @@ macro_rules! channel_dropout {
 					return Ok(input.clone());
 				}
 				validate_spatial(stringify!($name), input, $spatial)?;
-				let mask = channel_mask(input, $spatial, self.probability, self.seed)?;
+				// Per-forward streaming: fresh mask positions each training
+				// step, reproducible across runs from the construction seed.
+				let draw = self.draw.get();
+				self.draw.set(draw + 1);
+				let mask = channel_mask(
+					input,
+					$spatial,
+					self.probability,
+					self.seed.wrapping_add(draw),
+				)?;
 				matrix::mul(input, &mask)
 			}
 		}
@@ -172,6 +183,7 @@ fn raw_mask(keep_shape: &[usize], input: &Matrix, probability: f32, seed: u64) -
 pub struct AlphaDropout {
 	probability: f32,
 	seed: u64,
+	draw: core::cell::Cell<u64>,
 	registry: ModuleRegistry,
 }
 
@@ -199,6 +211,7 @@ impl AlphaDropout {
 		Ok(Self {
 			probability,
 			seed,
+			draw: core::cell::Cell::new(0),
 			registry: ModuleRegistry::new(),
 		})
 	}
@@ -218,7 +231,14 @@ impl AlphaDropout {
 		if !self.is_training() || self.probability == 0.0 {
 			return Ok(input.clone());
 		}
-		let mask = raw_mask(input.shape(), input, self.probability, self.seed)?;
+		let draw = self.draw.get();
+		self.draw.set(draw + 1);
+		let mask = raw_mask(
+			input.shape(),
+			input,
+			self.probability,
+			self.seed.wrapping_add(draw),
+		)?;
 		alpha_dropout_apply(input, &mask, self.probability)
 	}
 }
@@ -240,6 +260,7 @@ impl Module for AlphaDropout {
 pub struct FeatureAlphaDropout {
 	probability: f32,
 	seed: u64,
+	draw: core::cell::Cell<u64>,
 	registry: ModuleRegistry,
 }
 
@@ -267,6 +288,7 @@ impl FeatureAlphaDropout {
 		Ok(Self {
 			probability,
 			seed,
+			draw: core::cell::Cell::new(0),
 			registry: ModuleRegistry::new(),
 		})
 	}
@@ -292,7 +314,15 @@ impl FeatureAlphaDropout {
 				"FeatureAlphaDropout requires an input of rank at least two",
 			));
 		}
-		let mask = raw_mask(&shape[..2], input, self.probability, self.seed)?.reshape(
+		let draw = self.draw.get();
+		self.draw.set(draw + 1);
+		let mask = raw_mask(
+			&shape[..2],
+			input,
+			self.probability,
+			self.seed.wrapping_add(draw),
+		)?
+		.reshape(
 			[shape[0], shape[1]]
 				.into_iter()
 				.chain(vec![1; shape.len() - 2])

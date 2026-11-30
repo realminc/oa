@@ -1,60 +1,63 @@
-//! Training iteration, captured programs, metrics, and callbacks.
+//! Training lifecycle, captured programs, metrics, and callbacks.
 //!
-//! `ItTraining` owns the mutable step lifecycle. `TrainingProgram` is the
+//! `Training` owns the mutable step lifecycle. `TrainingProgram` is the
 //! immutable captured executable it may create and replay; they deliberately
 //! remain separate types under one subsystem authority.
 
 pub(super) use super::{AdamW, CheckpointOptimizer, Optimizer};
 
-mod callbacks;
+mod callback;
 mod compiled_rollout;
 mod dqn;
-mod iterator;
+mod metric;
 mod ppo;
+mod ppo_driver;
 mod ppo_program;
 mod program;
 mod rollout;
 mod sac;
-mod schedule;
+mod scheduler;
 mod session;
 mod target;
 mod trading_rollout;
-pub use compiled_rollout::{CompiledCollectionOptions, CompiledRollout};
-pub use trading_rollout::TradingRolloutProgram;
-
-pub use super::types::{
-	DqnTrainerConfig, ItRolloutTrainingConfig, ItTrainingConfig, PpoTrainerConfig, SacTrainerConfig,
-	TrainingCommandResult, TrainingSessionConfig,
-};
-pub use callbacks::{
-	CbCheckpoint, CbCsvLogger, CbEarlyStop, CbLrScheduler, CbPhase, CbProgressBar, CbSummary,
-	CbValidation, Checkpoint, CsvLogger, EarlyStopMode, EarlyStopping, LearningRateScheduler,
-	PhaseSchedule, ProgressBar, TrainingPhase, TrainingSummary, Validation, ValidationMetric,
-	ValidationResult,
-};
-
-pub use dqn::{DqnTrainer, DqnTrainerMetrics};
-pub use sac::{SacTrainer, SacTrainerMetrics};
-
-pub use iterator::{
-	GpuTimingStats, ItTraining, LossAggregation, LossMetric, TrainingCallback,
-	TrainingCallbackContext, TrainingControl, TrainingLoop, TrainingLoopConfig, TrainingMetric,
-	TrainingSnapshot,
-};
-pub use ppo::{PpoTrainer, PpoTrainerMetrics};
-pub use ppo_program::PpoUpdateProgram;
-pub use rollout::{ItRolloutTraining, RolloutTrainingPhase};
+#[allow(clippy::module_inception)]
+mod training;
 
 pub use program::{
 	TrainingCompilationStage, TrainingCompilationStageRecord, TrainingCompilationState,
 	TrainingProgram,
 };
+pub use training::{
+	CommittedMetric, EvaluationReport, GpuTimingStats, Training, TrainingCallbackContext,
+	TrainingConfig, TrainingControl, TrainingEpoch, TrainingFitOptions, TrainingHistory,
+	TrainingSnapshot,
+};
 
-pub use schedule::{
+pub use callback::{
+	CheckpointCallback, CsvLoggerCallback, EarlyStopMode, EarlyStoppingCallback,
+	LearningRateCallback, PhaseCallback, ProgressBarCallback, SummaryCallback, TrainingCallback,
+	TrainingPhase, ValidationCallback, ValidationMetric, ValidationResult,
+};
+pub use metric::{AccuracyMetric, AccuracyObserver, LossAggregation, LossMetric, TrainingMetric};
+pub use scheduler::{
 	CosineScheduler, CosineWarmRestartsScheduler, CyclicMode, CyclicScheduler, ExponentialScheduler,
 	LinearWarmupCosineScheduler, LrScheduler, MultiStepScheduler, OneCycleScheduler, PlateauMode,
 	ReduceOnPlateauScheduler, SequentialScheduler, StepScheduler, WarmupScheduler,
 };
+
+pub use super::types::{DqnTrainerConfig, PpoTrainerConfig, SacTrainerConfig};
+pub use compiled_rollout::{CompiledCollectionOptions, CompiledRollout};
+pub use dqn::{DqnTrainer, DqnTrainerMetrics};
+pub use ppo::{PpoTrainer, PpoTrainerMetrics};
+pub use ppo_driver::{
+	PpoDriverConfig, PpoDriverReport, PpoEvaluationRecord, drive_categorical_ppo,
+};
+pub use ppo_program::PpoUpdateProgram;
+pub use rollout::{RolloutTraining, RolloutTrainingConfig, RolloutTrainingPhase};
+pub use sac::{SacTrainer, SacTrainerMetrics};
+pub use trading_rollout::TradingRolloutProgram;
+
+pub use super::types::{TrainingCommandResult, TrainingSessionConfig};
 pub use session::{
 	TrainingCommand, TrainingCommandDisposition, TrainingCommandError, TrainingCommandKind,
 	TrainingMetricSample, TrainingParameterClass, TrainingParameterDesc, TrainingSession,

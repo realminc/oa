@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.19.9
+
+- Add managed Rust and Python training with weighted evaluation, metric
+  history, and best-checkpoint selection. Rust also adds microbatch accumulation.
+- Preserve BatchNorm statistics during replay and qualify exact managed-fit
+  and captured AMP resume.
+- Add shared eager PPO driving for Python-authored environments and extend
+  gradient and model-import coverage.
+- Refresh the README with the ML cover and Realm animation.
+
 ## 0.18.0
 
 - Add CV-4 geometric estimation to `oa.vision`: `find_homography`,

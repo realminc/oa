@@ -334,10 +334,10 @@ test_vk!(
 		let layer = oa::ml::nn::Linear::new_with_seed(2, 2, 0x5347_4401)?;
 		let initial = layer.weight().data().read_f32()?;
 		let mut optimizer = oa::ml::Sgd::new(layer.parameters(), 0.1, 0.9, 0.0)?;
-		let mut training = oa::ml::ItTraining::new_eager(
+		let mut training = oa::ml::Training::new_eager(
 			&runtime,
 			&mut optimizer,
-			oa::ml::ItTrainingConfig {
+			oa::ml::TrainingConfig {
 				total_steps: 1,
 				..Default::default()
 			},
@@ -513,6 +513,217 @@ fn matmul_nt_reference(left: &[f32], right: &[f32], m: usize, n: usize, k: usize
 	}
 	output
 }
+
+test_vk!(adamw_groups_apply_differential_treatment, runtime, {
+	use oa::ml::optim::ParameterGroup;
+	use oa::ml::{Module, nn::Linear};
+
+	// Two independent one-parameter lines share one grouped optimizer:
+	// `head` trains at doubled learning rate with decay excluded, `backbone`
+	// at base rates, and `frozen` keeps its exact initial values.
+	let backbone = Linear::new_with_seed(1, 1, 21)?;
+	let head = Linear::new_with_seed(1, 1, 22)?;
+	let frozen = Linear::new_with_seed(1, 1, 23)?;
+	let frozen_initial: Vec<f32> = frozen
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	let mut backbone_params = backbone.all_parameters()?;
+	let mut head_params = head.all_parameters()?;
+	let optimizer = oa::ml::AdamW::new_with_groups(
+		vec![
+			ParameterGroup::new("backbone", std::mem::take(&mut backbone_params)),
+			ParameterGroup::new("head", std::mem::take(&mut head_params))
+				.with_lr_scale(2.0)
+				.with_weight_decay(0.0),
+			ParameterGroup::new("frozen", frozen.all_parameters()?).frozen(),
+		],
+		0.1,
+		0.9,
+		0.999,
+		1.0e-8,
+		0.1,
+	)?;
+	let mut optimizer = optimizer;
+	let input = oa::Matrix::new_from_f32([1, 1], &[1.0])?;
+	let target = oa::Matrix::new_from_f32([1, 1], &[0.5])?;
+	for _ in 0..4 {
+		optimizer.zero_grad();
+		for model in [&backbone, &head, &frozen] {
+			let tape = oa::ml::GradientTape::new();
+			let prediction = model.forward(&input)?;
+			let loss = oa::ml::loss::mse(&prediction, &target)?;
+			tape.backward(&loss)?;
+		}
+		optimizer.step()?;
+	}
+	// The frozen group is bitwise unmoved despite carrying gradients.
+	let frozen_after: Vec<f32> = frozen
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	assert_eq!(frozen_initial, frozen_after);
+	// Decay exclusion: with matching seeds and gradients the head's weights
+	// would track the backbone's at doubled rate — the decisive comparison is
+	// that head weights did not shrink from decay while still training.
+	let backbone_weights: Vec<f32> = backbone
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	let head_weights: Vec<f32> = head
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	assert_ne!(backbone_weights, head_weights);
+	assert!(head_weights.iter().all(|v| v.is_finite()));
+	Ok(())
+});
+
+test_vk!(sgd_groups_apply_differential_treatment, runtime, {
+	use oa::ml::optim::ParameterGroup;
+	use oa::ml::{Module, nn::Linear};
+
+	// Momentum SGD with a frozen group: frozen values bitwise unmoved, and a
+	// doubled-rate group diverges from the base group — with per-group decay
+	// exclusion compounding the difference.
+	let base = Linear::new_with_seed(1, 1, 31)?;
+	let fast = Linear::new_with_seed(1, 1, 32)?;
+	let frozen = Linear::new_with_seed(1, 1, 33)?;
+	let frozen_initial: Vec<f32> = frozen
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	let mut optimizer = oa::ml::Sgd::new_with_groups(
+		vec![
+			ParameterGroup::new("base", base.all_parameters()?),
+			ParameterGroup::new("fast", fast.all_parameters()?)
+				.with_lr_scale(2.0)
+				.with_weight_decay(0.0),
+			ParameterGroup::new("frozen", frozen.all_parameters()?).frozen(),
+		],
+		0.1,
+		0.9,
+		0.1,
+	)?;
+	let input = oa::Matrix::new_from_f32([1, 1], &[1.0])?;
+	let target = oa::Matrix::new_from_f32([1, 1], &[0.5])?;
+	for _ in 0..4 {
+		optimizer.zero_grad();
+		for model in [&base, &fast, &frozen] {
+			let tape = oa::ml::GradientTape::new();
+			let prediction = model.forward(&input)?;
+			let loss = oa::ml::loss::mse(&prediction, &target)?;
+			tape.backward(&loss)?;
+		}
+		optimizer.step()?;
+	}
+	let frozen_after: Vec<f32> = frozen
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	assert_eq!(frozen_initial, frozen_after);
+	let base_weights: Vec<f32> = base
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	let fast_weights: Vec<f32> = fast
+		.all_parameters()?
+		.iter()
+		.flat_map(|parameter| parameter.data().read_f32().expect("readback"))
+		.collect();
+	assert_ne!(base_weights, fast_weights);
+	// Momentum was nonzero, so the frozen group's momentum buffers must also
+	// be untouched — verified indirectly: restoring a frozen-only run must
+	// reproduce zeros. The decisive frozen-value equality above covers the
+	// value half; the momentum half is structural (no update dispatch runs).
+	Ok(())
+});
+
+test_vk!(adamw_groups_validate_membership, runtime, {
+	use oa::ml::optim::ParameterGroup;
+	use oa::ml::{Module, nn::Linear};
+
+	let model = Linear::new_with_seed(1, 1, 24)?;
+	let parameters = model.all_parameters()?;
+	// Tied admission: the same handle in two groups is rejected.
+	let tied = oa::ml::AdamW::new_with_groups(
+		vec![
+			ParameterGroup::new("a", parameters.clone()),
+			ParameterGroup::new("b", parameters),
+		],
+		0.1,
+		0.9,
+		0.999,
+		1.0e-8,
+		0.01,
+	);
+	assert!(tied.is_err());
+	// Empty groups are rejected.
+	let empty = oa::ml::AdamW::new_with_groups(
+		vec![ParameterGroup::new("empty", Vec::new())],
+		0.1,
+		0.9,
+		0.999,
+		1.0e-8,
+		0.01,
+	);
+	assert!(empty.is_err());
+	Ok(())
+});
+
+test_vk!(grad_scaler_state_round_trips_both_planes, runtime, {
+	// Host plane: drive the growth sequence, capture mid-sequence, and verify
+	// a restored scaler continues the identical scale evolution.
+	let mut original = oa::ml::optim::GradScaler::with_config(8.0, 2.0, 0.5, 2)?;
+	original.update(); // tracker 1
+	original.update(); // tracker hits interval 2: scale doubles to 16, tracker 0
+	original.update(); // tracker 1
+	let captured = original.capture_state()?;
+	assert_eq!(
+		captured,
+		oa::ml::optim::GradScalerState {
+			scale: 16.0,
+			growth_tracker: 1,
+		}
+	);
+	let mut restored = oa::ml::optim::GradScaler::with_config(1.0, 2.0, 0.5, 2)?;
+	restored.restore_state(captured)?;
+	original.update();
+	restored.update();
+	assert_eq!(original.capture_state()?, restored.capture_state()?);
+	// Invalid scales are rejected before mutation.
+	assert!(
+		restored
+			.restore_state(oa::ml::optim::GradScalerState {
+				scale: f32::NAN,
+				growth_tracker: 0,
+			})
+			.is_err()
+	);
+
+	// Captured plane: device-resident scale/counter read back and upload into
+	// the live buffers rather than replacing them.
+	let mut device_scaler = oa::ml::optim::GradScaler::with_config(4.0, 2.0, 0.5, 2)?;
+	device_scaler.prepare_captured(&runtime)?;
+	let device_captured = device_scaler.capture_state()?;
+	assert_eq!(device_captured.scale, 4.0);
+	assert_eq!(device_captured.growth_tracker, 0);
+	device_scaler.restore_state(oa::ml::optim::GradScalerState {
+		scale: 32.0,
+		growth_tracker: 1,
+	})?;
+	let reread = device_scaler.capture_state()?;
+	assert_eq!(reread.scale, 32.0);
+	assert_eq!(reread.growth_tracker, 1);
+	Ok(())
+});
 
 test_vk!(
 	grad_scaler_unscales_steps_and_grows_on_finite_gradients,

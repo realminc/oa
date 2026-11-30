@@ -2178,6 +2178,13 @@ impl RuntimeHandle {
 		)
 	}
 
+	/// Whether the enabled device capability surface admits FP16-storage
+	/// lowering (`shaderFloat16` + 16-bit storage-buffer access). Reports the
+	/// device contract only — the caller decides how a request is resolved.
+	pub(crate) fn fp16_storage_capable(&self) -> bool {
+		self.matmul_device_contract().caps_mask & super::dna::provider::blas::CAP_F16_STORAGE != 0
+	}
+
 	/// Admits and lazily builds one kernel's pipeline against the live device
 	/// contract — the donor's plan revalidation immediately before recording.
 	/// Provider-fused dispatches introduce kernels that source nodes never

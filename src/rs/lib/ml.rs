@@ -1,16 +1,12 @@
 //! Machine-learning operations, differentiation, layers, and optimizers.
 
-mod actor_critic;
-pub mod advantage;
 mod autograd;
 pub mod byte;
 mod checkpoint;
-mod collector;
-pub mod environment;
-pub mod evaluation;
 pub mod flow;
 pub mod loss;
 pub mod matrix;
+#[path = "ml/training/mcp.rs"]
 pub mod mcp_training;
 pub mod metric;
 mod model_file;
@@ -19,26 +15,20 @@ pub mod nn;
 pub mod onnx;
 pub mod optim;
 mod parameter;
-pub mod policy;
+pub mod precision;
 mod random;
-pub mod replay;
-pub mod rollout;
+mod rl;
 pub mod tokenizer;
 pub mod training;
 mod validation;
 mod weights;
 
-pub use actor_critic::{ActorCritic, ActorCriticOutput, CategoricalActorCritic};
 pub use autograd::GradientTape;
+pub use checkpoint::run_state::{RunState, load_run_state, save_run_state};
 pub use checkpoint::{CheckpointManager, load_checkpoint, load_checkpoint_on, save_checkpoint};
 pub use checkpoint::{
 	DenseArtifactTensor, ModuleArtifact, ModuleArtifactMetadata, save_dense_artifact,
 	save_module_artifact,
-};
-pub use collector::{RolloutCollector, RolloutCollectorMetrics};
-pub use environment::{
-	CompiledEnvironment, EnvironmentSpace, EnvironmentSpaceKind, EnvironmentSpec,
-	EnvironmentTransition,
 };
 pub use matrix::{QuantMatrix, Quantization, UpsampleMode};
 pub use mcp_training::{McpTraining, McpTrainingConfig};
@@ -46,11 +36,38 @@ pub use module::{Module, ModuleRegistry, NamedBuffer, NamedParameter, NamedState
 pub use onnx::OnnxGraph;
 pub use optim::{Adam, AdamW, CheckpointOptimizer, Muon, NoOpOptimizer, Optimizer, Sgd};
 pub use parameter::Parameter;
-pub use policy::{ContinuousPolicyResult, PolicyResult};
-pub use replay::{ReplayBatch, ReplayBuffer, ReplayConfig, ReplayTransition};
-pub use rollout::{RolloutBatch, RolloutBuffer, RolloutConfig, RolloutTransition};
+pub use precision::{EffectivePrecision, PrecisionPolicy, StoragePrecision};
+pub use rl::environment::{
+	CompiledEnvironment, EnvironmentSpace, EnvironmentSpaceKind, EnvironmentSpec,
+	EnvironmentTransition,
+};
+pub use rl::policy::{ContinuousPolicyResult, PolicyResult};
+pub use rl::replay::{ReplayBatch, ReplayBuffer, ReplayConfig, ReplayTransition};
+pub use rl::rollout::{RolloutBatch, RolloutBuffer, RolloutConfig, RolloutTransition};
+pub use rl::{
+	ActorCritic, ActorCriticOutput, CategoricalActorCritic, RolloutCollector, RolloutCollectorMetrics,
+};
+pub use rl::{advantage, environment, evaluation, policy, replay, rollout};
 pub use tokenizer::{BpeMerge, BpeTokenizer};
-pub use training::*;
+pub use training::{
+	AccuracyMetric, AccuracyObserver, CheckpointCallback, CommittedMetric, CompiledCollectionOptions,
+	CompiledRollout, CosineScheduler, CosineWarmRestartsScheduler, CsvLoggerCallback, CyclicMode,
+	CyclicScheduler, DqnTrainer, DqnTrainerConfig, DqnTrainerMetrics, EarlyStopMode,
+	EarlyStoppingCallback, EvaluationReport, ExponentialScheduler, GpuTimingStats,
+	LearningRateCallback, LinearWarmupCosineScheduler, LossAggregation, LossMetric, LrScheduler,
+	MultiStepScheduler, OneCycleScheduler, PhaseCallback, PlateauMode, PpoTrainer, PpoTrainerConfig,
+	PpoTrainerMetrics, PpoUpdateProgram, ProgressBarCallback, ReduceOnPlateauScheduler,
+	RolloutTraining, RolloutTrainingConfig, RolloutTrainingPhase, SacTrainer, SacTrainerConfig,
+	SacTrainerMetrics, SequentialScheduler, StepScheduler, SummaryCallback, TradingRolloutProgram,
+	Training, TrainingCallback, TrainingCallbackContext, TrainingCommand, TrainingCommandDisposition,
+	TrainingCommandError, TrainingCommandKind, TrainingCommandResult, TrainingCompilationStage,
+	TrainingCompilationStageRecord, TrainingCompilationState, TrainingConfig, TrainingControl,
+	TrainingEpoch, TrainingFitOptions, TrainingHistory, TrainingMetric, TrainingMetricSample,
+	TrainingParameterClass, TrainingParameterDesc, TrainingPhase, TrainingProgram, TrainingSession,
+	TrainingSessionConfig, TrainingSessionHandlers, TrainingSessionSnapshot, TrainingSnapshot,
+	TrainingState, TrainingValue, TrainingValueKind, ValidationCallback, ValidationMetric,
+	ValidationResult, WarmupScheduler,
+};
 pub use types::{CategoricalActorCriticConfig, CheckpointManagerConfig, RolloutCollectorConfig};
 pub use weights::SafeTensorsSource;
 

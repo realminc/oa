@@ -16,6 +16,9 @@ mod metric;
 #[path = "ml/test_module.rs"]
 mod module;
 
+#[path = "ml/test_safe_tensors.rs"]
+mod safe_tensors;
+
 #[path = "ml/test_environment.rs"]
 mod environment;
 
@@ -58,11 +61,11 @@ mod actor_critic;
 #[path = "ml/test_tokenizer.rs"]
 mod tokenizer;
 
-#[path = "ml/test_it_training.rs"]
-mod it_training;
+#[path = "ml/test_training_lifecycle.rs"]
+mod training_lifecycle;
 
-#[path = "ml/test_it_rollout_training.rs"]
-mod it_rollout_training;
+#[path = "ml/test_rollout_training.rs"]
+mod rollout_training;
 
 #[path = "ml/test_callbacks.rs"]
 mod callbacks;
@@ -77,6 +80,8 @@ mod model_file;
 mod optimizer;
 #[path = "ml/test_optim_contracts.rs"]
 mod optimizer_contracts;
+#[path = "ml/test_precision.rs"]
+mod precision;
 
 #[path = "ml/nn/mod.rs"]
 mod nn;

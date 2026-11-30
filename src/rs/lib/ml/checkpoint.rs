@@ -12,6 +12,7 @@ use super::{
 };
 
 mod manager;
+pub mod run_state;
 
 pub use manager::{CheckpointManager, CheckpointManagerConfig};
 
@@ -285,6 +286,7 @@ pub(super) fn save_checkpoint_with_progress(
 		epsilon: optimizer_state.epsilon,
 		weight_decay: optimizer_state.weight_decay,
 		step,
+		applied_step: optimizer_state.applied_step,
 		first_moment,
 		second_moment,
 	});
@@ -478,6 +480,7 @@ fn load_checkpoint_impl(
 	let restore = OptimizerRestore {
 		kind: persisted.kind.clone(),
 		step,
+		applied_step: persisted.applied_step,
 		learning_rate: persisted.learning_rate,
 		beta1: persisted.beta1,
 		beta2: persisted.beta2,

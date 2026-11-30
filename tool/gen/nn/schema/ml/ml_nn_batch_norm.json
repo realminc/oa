@@ -22,7 +22,7 @@
 				"running_variance_name": "running_variance"
 			},
 			"donor": "source/cpp/lib/oa/ml/nn/batchnorm2d/batchNorm2d.cpp",
-			"adaptation": "Preserved existing Rust persistent state handles, functional running updates, parameter versions and mode-sensitive adjoints; donor running_var is registered as running_variance in Rust"
+			"adaptation": "Preserved donor running-state feedback through alias-versioned device writes, Rust parameter versions and mode-sensitive adjoints; donor running_var is registered as running_variance in Rust"
 		}
 	]
 }

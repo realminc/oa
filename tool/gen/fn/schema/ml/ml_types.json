@@ -11,6 +11,7 @@
 		{
 			"class": "config",
 			"name": "CheckpointManagerConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -69,6 +70,7 @@
 		{
 			"class": "config",
 			"name": "RolloutCollectorConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -726,6 +728,7 @@
 		{
 			"class": "result",
 			"name": "ValidationResult",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -762,6 +765,7 @@
 		{
 			"class": "config",
 			"name": "DqnTrainerConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -815,6 +819,7 @@
 		{
 			"class": "config",
 			"name": "SacTrainerConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -934,6 +939,7 @@
 		{
 			"class": "config",
 			"name": "TrainingSessionConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -968,7 +974,8 @@
 		},
 		{
 			"class": "config",
-			"name": "ItTrainingConfig",
+			"name": "TrainingConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1051,6 +1058,7 @@
 		{
 			"class": "config",
 			"name": "PpoTrainerConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1128,7 +1136,8 @@
 		},
 		{
 			"class": "config",
-			"name": "ItRolloutTrainingConfig",
+			"name": "RolloutTrainingConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1225,6 +1234,7 @@
 		{
 			"class": "config",
 			"name": "McpTrainingConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1283,6 +1293,7 @@
 		{
 			"class": "config",
 			"name": "PolicyEvaluationConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1314,6 +1325,7 @@
 		{
 			"class": "config",
 			"name": "DqnLossConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1369,6 +1381,7 @@
 		{
 			"class": "config",
 			"name": "PpoLossConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1442,6 +1455,7 @@
 		{
 			"class": "config",
 			"name": "SacLossConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [
@@ -1552,6 +1566,7 @@
 		{
 			"class": "config",
 			"name": "GaeConfig",
+			"default_constructor": true,
 			"kind": "struct",
 			"visibility": "pub",
 			"derive": [

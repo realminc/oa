@@ -1,16 +1,17 @@
 //! Two-phase collection/update lifecycle for synchronous on-policy training.
 //!
 //! Port provenance: OA C++ `oa/ml/itRolloutTraining.{h,cpp}`. This coordinator
-//! composes one [`ItTraining`] optimizer lifecycle and never owns environment
-//! execution or another runtime.
+//! composes one [`Training`] optimizer lifecycle and never owns environment
+//! execution or another runtime. The device-resident rollout storage it
+//! drives lives in [`crate::ml::rl::rollout`].
 
 use crate::{Error, Matrix, Result, Runtime};
 
-use super::{ItTraining, ItTrainingConfig, Optimizer, TrainingSnapshot};
-pub use crate::ml::types::ItRolloutTrainingConfig;
+use super::{Optimizer, Training, TrainingConfig, TrainingSnapshot};
+pub use crate::ml::types::RolloutTrainingConfig;
 use crate::ml::{RolloutBuffer, advantage::GaeConfig};
 
-impl Default for ItRolloutTrainingConfig {
+impl Default for RolloutTrainingConfig {
 	fn default() -> Self {
 		Self {
 			rollouts: 0,
@@ -36,9 +37,9 @@ pub enum RolloutTrainingPhase {
 
 /// Coordinator for alternating fixed-capacity collection and optimizer phases.
 #[must_use]
-pub struct ItRolloutTraining<'runtime, 'hooks> {
-	config: ItRolloutTrainingConfig,
-	updates: ItTraining<'runtime, 'hooks>,
+pub struct RolloutTraining<'runtime, 'hooks> {
+	config: RolloutTrainingConfig,
+	updates: Training<'runtime, 'hooks>,
 	phase: RolloutTrainingPhase,
 	rollout_index: u64,
 	update_epoch: u64,
@@ -47,7 +48,7 @@ pub struct ItRolloutTraining<'runtime, 'hooks> {
 	active_rollout: Option<*const RolloutBuffer>,
 }
 
-impl<'runtime, 'hooks> ItRolloutTraining<'runtime, 'hooks> {
+impl<'runtime, 'hooks> RolloutTraining<'runtime, 'hooks> {
 	/// Construct a checked rollout lifecycle around one optimizer.
 	///
 	/// # Errors
@@ -57,23 +58,20 @@ impl<'runtime, 'hooks> ItRolloutTraining<'runtime, 'hooks> {
 	pub fn new(
 		runtime: &'runtime Runtime,
 		optimizer: &'runtime mut dyn Optimizer,
-		config: ItRolloutTrainingConfig,
+		config: RolloutTrainingConfig,
 	) -> Result<Self> {
-		let updates = ItTraining::new_eager(runtime, optimizer, update_config(&config)?)?;
+		let updates = Training::new_eager(runtime, optimizer, update_config(&config)?)?;
 		Ok(Self::new_with_updates(config, updates))
 	}
 	pub(super) fn new_compiled(
 		runtime: &'runtime Runtime,
 		optimizer: &'runtime mut super::AdamW,
-		config: ItRolloutTrainingConfig,
+		config: RolloutTrainingConfig,
 	) -> Result<Self> {
-		let updates = ItTraining::new(runtime, optimizer, update_config(&config)?)?;
+		let updates = Training::new(runtime, optimizer, update_config(&config)?)?;
 		Ok(Self::new_with_updates(config, updates))
 	}
-	fn new_with_updates(
-		config: ItRolloutTrainingConfig,
-		updates: ItTraining<'runtime, 'hooks>,
-	) -> Self {
+	fn new_with_updates(config: RolloutTrainingConfig, updates: Training<'runtime, 'hooks>) -> Self {
 		Self {
 			config,
 			updates,
@@ -292,17 +290,17 @@ impl<'runtime, 'hooks> ItRolloutTraining<'runtime, 'hooks> {
 	}
 
 	/// Return the immutable schedule.
-	pub const fn config(&self) -> &ItRolloutTrainingConfig {
+	pub const fn config(&self) -> &RolloutTrainingConfig {
 		&self.config
 	}
 
 	/// Borrow the ordinary optimizer-update lifecycle.
-	pub const fn update_loop(&self) -> &ItTraining<'runtime, 'hooks> {
+	pub const fn update_loop(&self) -> &Training<'runtime, 'hooks> {
 		&self.updates
 	}
 
 	/// Mutably borrow the ordinary optimizer-update lifecycle between steps.
-	pub fn update_loop_mut(&mut self) -> &mut ItTraining<'runtime, 'hooks> {
+	pub fn update_loop_mut(&mut self) -> &mut Training<'runtime, 'hooks> {
 		&mut self.updates
 	}
 
@@ -327,7 +325,7 @@ impl<'runtime, 'hooks> ItRolloutTraining<'runtime, 'hooks> {
 	}
 }
 
-fn update_config(config: &ItRolloutTrainingConfig) -> Result<ItTrainingConfig> {
+fn update_config(config: &RolloutTrainingConfig) -> Result<TrainingConfig> {
 	if config.rollouts == 0
 		|| config.horizon == 0
 		|| config.environments == 0
@@ -345,13 +343,13 @@ fn update_config(config: &ItRolloutTrainingConfig) -> Result<ItTrainingConfig> {
 		.rollouts
 		.checked_mul(config.update_epochs)
 		.ok_or_else(|| Error::resource_exhausted("rollout update count overflow"))?;
-	Ok(ItTrainingConfig {
+	Ok(TrainingConfig {
 		total_steps,
 		steps_per_epoch: config.update_epochs,
 		batch_size: u64::try_from(batch)
 			.map_err(|_| Error::resource_exhausted("rollout batch exceeds u64"))?,
 		timer_name: config.timer_name.clone(),
 		enable_gpu_timing: config.enable_gpu_timing,
-		..ItTrainingConfig::default()
+		..TrainingConfig::default()
 	})
 }

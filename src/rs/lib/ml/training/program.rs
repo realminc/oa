@@ -178,6 +178,73 @@ impl TrainingProgram {
 		})
 	}
 
+	/// Capture one complete fixed-shape scaled forward/backward/AdamW step
+	/// under a [`GradScaler`](crate::ml::optim::GradScaler).
+	///
+	/// The `step` closure owns forward and backward exactly as in
+	/// [`Self::capture`], with one contract change: it must scale the loss
+	/// with `scale_loss` on the scaler it receives before `tape.backward`
+	/// and return the *unscaled* scalar F32 loss for observability. The
+	/// closure receives the prepared scaler rather than capturing it so the
+	/// same value can be mutably prepared and immutably consulted in one
+	/// call. This method then records
+	/// the remainder of the scaler contract inside the same program —
+	/// gradient unscaling, the finite check, device-side scale bookkeeping,
+	/// and the gated optimizer update — so replaying needs no per-step host
+	/// readback: overflow skips the update on-device exactly as a host-gated
+	/// `step_optimizer` false return does, and scale growth/backoff advance
+	/// in device state per replay.
+	///
+	/// This method prepares the scaler on the first capture and retains its
+	/// device state for recapture on the same Runtime. Recapture reads the
+	/// applied optimizer step at a completed boundary for bias correction.
+	/// Complete prior replay work before recapturing.
+	///
+	/// # Errors
+	///
+	/// Returns the scaler preparation, gate binding, execution capture,
+	/// `step`, unscale, or optimizer recording errors, or the scalar-loss
+	/// validation error of [`Self::capture`].
+	pub fn capture_scaled(
+		runtime: &Runtime,
+		optimizer: &mut AdamW,
+		scaler: &mut crate::ml::optim::GradScaler,
+		step: impl FnOnce(&crate::ml::optim::GradScaler) -> Result<Matrix>,
+	) -> Result<Self> {
+		if !optimizer.belongs_to(runtime) {
+			return Err(crate::Error::invalid_argument(
+				"training optimizer must belong to the capture Runtime",
+			));
+		}
+		let applied_step = optimizer.applied_step_at_boundary()?;
+		scaler.ensure_captured(runtime)?;
+		optimizer.set_finite_gate(&scaler.finite_flag()?)?;
+		let parameters = optimizer.parameters();
+		let (plan, loss) = runtime.capture_observed_matrix(|| {
+			optimizer.zero_grad();
+			let loss = step(scaler)?;
+			if !loss.shape().is_empty() || loss.dtype() != DType::F32 {
+				return Err(crate::Error::invalid_argument(
+					"training program requires a scalar F32 loss",
+				));
+			}
+			let check = scaler.unscale_gradients(&parameters)?;
+			scaler.record_finite_gate(&check)?;
+			optimizer.record_captured_step(applied_step)?;
+			Ok(loss)
+		})?;
+		plan.validate_training_replay_safety()?;
+		let optimizer = optimizer.program_signature()?;
+		let compilation_stages = compilation_stage_records(plan.diagnostics());
+		Ok(Self {
+			plan,
+			loss,
+			optimizer,
+			compilation_stages,
+			replays: 0,
+		})
+	}
+
 	pub(super) fn capture_preserving_recording(
 		runtime: &Runtime,
 		optimizer: &mut AdamW,
@@ -528,7 +595,7 @@ impl TrainingProgram {
 	/// Return immutable stage-by-stage evidence from the capture transaction.
 	///
 	/// Explicit capture records commands lazily, so its command-recording stage is
-	/// `NotRun`. Automatic [`crate::ml::ItTraining`] capture precompiles the
+	/// `NotRun`. Automatic [`crate::ml::Training`] capture precompiles the
 	/// reusable command before committing its preserved source recording.
 	pub const fn compilation_stages(&self) -> &[TrainingCompilationStageRecord] {
 		&self.compilation_stages

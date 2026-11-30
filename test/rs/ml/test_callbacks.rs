@@ -27,7 +27,7 @@ fn phase_contract_rejects_invalid_descriptions() {
 
 #[test]
 fn phase_lookup_resolves_restored_global_progress_without_entering_a_phase() -> oa::Result<()> {
-	let mut schedule = oa::ml::PhaseSchedule::new();
+	let mut schedule = oa::ml::PhaseCallback::new();
 	schedule.add_phase("warmup", 1, 1)?;
 	schedule.add_phase("training", 98, 98)?;
 	schedule.add_phase("finetune", 1, 1)?;
@@ -43,7 +43,7 @@ fn phase_lookup_resolves_restored_global_progress_without_entering_a_phase() -> 
 	assert_eq!(schedule.current_phase(), None);
 	assert!(schedule.phase_for_epoch(0).is_err());
 	assert!(schedule.phase_for_epoch(101).is_err());
-	assert!(oa::ml::PhaseSchedule::new().phase_for_epoch(1).is_err());
+	assert!(oa::ml::PhaseCallback::new().phase_for_epoch(1).is_err());
 	Ok(())
 }
 
@@ -59,7 +59,7 @@ test_vk!(
 		let targets = oa::Matrix::new_from_slice([2], &[0_u32, 1])?;
 		let evaluations = Rc::new(Cell::new(0_u64));
 		let evaluator_count = Rc::clone(&evaluations);
-		let mut validation = oa::ml::Validation::new(
+		let mut validation = oa::ml::ValidationCallback::new(
 			move |_| {
 				let index = evaluator_count.get();
 				evaluator_count.set(index + 1);
@@ -73,25 +73,25 @@ test_vk!(
 			0,
 		)?;
 		let validation_metric = validation.metric();
-		let mut early_stop = oa::ml::EarlyStopping::new_with_validation_metric(
+		let mut early_stop = oa::ml::EarlyStoppingCallback::new_with_validation_metric(
 			1,
 			0.0,
 			oa::ml::EarlyStopMode::Min,
 			validation_metric.clone(),
 		)?;
 		let mut trailing = EpochEndRecorder { count: 0 };
-		let mut summary_callback = oa::ml::TrainingSummary::new(false);
+		let mut summary_callback = oa::ml::SummaryCallback::new_with_initial_loss(false);
 		summary_callback.set_validation_metric(validation_metric.clone());
 
 		let final_snapshot = {
-			let mut training = oa::ml::ItTraining::new(
+			let mut training = oa::ml::Training::new(
 				&runtime,
 				&mut optimizer,
-				oa::ml::ItTrainingConfig {
+				oa::ml::TrainingConfig {
 					total_steps: 3,
 					steps_per_epoch: 1,
 					batch_size: 2,
-					..oa::ml::ItTrainingConfig::default()
+					..oa::ml::TrainingConfig::default()
 				},
 			)?;
 			training.add_callback(&mut validation);
@@ -126,9 +126,9 @@ test_vk!(
 		);
 		let report = summary_callback.render_report(
 			final_snapshot,
-			&oa::ml::ItTrainingConfig {
+			&oa::ml::TrainingConfig {
 				batch_size: 2,
-				..oa::ml::ItTrainingConfig::default()
+				..oa::ml::TrainingConfig::default()
 			},
 		);
 		assert!(report.contains("Validation: val_loss 0.600000"));
@@ -148,7 +148,7 @@ test_vk!(
 		let targets = oa::Matrix::new_from_slice([2], &[0_u32, 1])?;
 		let evaluations = Rc::new(Cell::new(0_u64));
 		let evaluator_count = Rc::clone(&evaluations);
-		let mut validation = oa::ml::Validation::new(
+		let mut validation = oa::ml::ValidationCallback::new(
 			move |_| {
 				evaluator_count.set(evaluator_count.get() + 1);
 				Ok(oa::ml::ValidationResult {
@@ -161,13 +161,13 @@ test_vk!(
 			2,
 		)?;
 		{
-			let mut training = oa::ml::ItTraining::new(
+			let mut training = oa::ml::Training::new(
 				&runtime,
 				&mut optimizer,
-				oa::ml::ItTrainingConfig {
+				oa::ml::TrainingConfig {
 					total_steps: 4,
 					batch_size: 2,
-					..oa::ml::ItTrainingConfig::default()
+					..oa::ml::TrainingConfig::default()
 				},
 			)?;
 			training.add_callback(&mut validation);
@@ -199,7 +199,7 @@ test_vk!(
 		let targets = oa::Matrix::new_from_slice([2], &[0_u32, 1])?;
 		let transitions = Rc::new(RefCell::new(Vec::<(usize, String)>::new()));
 		let recorded = Rc::clone(&transitions);
-		let mut phases = oa::ml::PhaseSchedule::new();
+		let mut phases = oa::ml::PhaseCallback::new();
 		phases.add_phase("warmup", 1, 1)?;
 		phases.add_phase("main", 2, 2)?;
 		phases.set_on_phase_begin(move |index, phase, optimizer| {
@@ -208,13 +208,13 @@ test_vk!(
 		});
 
 		{
-			let mut training = oa::ml::ItTraining::new(
+			let mut training = oa::ml::Training::new(
 				&runtime,
 				&mut optimizer,
-				oa::ml::ItTrainingConfig {
+				oa::ml::TrainingConfig {
 					epoch_steps: vec![1, 1, 1],
 					batch_size: 2,
-					..oa::ml::ItTrainingConfig::default()
+					..oa::ml::TrainingConfig::default()
 				},
 			)?;
 			training.add_callback(&mut phases);
@@ -237,16 +237,16 @@ test_vk!(
 		);
 		assert_eq!(optimizer.learning_rate(), 0.01);
 
-		let mut mismatched = oa::ml::PhaseSchedule::new();
+		let mut mismatched = oa::ml::PhaseCallback::new();
 		mismatched.add_phase("wrong", 1, 2)?;
 		let error = {
-			let mut training = oa::ml::ItTraining::new(
+			let mut training = oa::ml::Training::new(
 				&runtime,
 				&mut optimizer,
-				oa::ml::ItTrainingConfig {
+				oa::ml::TrainingConfig {
 					total_steps: 1,
 					steps_per_epoch: 1,
-					..oa::ml::ItTrainingConfig::default()
+					..oa::ml::TrainingConfig::default()
 				},
 			)?;
 			training.add_callback(&mut mismatched);
@@ -277,7 +277,7 @@ test_vk!(
 		let input = oa::Matrix::new_from_f32([2, 2], &[1.0, 0.0, 0.0, 1.0])?;
 		let targets = oa::Matrix::new_from_slice([2], &[0_u32, 1])?;
 		let validation_losses = [3.0, 2.0, 2.5];
-		let mut validation = oa::ml::Validation::new(
+		let mut validation = oa::ml::ValidationCallback::new(
 			move |snapshot| {
 				Ok(oa::ml::ValidationResult {
 					loss: validation_losses[(snapshot.epoch() - 1) as usize],
@@ -299,20 +299,20 @@ test_vk!(
 				..oa::ml::CheckpointManagerConfig::default()
 			},
 		)?;
-		let mut checkpoint = oa::ml::CbCheckpoint::new(&mut manager, &layer);
+		let mut checkpoint = oa::ml::CheckpointCallback::new(&mut manager, &layer);
 		checkpoint.set_validation_metric(metric);
 		checkpoint.set_verbose(false);
 		let mut best_weight = None;
 		let mut last_weight_before_restore = None;
 
 		let final_snapshot = {
-			let mut training = oa::ml::ItTraining::new(
+			let mut training = oa::ml::Training::new(
 				&runtime,
 				&mut optimizer,
-				oa::ml::ItTrainingConfig {
+				oa::ml::TrainingConfig {
 					epoch_steps: vec![1, 1, 1],
 					batch_size: 2,
-					..oa::ml::ItTrainingConfig::default()
+					..oa::ml::TrainingConfig::default()
 				},
 			)?;
 			training.add_callback(&mut validation);

@@ -190,6 +190,49 @@ test_vk!(
 	}
 );
 
+test_vk!(data_loader_seek_restores_exact_batch_sequence, runtime, {
+	let parent = VecDataset {
+		data: (0..16).map(|i| vec![i as f32]).collect(),
+		runtime: &runtime,
+	};
+	let config = oa::DataLoaderConfig {
+		batch_size: 4,
+		shuffle: true,
+		seed: 11,
+		drop_last: false,
+	};
+	let mut original = oa::DataLoader::new(&parent, config)?;
+	// A checkpoint mid-epoch-1 records (epoch, cursor); the resume path seeks a
+	// fresh loader to that position and must continue the identical sequence.
+	original.reset_epoch(1)?;
+	original.next_batch()?;
+	original.next_batch()?;
+	let cursor = original.current_batch();
+	let mut restored = oa::DataLoader::new(&parent, config)?;
+	restored.seek(1, cursor)?;
+	assert_eq!(restored.current_batch(), cursor);
+	let drain = |loader: &mut oa::DataLoader| -> oa::Result<Vec<i64>> {
+		let mut order = Vec::new();
+		while let Some(batch) = loader.next_batch()? {
+			order.extend(batch.x.read_f32()?.iter().map(|&value| value as i64));
+		}
+		Ok(order)
+	};
+	let continued = drain(&mut restored)?;
+	let remaining = drain(&mut original)?;
+	assert_eq!(continued, remaining);
+	assert_eq!(continued.len(), 8);
+	assert!(restored.seek(1, 5).is_err());
+	assert!(restored.seek(1, -1).is_err());
+	// Epoch zero seeks reproduce the base reset order exactly.
+	let mut base = oa::DataLoader::new(&parent, config)?;
+	let base_order = drain(&mut base)?;
+	let mut replayed = oa::DataLoader::new(&parent, config)?;
+	replayed.seek(0, 0)?;
+	assert_eq!(drain(&mut replayed)?, base_order);
+	Ok(())
+});
+
 test_vk!(data_loader_drop_last_drops_incomplete_batch, runtime, {
 	let parent = VecDataset {
 		data: (0..10).map(|i| vec![i as f32]).collect(),

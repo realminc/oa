@@ -1,4 +1,4 @@
-//! Thread-safe live control and bounded observation for [`super::ItTraining`].
+//! Thread-safe live control and bounded observation for [`super::Training`].
 //!
 //! The public [`TrainingSession`] is a cloneable command and observation handle.
 //! The training iterator remains on its owning runtime thread and applies queued
@@ -247,6 +247,13 @@ pub struct TrainingSessionHandlers<'a> {
 }
 
 impl<'a> TrainingSessionHandlers<'a> {
+	/// Construct an empty set of application command handlers.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
+
 	/// Install the checkpoint handler.
 	pub fn checkpoint(mut self, handler: impl FnMut() -> Result<()> + 'a) -> Self {
 		self.checkpoint = Some(Box::new(handler));
@@ -343,7 +350,7 @@ struct SessionState {
 
 /// Cloneable, thread-safe command and observation handle for one training loop.
 ///
-/// Attach it to exactly one [`super::ItTraining`] instance. Clones may enqueue
+/// Attach it to exactly one [`super::Training`] instance. Clones may enqueue
 /// commands and read bounded evidence from UI, viewer, or service threads.
 #[derive(Clone)]
 pub struct TrainingSession {

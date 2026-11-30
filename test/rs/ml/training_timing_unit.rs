@@ -19,13 +19,13 @@ fn composed_device_prefix_reaches_snapshot_and_callbacks() -> Result<()> {
 	Runtime::set_default(runtime.clone());
 	let mut optimizer = crate::ml::NoOpOptimizer::default();
 	let mut observed = Observe(None);
-	let mut training = ItTraining::new_eager(
+	let mut training = Training::new_eager(
 		&runtime,
 		&mut optimizer,
-		ItTrainingConfig {
+		TrainingConfig {
 			total_steps: 1,
 			enable_gpu_timing: true,
-			..ItTrainingConfig::default()
+			..TrainingConfig::default()
 		},
 	)?;
 	training.add_callback(&mut observed);

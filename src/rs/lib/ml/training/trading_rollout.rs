@@ -37,6 +37,13 @@ struct State {
 	replays: u64,
 }
 impl TradingRolloutProgram {
+	/// Construct an uncompiled trading rollout program.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
+
 	/// Complete vector steps executed by the cached collection program.
 	pub fn replay_count(&self) -> u64 {
 		self.state.as_ref().map_or(0, |s| s.replays)

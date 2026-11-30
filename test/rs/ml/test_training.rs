@@ -733,6 +733,108 @@ test_vk!(
 );
 
 test_vk!(
+	captured_scaled_program_matches_eager_through_overflow_and_recapture,
+	runtime,
+	{
+		// §3 exit gate, scaled half: an eager host-gated scaler run and a
+		// captured device-gated program run the same twin models over the same
+		// inputs, with one overflow step in the middle. Parameters must agree
+		// within cross-kernel tolerance at every step and the scale
+		// trajectories must match exactly — growth, backoff on overflow, and
+		// post-overflow recovery alike.
+		const STEPS: usize = 6;
+		const OVERFLOW_STEP: usize = 3;
+		let normal = [1.0_f32, 0.0, 0.0, 1.0];
+		let overflow = [f32::MAX; 4];
+
+		let captured_input = oa::Matrix::new_from_f32([2, 2], &normal)?;
+		let target = oa::Matrix::new_from_f32([2, 2], &[0.5, -0.5, 0.25, -0.25])?;
+		let captured_layer = oa::ml::nn::Linear::new_with_seed(2, 2, 0x5447)?;
+		let eager_layer = oa::ml::nn::Linear::new_with_seed(2, 2, 0x5447)?;
+		let mut captured_optimizer = oa::ml::AdamW::new(captured_layer.parameters(), 0.01)?;
+		let mut eager_optimizer = oa::ml::AdamW::new(eager_layer.parameters(), 0.01)?;
+		// growth interval 2: adaptation is exercised inside six steps.
+		let mut captured_scaler = oa::ml::optim::GradScaler::with_config(8.0, 2.0, 0.5, 2)?;
+		let mut eager_scaler = oa::ml::optim::GradScaler::with_config(8.0, 2.0, 0.5, 2)?;
+
+		let capture = |optimizer: &mut oa::ml::AdamW, scaler: &mut oa::ml::optim::GradScaler| {
+			oa::ml::TrainingProgram::capture_scaled(&runtime, optimizer, scaler, |scaler| {
+				let tape = oa::ml::GradientTape::new();
+				let prediction = captured_layer.forward(&captured_input)?;
+				let loss = oa::ml::loss::mse(&prediction, &target)?;
+				let scaled = scaler.scale_loss(&loss)?;
+				tape.backward(&scaled)?;
+				Ok(loss)
+			})
+		};
+		let mut program = capture(&mut captured_optimizer, &mut captured_scaler)?;
+
+		for step in 0..STEPS {
+			let values = if step == OVERFLOW_STEP {
+				&overflow
+			} else {
+				&normal
+			};
+			if step == OVERFLOW_STEP + 2 {
+				captured_optimizer.set_learning_rate(0.005)?;
+				eager_optimizer.set_learning_rate(0.005)?;
+			}
+			if step == OVERFLOW_STEP + 1 || step == OVERFLOW_STEP + 2 {
+				program = capture(&mut captured_optimizer, &mut captured_scaler)?;
+			}
+			if step != 0 {
+				program.upload_input(&captured_input, values)?;
+			}
+			program.replay_and_wait(&runtime, &mut captured_optimizer)?;
+
+			let input = oa::Matrix::new_from_f32([2, 2], values)?;
+			eager_optimizer.zero_grad();
+			let check = {
+				let tape = oa::ml::GradientTape::new();
+				let prediction = eager_layer.forward(&input)?;
+				let loss = oa::ml::loss::mse(&prediction, &target)?;
+				let scaled = eager_scaler.scale_loss(&loss)?;
+				tape.backward(&scaled)?;
+				eager_scaler.unscale_gradients(&eager_layer.parameters())?
+			};
+			let applied = eager_scaler.step_optimizer(&mut eager_optimizer, &check)?;
+			eager_scaler.update();
+			assert_eq!(applied, step != OVERFLOW_STEP, "step {step}: eager gate");
+
+			for (captured, eager) in captured_layer
+				.parameters()
+				.iter()
+				.zip(eager_layer.parameters().iter())
+			{
+				assert_close(
+					&captured.data().read_f32()?,
+					&eager.data().read_f32()?,
+					1.0e-5,
+				);
+			}
+			assert_eq!(
+				captured_scaler.device_scale()?,
+				eager_scaler.scale(),
+				"step {step}: scale trajectories diverged"
+			);
+		}
+
+		// The overflow genuinely gated the middle step: backoff halved the
+		// post-growth scale and finite steps afterwards resumed growth.
+		// Counter semantics differ deliberately across the two planes: the
+		// eager host counter counts *applied* updates (torch's skip semantics,
+		// so the overflow step is absent), while the captured host counter
+		// counts logical replays. The bias-correction counter that actually
+		// shapes the updates lives on-device in the captured path and is
+		// itself gated — the per-step parameter agreement above is the proof
+		// that the two planes stayed synchronized through the overflow.
+		assert_eq!(captured_optimizer.step_count() as usize, STEPS);
+		assert_eq!(eager_optimizer.step_count() as usize, STEPS - 1);
+		Ok(())
+	}
+);
+
+test_vk!(
 	captured_training_program_advances_dropout_forward_and_backward,
 	runtime,
 	{
@@ -1206,6 +1308,134 @@ test_vk!(
 			.expect_err("backward accepted a changed saved embedding");
 		assert_eq!(error.kind(), oa::ErrorKind::FailedPrecondition);
 		assert!(error.message().contains("changed after"));
+		Ok(())
+	}
+);
+
+test_vk!(
+	captured_amp_checkpoint_resumes_bitwise_in_fresh_process,
+	runtime,
+	{
+		use oa::ml::{
+			AdamW, CheckpointManager, CheckpointManagerConfig, Module, RunState, TrainingProgram,
+			load_run_state, nn::Linear, optim::GradScaler, save_checkpoint, save_run_state,
+		};
+
+		const NORMAL: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+		const OVERFLOW: [f32; 4] = [f32::MAX; 4];
+		let child_directory = std::env::var_os("OA_AMP_RESUME_CHILD_DIR");
+		let directory = child_directory
+			.as_ref()
+			.map(std::path::PathBuf::from)
+			.unwrap_or_else(|| {
+				std::env::temp_dir().join(format!("oa-captured-amp-resume-{}", std::process::id()))
+			});
+		let manager_config = CheckpointManagerConfig {
+			directory: directory.clone(),
+			model_name: "scaled".into(),
+			..CheckpointManagerConfig::new()
+		};
+		let run = |model: &Linear,
+		           optimizer: &mut AdamW,
+		           scaler: &mut GradScaler,
+		           batches: &[[f32; 4]]|
+		 -> oa::Result<()> {
+			let input = oa::Matrix::new_from_f32([2, 2], &NORMAL)?;
+			let target = oa::Matrix::new_from_f32([2, 2], &[0.5, -0.5, 0.25, -0.25])?;
+			let mut program = TrainingProgram::capture_scaled(&runtime, optimizer, scaler, |scaler| {
+				let tape = oa::ml::GradientTape::new();
+				let prediction = model.forward(&input)?;
+				let loss = oa::ml::loss::mse(&prediction, &target)?;
+				tape.backward(&scaler.scale_loss(&loss)?)?;
+				Ok(loss)
+			})?;
+			for batch in batches {
+				program.upload_input(&input, batch)?;
+				program.replay_and_wait(&runtime, optimizer)?;
+			}
+			Ok(())
+		};
+		let save_result = |stem: &str, model: &Linear, optimizer: &AdamW, scaler: &GradScaler| {
+			save_checkpoint(directory.join(format!("{stem}.oam")), model, optimizer)?;
+			save_run_state(
+				&directory.join(format!("{stem}.runstate")),
+				&RunState {
+					epoch: 0,
+					loader_cursor: i64::from(optimizer.step_count()),
+					scaler: Some(scaler.capture_state()?),
+				},
+			)
+		};
+		let prefix = [NORMAL, OVERFLOW, NORMAL];
+		let suffix = [NORMAL, NORMAL, OVERFLOW, NORMAL, NORMAL, NORMAL];
+
+		if child_directory.is_some() {
+			let model = Linear::new_with_seed(2, 2, 31)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.5)?;
+			let mut scaler = GradScaler::with_config(8.0, 2.0, 0.5, 2)?;
+			let manager = CheckpointManager::new(&runtime, manager_config)?;
+			let state = manager.load_latest_run_state()?;
+			manager.load_latest_into(&model, &mut optimizer)?;
+			assert_eq!(optimizer.step_count(), 3);
+			assert_eq!(state.loader_cursor, 3);
+			let scaler_state = state.scaler.expect("saved scaler state");
+			assert_eq!(scaler_state.growth_tracker, 1);
+			scaler.restore_state(scaler_state)?;
+			run(&model, &mut optimizer, &mut scaler, &suffix)?;
+			save_result("resumed", &model, &optimizer, &scaler)?;
+			return Ok(());
+		}
+
+		{
+			let model = Linear::new_with_seed(2, 2, 17)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.01)?;
+			let mut scaler = GradScaler::with_config(8.0, 2.0, 0.5, 2)?;
+			let mut manager = CheckpointManager::new(&runtime, manager_config)?;
+			run(&model, &mut optimizer, &mut scaler, &prefix)?;
+			let state = RunState {
+				epoch: 0,
+				loader_cursor: 3,
+				scaler: Some(scaler.capture_state()?),
+			};
+			let path =
+				manager.save_incremental_with_run_state(&model, &optimizer, 3, 1.0, None, Some(&state))?;
+			assert_eq!(
+				std::fs::read(path).expect("checkpoint file")[4..8],
+				4_u32.to_le_bytes()
+			);
+
+			let model = Linear::new_with_seed(2, 2, 17)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.01)?;
+			let mut scaler = GradScaler::with_config(8.0, 2.0, 0.5, 2)?;
+			run(
+				&model,
+				&mut optimizer,
+				&mut scaler,
+				&[prefix.as_slice(), suffix.as_slice()].concat(),
+			)?;
+			save_result("reference", &model, &optimizer, &scaler)?;
+		}
+
+		let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+			.args([
+				"training::captured_amp_checkpoint_resumes_bitwise_in_fresh_process",
+				"--exact",
+				"--ignored",
+				"--nocapture",
+			])
+			.env("OA_AMP_RESUME_CHILD_DIR", &directory)
+			.status()
+			.expect("spawn captured AMP resume child");
+		assert!(status.success(), "captured AMP resume child failed");
+		assert_eq!(
+			std::fs::read(directory.join("resumed.oam")).expect("resumed model and moments"),
+			std::fs::read(directory.join("reference.oam")).expect("reference model and moments"),
+		);
+		assert_eq!(
+			load_run_state(&directory.join("resumed.runstate"))?,
+			load_run_state(&directory.join("reference.runstate"))?,
+		);
+		std::fs::remove_dir_all(&directory).expect("remove AMP checkpoints");
 		Ok(())
 	}
 );

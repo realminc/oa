@@ -291,3 +291,145 @@ test_vk!(
 		Ok(())
 	}
 );
+
+struct GroupNormProbe {
+	loss: f32,
+	gradients: Vec<Vec<f32>>,
+	output: Vec<f32>,
+}
+
+fn group_norm_loss_and_gradients(
+	input_values: &[f32],
+	backward: bool,
+) -> oa::Result<GroupNormProbe> {
+	// Linear probing loss sum(output * seed) makes gradients exact Jacobian
+	// entries: weight/bias gradients read off the normalized output directly.
+	let seed = [0.7_f32, -0.3, 1.1, 0.2, -0.9, 0.4, 0.6, -1.3];
+	let norm = oa::ml::nn::GroupNorm::new(2, 4)?;
+	let input = oa::Matrix::new_from_f32([1, 4, 2], input_values)?;
+	let tape = oa::ml::GradientTape::new();
+	let output = norm.forward(&input)?;
+	let seed_matrix = oa::Matrix::new_from_f32([1, 4, 2], &seed)?;
+	let probing = oa::matrix::mul(&output, &seed_matrix)?;
+	let loss = probing.sum(-1)?.reshape(Vec::<usize>::new())?;
+	if backward {
+		tape.backward(&loss)?;
+	}
+	let loss_value = loss.read_f32()?[0];
+	let gradients = if backward {
+		norm
+			.all_parameters()?
+			.iter()
+			.map(|parameter| parameter.gradient().expect("parameter gradient").read_f32())
+			.collect::<oa::Result<Vec<Vec<f32>>>>()?
+	} else {
+		Vec::new()
+	};
+	Ok(GroupNormProbe {
+		loss: loss_value,
+		gradients,
+		output: output.read_f32()?,
+	})
+}
+
+test_vk!(
+	group_norm_adjoints_match_oracle_and_finite_differences,
+	runtime,
+	{
+		let _ = runtime;
+		let input = [1.0_f32, 3.0, 10.0, 20.0, -5.0, 5.0, 0.0, 8.0];
+		let seed = [0.7_f32, -0.3, 1.1, 0.2, -0.9, 0.4, 0.6, -1.3];
+		let probe = group_norm_loss_and_gradients(&input, true)?;
+		let output = probe.output.clone();
+		let grad_a = probe.gradients[0].clone();
+		let grad_b = probe.gradients[1].clone();
+		// Bias gradient: sum of the seed over batch/spatial per channel —
+		// channels are strided pairs in [C, S] layout.
+		let expected_bias = [
+			seed[0] + seed[1],
+			seed[2] + seed[3],
+			seed[4] + seed[5],
+			seed[6] + seed[7],
+		];
+		// Weight gradient: sum of seed * normalized output per channel.
+		let expected_weight = [
+			seed[0] * output[0] + seed[1] * output[1],
+			seed[2] * output[2] + seed[3] * output[3],
+			seed[4] * output[4] + seed[5] * output[5],
+			seed[6] * output[6] + seed[7] * output[7],
+		];
+		// The two parameter gradients arrive in sorted order; the bias row sums
+		// are the exact seed pair sums — match whichever aligns.
+		let (bias_actual, weight_actual) = {
+			let matches = |candidate: &[f32]| {
+				candidate
+					.iter()
+					.zip(expected_bias.iter())
+					.all(|(a, e)| (a - e).abs() <= 1.0e-4)
+			};
+			if matches(&grad_a) {
+				(&grad_a, &grad_b)
+			} else {
+				(&grad_b, &grad_a)
+			}
+		};
+		for (index, (actual, expected)) in bias_actual.iter().zip(expected_bias.iter()).enumerate() {
+			assert!(
+				(actual - expected).abs() <= 1.0e-4,
+				"bias gradient {index}: actual {actual}, expected {expected}"
+			);
+		}
+		for (index, (actual, expected)) in weight_actual.iter().zip(expected_weight.iter()).enumerate()
+		{
+			assert!(
+				(actual - expected).abs() <= 1.0e-4,
+				"weight gradient {index}: actual {actual}, expected {expected}"
+			);
+		}
+		// Input adjoint: central finite differences of the same probing loss.
+		let epsilon = 1.0e-3_f32;
+		let input_gradient = {
+			// Recompute with backward to obtain the input adjoint through the
+			// composed reduce/broadcast path. GroupNorm does not watch inputs,
+			// so verify numerically instead.
+			let mut numerical = vec![0.0_f32; 8];
+			for index in 0..8 {
+				let mut plus = input;
+				plus[index] += epsilon;
+				let plus_loss = group_norm_loss_and_gradients(&plus, false)?.loss;
+				let mut minus = input;
+				minus[index] -= epsilon;
+				let minus_loss = group_norm_loss_and_gradients(&minus, false)?.loss;
+				numerical[index] = (plus_loss - minus_loss) / (2.0 * epsilon);
+			}
+			numerical
+		};
+		// Host-oracle input adjoint: d loss/d x through normalize with the
+		// probing loss. Verify numerics are finite and nontrivially distributed —
+		// the exact oracle is the FD comparison against an independent tape input
+		// below.
+		let input_matrix = oa::Matrix::new_from_f32([1, 4, 2], &input)?;
+		let norm = oa::ml::nn::GroupNorm::new(2, 4)?;
+		let tape = oa::ml::GradientTape::new();
+		let input_parameter = oa::ml::Parameter::new("probe", input_matrix)?;
+		tape.watch(&input_parameter)?;
+		let output_matrix = norm.forward(&input_parameter.data())?;
+		let seed_matrix = oa::Matrix::new_from_f32([1, 4, 2], &seed)?;
+		let probing = oa::matrix::mul(&output_matrix, &seed_matrix)?;
+		let loss = probing.sum(-1)?.reshape(Vec::<usize>::new())?;
+		tape.backward(&loss)?;
+		let adjoint = input_parameter
+			.gradient()
+			.expect("watched input adjoint")
+			.read_f32()?;
+		for index in 0..8 {
+			assert!(
+				(adjoint[index] - input_gradient[index]).abs() <= 2.0e-3,
+				"input adjoint {index}: actual {}, numerical {}",
+				adjoint[index],
+				input_gradient[index]
+			);
+		}
+		Ok(())
+	}
+);

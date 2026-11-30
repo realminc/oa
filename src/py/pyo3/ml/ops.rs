@@ -66,6 +66,81 @@ binary_matrix!(ml_loss_mse, oa::ml::loss::mse);
 binary_matrix!(ml_loss_l1, oa::ml::loss::l1);
 binary_matrix!(ml_loss_bce, oa::ml::loss::bce);
 binary_matrix!(ml_loss_cross_entropy, oa::ml::loss::cross_entropy);
+binary_matrix!(ml_loss_kl_div, oa::ml::loss::kl_div);
+binary_matrix!(ml_loss_nll, oa::ml::loss::nll);
+binary_matrix!(ml_loss_poisson_nll, oa::ml::loss::poisson_nll);
+binary_matrix!(ml_loss_soft_margin, oa::ml::loss::soft_margin);
+
+#[pyfunction]
+pub(crate) fn ml_loss_gaussian_nll(
+	prediction: &PythonMatrix,
+	target: &PythonMatrix,
+	variance: &PythonMatrix,
+	eps: f32,
+	full: bool,
+) -> PyResult<PythonMatrix> {
+	oa::ml::loss::gaussian_nll(&prediction.inner, &target.inner, &variance.inner, eps, full)
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_loss_multi_label_soft_margin(
+	input: &PythonMatrix,
+	target: &PythonMatrix,
+	weight: Option<&PythonMatrix>,
+) -> PyResult<PythonMatrix> {
+	oa::ml::loss::multi_label_soft_margin(&input.inner, &target.inner, weight.map(|w| &w.inner))
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_loss_margin_ranking(
+	input1: &PythonMatrix,
+	input2: &PythonMatrix,
+	target: &PythonMatrix,
+	margin: f32,
+) -> PyResult<PythonMatrix> {
+	oa::ml::loss::margin_ranking(&input1.inner, &input2.inner, &target.inner, margin)
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_loss_multi_margin(
+	input: &PythonMatrix,
+	target: &PythonMatrix,
+	margin: f32,
+) -> PyResult<PythonMatrix> {
+	oa::ml::loss::multi_margin(&input.inner, &target.inner, margin)
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_loss_triplet_margin(
+	anchor: &PythonMatrix,
+	positive: &PythonMatrix,
+	negative: &PythonMatrix,
+	margin: f32,
+) -> PyResult<PythonMatrix> {
+	oa::ml::loss::triplet_margin(&anchor.inner, &positive.inner, &negative.inner, margin)
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_loss_cosine_embedding(
+	input1: &PythonMatrix,
+	input2: &PythonMatrix,
+	target: &PythonMatrix,
+	margin: f32,
+) -> PyResult<PythonMatrix> {
+	oa::ml::loss::cosine_embedding(&input1.inner, &input2.inner, &target.inner, margin)
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
 
 #[pyfunction]
 pub(crate) fn ml_leaky_relu(input: &PythonMatrix, alpha: f32) -> PyResult<PythonMatrix> {
@@ -120,6 +195,17 @@ pub(crate) fn ml_loss_ctc(
 	)
 	.map(PythonMatrix::wrap)
 	.map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_training_accumulate(
+	target: &PythonMatrix,
+	value: &PythonMatrix,
+	cursor: &PythonMatrix,
+	scale: f32,
+) -> PyResult<()> {
+	oa::ml::matrix::training_accumulate(&target.inner, &value.inner, &cursor.inner, scale)
+		.map_err(python_error)
 }
 
 #[pyfunction]
@@ -242,8 +328,19 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 		ml_loss_l1,
 		ml_loss_bce,
 		ml_loss_cross_entropy,
+		ml_loss_kl_div,
+		ml_loss_nll,
+		ml_loss_poisson_nll,
+		ml_loss_soft_margin,
+		ml_loss_gaussian_nll,
+		ml_loss_multi_label_soft_margin,
+		ml_loss_margin_ranking,
+		ml_loss_multi_margin,
+		ml_loss_triplet_margin,
+		ml_loss_cosine_embedding,
 		ml_loss_masked_cross_entropy,
 		ml_loss_ctc,
+		ml_training_accumulate,
 		ml_metric_scalar_loss,
 		ml_metric_accuracy,
 		ml_byte_encode,

@@ -173,3 +173,83 @@ test_vk!(lstm_cell_step_matches_the_scan_first_state, runtime, {
 	assert_close(&hidden_next.read_f32()?, &scan_output.read_f32()?, 1.0e-5);
 	Ok(())
 });
+
+fn gpu_lstm_loss_and_gradients(
+	input: &[f32],
+	weight_ih: &[f32],
+	weight_hh: &[f32],
+	bias_ih: &[f32],
+	bias_hh: &[f32],
+	backward: bool,
+) -> oa::Result<(f32, Vec<Vec<f32>>)> {
+	let lstm = oa::ml::nn::Lstm::new_from_matrices(
+		oa::Matrix::new_from_f32([4, 1], weight_ih)?,
+		oa::Matrix::new_from_f32([4, 1], weight_hh)?,
+		oa::Matrix::new_from_f32([4], bias_ih)?,
+		oa::Matrix::new_from_f32([4], bias_hh)?,
+	)?;
+	let tape = oa::ml::GradientTape::new();
+	let output = lstm.forward(&oa::Matrix::new_from_f32([1, 2, 1], input)?)?;
+	let target = oa::Matrix::new_from_f32([1, 2, 1], &[0.0, 0.0])?;
+	let loss = oa::ml::loss::mse(&output, &target)?;
+	if backward {
+		tape.backward(&loss)?;
+	}
+	let loss_value = loss.read_f32()?[0];
+	let gradients = if backward {
+		lstm
+			.layer_parameters(0)
+			.expect("missing LSTM layer")
+			.into_iter()
+			.map(|parameter| {
+				parameter
+					.gradient()
+					.expect("missing LSTM parameter gradient")
+					.read_f32()
+			})
+			.collect::<oa::Result<Vec<_>>>()?
+	} else {
+		Vec::new()
+	};
+	Ok((loss_value, gradients))
+}
+
+test_vk!(
+	lstm_parameter_gradients_match_finite_differences,
+	runtime,
+	{
+		let _ = runtime;
+		let input = [0.25, -0.4];
+		let mut values = [
+			vec![0.2, -0.1, 0.35, 0.15],
+			vec![-0.25, 0.3, 0.1, -0.05],
+			vec![0.01, -0.02, 0.04, 0.03],
+			vec![-0.03, 0.02, 0.05, -0.01],
+		];
+		let (_, gradients) =
+			gpu_lstm_loss_and_gradients(&input, &values[0], &values[1], &values[2], &values[3], true)?;
+		let epsilon = 1.0e-3_f32;
+		for parameter_index in 0..values.len() {
+			for value_index in 0..values[parameter_index].len() {
+				values[parameter_index][value_index] += epsilon;
+				let plus = gpu_lstm_loss_and_gradients(
+					&input, &values[0], &values[1], &values[2], &values[3], false,
+				)?
+				.0;
+				values[parameter_index][value_index] -= 2.0 * epsilon;
+				let minus = gpu_lstm_loss_and_gradients(
+					&input, &values[0], &values[1], &values[2], &values[3], false,
+				)?
+				.0;
+				values[parameter_index][value_index] += epsilon;
+				let numerical = (plus - minus) / (2.0 * epsilon);
+				let actual = gradients[parameter_index][value_index];
+				assert!(
+					(actual - numerical).abs() <= 1.2e-3,
+					"parameter {parameter_index} value {value_index}: actual {actual}, numerical {numerical}"
+				);
+			}
+		}
+		Ok(())
+	}
+);
