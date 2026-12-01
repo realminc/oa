@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://dev.realm.software/oa">
+  <a href="https://realminc.github.io/developer/oa">
     <img src="docs/external/asset/image/coverMl.jpg" width="100%" alt="OA machine learning cover">
   </a>
 </p>
@@ -20,7 +20,7 @@ Cargo package is **`oarust`**; the library and Python import namespace are
 [![PyPI](https://img.shields.io/pypi/v/oapython?label=pypi&cacheSeconds=300)](https://pypi.org/project/oapython/)
 [![License](https://img.shields.io/badge/license-BSL--1.1-3b3b3b)](LICENSE)
 
-[Realm](https://realm.software/) · [Developer guide](https://dev.realm.software/oa)
+[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/oa)
 
 This repository is the primary OA implementation. The earlier C++ codebase
 continues separately as the donor and compatibility reference. OA is a
@@ -252,7 +252,7 @@ oasdk source companion in v0.17.0 and are not part of this source tree.
 OA is licensed under the Business Source License 1.1. See `LICENSE`.
 
 <p align="center">
-  <a href="https://realm.software/">
+  <a href="https://realminc.github.io/landing/">
     <img src="docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
   </a>
 </p>

@@ -22,7 +22,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/realminc/oa"
 Source = "https://github.com/realminc/oa"
-Documentation = "https://dev.realm.software/"
+Documentation = "https://realminc.github.io/developer/"
 Issues = "https://github.com/realminc/oa/issues"
 
 [tool.maturin]
