@@ -93,6 +93,15 @@ let input_gradient = matrix::sqrt_backward(output, &output_gradient)?;
 gradients.accumulate(input.value_id(), input_gradient)?;
 Ok(true)
 
+// @operation pow
+// @fields input,output_id,exponent
+let Some(output_gradient) = gradients.take_output(*output_id) else {
+return Ok(false);
+};
+let input_gradient = matrix::pow_backward(input, &output_gradient, *exponent)?;
+gradients.accumulate(input.value_id(), input_gradient)?;
+Ok(true)
+
 // @operation clamp_max
 // @fields input,output_id,maximum
 let Some(output_gradient) = gradients.take_output(*output_id) else {

@@ -2,7 +2,7 @@
 //!
 //! Port provenance: `oa/ml/callbacks.h`.
 
-use crate::{Error, Result};
+use crate::{Error, Result, ml::EarlyStoppingState};
 
 use super::super::{
 	LrScheduler, TrainingCallback, TrainingCallbackContext, TrainingControl, TrainingSnapshot,
@@ -126,6 +126,44 @@ impl EarlyStoppingCallback {
 	/// Return consecutive non-improving epochs since the last improvement.
 	pub const fn bad_epochs(&self) -> u64 {
 		self.bad_epochs
+	}
+
+	/// Capture the best monitored value and consecutive non-improving epoch
+	/// counter for `.runstate` persistence.
+	pub const fn capture_state(&self) -> EarlyStoppingState {
+		EarlyStoppingState {
+			best: self.best,
+			bad_epochs: self.bad_epochs,
+		}
+	}
+
+	/// Restore early-stopping selection criteria from a `.runstate` companion.
+	///
+	/// Rejects NaN and an infinite sentinel whose sign disagrees with this
+	/// callback's improvement mode.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `state.best` is NaN or carries the opposite
+	/// infinity sentinel for this callback's improvement mode.
+	pub fn restore_state(&mut self, state: EarlyStoppingState) -> Result<()> {
+		if state.best.is_nan()
+			|| (self.mode == EarlyStopMode::Min && state.best == f64::NEG_INFINITY)
+			|| (self.mode == EarlyStopMode::Max && state.best == f64::INFINITY)
+		{
+			return Err(Error::invalid_argument(
+				"restored early-stopping best metric is invalid for improvement mode",
+			));
+		}
+		if !state.best.is_finite() && state.bad_epochs > 0 {
+			return Err(Error::invalid_argument(
+				"restored early-stopping bad_epochs requires a finite best metric",
+			));
+		}
+		self.best = state.best;
+		self.bad_epochs = state.bad_epochs;
+		self.stop = state.bad_epochs > 0 && state.bad_epochs >= self.patience;
+		Ok(())
 	}
 }
 

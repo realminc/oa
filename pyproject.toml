@@ -4,11 +4,11 @@ build-backend = "maturin"
 
 [project]
 name = "oapython"
-version = "0.19.0"
+version = "0.20.0"
 description = "OA — Rust cross-vendor Vulkan GPU compute, ML, image, audio, and crypto"
 readme = "src/py/README.md"
 requires-python = ">=3.10"
-license = "BUSL-1.1"
+license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE.md"]
 authors = [{ name = "Lukasz Biernat" }]
 classifiers = [
@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/realminc/oa"
+Homepage = "https://realminc.github.io/landing/"
 Source = "https://github.com/realminc/oa"
 Documentation = "https://realminc.github.io/developer/"
 Issues = "https://github.com/realminc/oa/issues"

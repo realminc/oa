@@ -3,7 +3,7 @@
 	"family": "dropout",
 	"imports": [
 		"use crate::{Error, Matrix, Result, matrix};",
-		"use super::super::{Module, ModuleRegistry};"
+		"use super::super::{Module, ModuleRegistry, NamedRngState};"
 	],
 	"helper": "",
 	"layers": [

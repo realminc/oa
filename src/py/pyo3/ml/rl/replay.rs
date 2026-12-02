@@ -251,6 +251,16 @@ impl PythonReplayBuffer {
 		self.inner.cursor()
 	}
 
+	/// Atomically persist active transitions, size, and circular cursor to `path`.
+	pub fn save(&self, path: &str) -> PyResult<()> {
+		self.inner.save(path).map_err(python_error)
+	}
+
+	/// Load a persisted replay file from `path` into this buffer fail-closed.
+	pub fn load_into(&mut self, path: &str) -> PyResult<()> {
+		self.inner.load_into(path).map_err(python_error)
+	}
+
 	pub fn __repr__(&self) -> String {
 		format!(
 			"ReplayBuffer(len={}, capacity={}, cursor={})",

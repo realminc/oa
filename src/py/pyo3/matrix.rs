@@ -182,6 +182,14 @@ impl PythonMatrix {
 		self.abs()
 	}
 
+	fn value_id(&self) -> u64 {
+		self.inner.value_id()
+	}
+
+	fn same_value_as(&self, other: &PythonMatrix) -> bool {
+		self.inner.value_id() == other.inner.value_id()
+	}
+
 	fn __repr__(&self) -> String {
 		format!(
 			"Matrix(shape={:?}, dtype='{}')",

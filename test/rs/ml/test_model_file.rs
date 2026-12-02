@@ -48,12 +48,11 @@ fn run_state_round_trips_and_rejects_corruption() {
 	std::fs::create_dir_all(&directory).expect("create run state directory");
 	let path = directory.join("run.state");
 	let state = oa::ml::RunState {
-		epoch: 7,
-		loader_cursor: 13,
 		scaler: Some(oa::ml::optim::GradScalerState {
 			scale: 1024.0,
 			growth_tracker: 41,
 		}),
+		..oa::ml::RunState::new(7, 13)
 	};
 	oa::ml::save_run_state(&path, &state).expect("save run state");
 	let loaded = oa::ml::load_run_state(&path).expect("load run state");
@@ -85,11 +84,7 @@ fn run_state_commit_leaves_no_temporary_file() {
 	let directory = std::env::temp_dir().join(format!("oars-runstate-atomic-{}", std::process::id()));
 	std::fs::create_dir_all(&directory).expect("create directory");
 	let path = directory.join("run.state");
-	let state = oa::ml::RunState {
-		epoch: 0,
-		loader_cursor: 0,
-		scaler: None,
-	};
+	let state = oa::ml::RunState::new(0, 0);
 	oa::ml::save_run_state(&path, &state).expect("save");
 	let entries = std::fs::read_dir(&directory)
 		.expect("read dir")
@@ -98,6 +93,160 @@ fn run_state_commit_leaves_no_temporary_file() {
 	assert_eq!(entries.len(), 1);
 	assert_eq!(entries[0].file_name(), "run.state");
 	std::fs::remove_dir_all(&directory).expect("remove directory");
+}
+
+#[test]
+fn run_state_v2_round_trips_rng_and_callback_criteria_and_keeps_v1_legacy_read() {
+	let directory = std::env::temp_dir().join(format!("oars-runstate-v2-{}", std::process::id()));
+	std::fs::create_dir_all(&directory).expect("create run state v2 directory");
+	let path = directory.join("run.runstate");
+
+	// Bare/scaler-only RunState keeps the exact 37-byte v1 wire encoding.
+	let bare = oa::ml::RunState {
+		scaler: Some(oa::ml::optim::GradScalerState {
+			scale: 256.0,
+			growth_tracker: 9,
+		}),
+		..oa::ml::RunState::new(3, 4)
+	};
+	oa::ml::save_run_state(&path, &bare).expect("save v1-compatible state");
+	let v1_bytes = std::fs::read(&path).expect("read v1 bytes");
+	assert_eq!(v1_bytes.len(), 37);
+	assert_eq!(&v1_bytes[4..8], &1_u32.to_le_bytes());
+	assert_eq!(oa::ml::load_run_state(&path).expect("load v1"), bare);
+
+	// Full v2 RunState round-trips scaler, RNG streams, checkpoint, and early stopping.
+	let full = oa::ml::RunState {
+		epoch: 5,
+		loader_cursor: 11,
+		scaler: Some(oa::ml::optim::GradScalerState {
+			scale: 512.0,
+			growth_tracker: 17,
+		}),
+		rng_states: vec![
+			oa::ml::RngStreamPosition {
+				path: "drop.draw".to_owned(),
+				draw: 42,
+			},
+			oa::ml::RngStreamPosition {
+				path: "attn.dropout_draw".to_owned(),
+				draw: 99,
+			},
+		],
+		checkpoint: Some(oa::ml::CheckpointCriteriaState {
+			best_metric: 0.3125,
+			best_epoch: Some(2),
+		}),
+		early_stopping: Some(oa::ml::EarlyStoppingState {
+			best: 0.3125,
+			bad_epochs: 3,
+		}),
+	};
+	oa::ml::save_run_state(&path, &full).expect("save v2 state");
+	let v2_bytes = std::fs::read(&path).expect("read v2 bytes");
+	assert_eq!(&v2_bytes[4..8], &2_u32.to_le_bytes());
+	assert_eq!(oa::ml::load_run_state(&path).expect("load v2"), full);
+
+	// Absent best_epoch with sentinel infinity metric is valid before any best epoch.
+	let pre_best = oa::ml::RunState {
+		checkpoint: Some(oa::ml::CheckpointCriteriaState {
+			best_metric: f64::INFINITY,
+			best_epoch: None,
+		}),
+		..oa::ml::RunState::new(1, 0)
+	};
+	oa::ml::save_run_state(&path, &pre_best).expect("save pre-best state");
+	assert_eq!(
+		oa::ml::load_run_state(&path).expect("load pre-best"),
+		pre_best
+	);
+
+	// Fail-closed encode checks: NaN, zero best_epoch, infinite metric with best_epoch,
+	// empty or duplicate RNG stream paths.
+	let bad_nan_ckpt = oa::ml::RunState {
+		checkpoint: Some(oa::ml::CheckpointCriteriaState {
+			best_metric: f64::NAN,
+			best_epoch: None,
+		}),
+		..oa::ml::RunState::new(1, 0)
+	};
+	assert!(oa::ml::save_run_state(&path, &bad_nan_ckpt).is_err());
+
+	let bad_zero_epoch = oa::ml::RunState {
+		checkpoint: Some(oa::ml::CheckpointCriteriaState {
+			best_metric: 1.0,
+			best_epoch: Some(0),
+		}),
+		..oa::ml::RunState::new(1, 0)
+	};
+	assert!(oa::ml::save_run_state(&path, &bad_zero_epoch).is_err());
+
+	let bad_inf_with_epoch = oa::ml::RunState {
+		checkpoint: Some(oa::ml::CheckpointCriteriaState {
+			best_metric: f64::INFINITY,
+			best_epoch: Some(1),
+		}),
+		..oa::ml::RunState::new(1, 0)
+	};
+	assert!(oa::ml::save_run_state(&path, &bad_inf_with_epoch).is_err());
+
+	let bad_nan_es = oa::ml::RunState {
+		early_stopping: Some(oa::ml::EarlyStoppingState {
+			best: f64::NAN,
+			bad_epochs: 1,
+		}),
+		..oa::ml::RunState::new(1, 0)
+	};
+	assert!(oa::ml::save_run_state(&path, &bad_nan_es).is_err());
+
+	let bad_empty_path = oa::ml::RunState {
+		rng_states: vec![oa::ml::RngStreamPosition {
+			path: String::new(),
+			draw: 1,
+		}],
+		..oa::ml::RunState::new(1, 0)
+	};
+	assert!(oa::ml::save_run_state(&path, &bad_empty_path).is_err());
+
+	let bad_dup_path = oa::ml::RunState {
+		rng_states: vec![
+			oa::ml::RngStreamPosition {
+				path: "drop.draw".to_owned(),
+				draw: 1,
+			},
+			oa::ml::RngStreamPosition {
+				path: "drop.draw".to_owned(),
+				draw: 2,
+			},
+		],
+		..oa::ml::RunState::new(1, 0)
+	};
+	assert!(oa::ml::save_run_state(&path, &bad_dup_path).is_err());
+
+	// Fail-closed decode checks on v2 bytes: bad flag, truncation, trailing bytes, bad UTF-8.
+	let mut bad_flag = v2_bytes.clone();
+	bad_flag[24] = 2; // has_scaler flag
+	std::fs::write(&path, &bad_flag).expect("write bad flag");
+	assert!(oa::ml::load_run_state(&path).is_err());
+
+	std::fs::write(&path, &v2_bytes[..v2_bytes.len() - 1]).expect("write truncated v2");
+	assert!(oa::ml::load_run_state(&path).is_err());
+
+	let mut trailing = v2_bytes.clone();
+	trailing.push(0);
+	std::fs::write(&path, &trailing).expect("write trailing v2");
+	assert!(oa::ml::load_run_state(&path).is_err());
+
+	let mut bad_utf8 = v2_bytes.clone();
+	let drop_pos = bad_utf8
+		.windows(4)
+		.position(|window| window == b"drop")
+		.expect("find rng path bytes");
+	bad_utf8[drop_pos] = 0xff;
+	std::fs::write(&path, &bad_utf8).expect("write invalid utf8");
+	assert!(oa::ml::load_run_state(&path).is_err());
+
+	std::fs::remove_dir_all(&directory).expect("remove run state v2 directory");
 }
 
 test_vk!(
@@ -390,11 +539,7 @@ test_vk!(
 		// Two commits: retention keeps one, so the first pair must rotate away.
 		for epoch in 0..2_u64 {
 			optimizer.step()?;
-			let state = oa::ml::RunState {
-				epoch,
-				loader_cursor: 3 + epoch as i64,
-				scaler: None,
-			};
+			let state = oa::ml::RunState::new(epoch, 3 + epoch as i64);
 			manager.save_incremental_with_run_state(
 				&source,
 				&optimizer,
@@ -608,3 +753,282 @@ fn assert_corrupt(runtime: &oa::Runtime, path: &std::path::Path) -> oa::Result<(
 	);
 	Ok(())
 }
+
+struct TwoLayerModule {
+	first: std::rc::Rc<oa::ml::nn::Linear>,
+	second: std::rc::Rc<oa::ml::nn::Linear>,
+	registry: oa::ml::ModuleRegistry,
+}
+
+impl TwoLayerModule {
+	fn new(seed: u64) -> oa::Result<Self> {
+		let first = std::rc::Rc::new(oa::ml::nn::Linear::new_with_seed(2, 2, seed)?);
+		let second = std::rc::Rc::new(oa::ml::nn::Linear::new_with_seed(2, 2, seed ^ 0x55AA)?);
+		let mut registry = oa::ml::ModuleRegistry::new();
+		registry.register_module("first", first.clone())?;
+		registry.register_module("second", second.clone())?;
+		Ok(Self {
+			first,
+			second,
+			registry,
+		})
+	}
+}
+
+impl Module for TwoLayerModule {
+	fn forward(&self, input: &oa::Matrix) -> oa::Result<oa::Matrix> {
+		let hidden = self.first.forward(input)?;
+		self.second.forward(&hidden)
+	}
+
+	fn registry(&self) -> &oa::ml::ModuleRegistry {
+		&self.registry
+	}
+}
+
+/// Explicit single-owner tied projection: one `Linear` registered once under
+/// `"shared"` and applied twice in `forward`, accumulating gradients from both
+/// uses into the single parameter set.
+struct TiedLinearModule {
+	shared: std::rc::Rc<oa::ml::nn::Linear>,
+	registry: oa::ml::ModuleRegistry,
+}
+
+impl TiedLinearModule {
+	fn new(seed: u64) -> oa::Result<Self> {
+		let shared = std::rc::Rc::new(oa::ml::nn::Linear::new_with_seed(2, 2, seed)?);
+		let mut registry = oa::ml::ModuleRegistry::new();
+		registry.register_module("shared", shared.clone())?;
+		Ok(Self { shared, registry })
+	}
+}
+
+impl Module for TiedLinearModule {
+	fn forward(&self, input: &oa::Matrix) -> oa::Result<oa::Matrix> {
+		let first = self.shared.forward(input)?;
+		self.shared.forward(&first)
+	}
+
+	fn registry(&self) -> &oa::ml::ModuleRegistry {
+		&self.registry
+	}
+}
+
+fn train_module_once(
+	model: &dyn Module,
+	input: &oa::Matrix,
+	targets: &oa::Matrix,
+	optimizer: &mut dyn Optimizer,
+) -> oa::Result<()> {
+	optimizer.zero_grad();
+	let tape = oa::ml::GradientTape::new();
+	let loss = oa::ml::loss::cross_entropy(&model.forward(input)?, targets)?;
+	tape.backward(&loss)?;
+	optimizer.step()?;
+	Ok(())
+}
+
+test_vk!(
+	grouped_sgd_grouped_adam_and_tied_parameter_checkpoints_continue_exactly,
+	_runtime,
+	{
+		let directory = std::env::temp_dir().join(format!(
+			"oars-grouped-tied-checkpoint-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.expect("system clock predates Unix epoch")
+				.as_nanos()
+		));
+		std::fs::create_dir_all(&directory).expect("create checkpoint directory");
+		let input = oa::Matrix::new_from_f32([2, 2], &[1.0, -0.5, -0.25, 0.75])?;
+		let targets = oa::Matrix::new_from_slice([2], &[1_u32, 0])?;
+
+		// 1. Grouped momentum SGD with an active group and a frozen group.
+		let sgd_src = TwoLayerModule::new(0x5347_4401)?;
+		let sgd_frozen_before: Vec<Vec<f32>> = sgd_src
+			.second
+			.all_parameters()?
+			.iter()
+			.map(|p| p.data().read_f32().expect("read frozen sgd param"))
+			.collect();
+		let mut sgd_opt = oa::ml::optim::Sgd::new_with_groups(
+			vec![
+				oa::ml::optim::ParameterGroup::new("first", sgd_src.first.all_parameters()?)
+					.with_lr_scale(1.5),
+				oa::ml::optim::ParameterGroup::new("second", sgd_src.second.all_parameters()?).frozen(),
+			],
+			0.04,
+			0.9,
+			0.01,
+		)?;
+		train_module_once(&sgd_src, &input, &targets, &mut sgd_opt)?;
+		for (param, expected) in sgd_src
+			.second
+			.all_parameters()?
+			.iter()
+			.zip(&sgd_frozen_before)
+		{
+			assert_eq!(
+				&param.data().read_f32()?,
+				expected,
+				"frozen SGD group must not change"
+			);
+		}
+		let sgd_path = directory.join("grouped_sgd.oam");
+		oa::ml::save_checkpoint(&sgd_path, &sgd_src, &sgd_opt)?;
+
+		let sgd_dst = TwoLayerModule::new(0x5347_4499)?;
+		let mut sgd_restored = oa::ml::optim::Sgd::new_with_groups(
+			vec![
+				oa::ml::optim::ParameterGroup::new("first", sgd_dst.first.all_parameters()?)
+					.with_lr_scale(1.5),
+				oa::ml::optim::ParameterGroup::new("second", sgd_dst.second.all_parameters()?).frozen(),
+			],
+			0.5,
+			0.9,
+			0.01,
+		)?;
+		oa::ml::load_checkpoint(&sgd_path, &sgd_dst, &mut sgd_restored)?;
+		assert_eq!(sgd_restored.step_count(), 1);
+		assert_eq!(sgd_restored.learning_rate(), 0.04);
+		assert_module_parameters_equal(&sgd_src, &sgd_dst)?;
+		train_module_once(&sgd_src, &input, &targets, &mut sgd_opt)?;
+		train_module_once(&sgd_dst, &input, &targets, &mut sgd_restored)?;
+		assert_module_parameters_equal(&sgd_src, &sgd_dst)?;
+		for (param, expected) in sgd_dst
+			.second
+			.all_parameters()?
+			.iter()
+			.zip(&sgd_frozen_before)
+		{
+			assert_eq!(
+				&param.data().read_f32()?,
+				expected,
+				"frozen SGD group stayed frozen after restore"
+			);
+		}
+
+		// 2. Grouped Adam with an active group and a frozen group.
+		let adam_src = TwoLayerModule::new(0x4144_4101)?;
+		let adam_frozen_before: Vec<Vec<f32>> = adam_src
+			.second
+			.all_parameters()?
+			.iter()
+			.map(|p| p.data().read_f32().expect("read frozen adam param"))
+			.collect();
+		let mut adam_opt = oa::ml::optim::Adam::new_with_groups(
+			vec![
+				oa::ml::optim::ParameterGroup::new("first", adam_src.first.all_parameters()?)
+					.with_lr_scale(2.0),
+				oa::ml::optim::ParameterGroup::new("second", adam_src.second.all_parameters()?).frozen(),
+			],
+			0.02,
+			0.9,
+			0.999,
+			1.0e-8,
+		)?;
+		train_module_once(&adam_src, &input, &targets, &mut adam_opt)?;
+		for (param, expected) in adam_src
+			.second
+			.all_parameters()?
+			.iter()
+			.zip(&adam_frozen_before)
+		{
+			assert_eq!(
+				&param.data().read_f32()?,
+				expected,
+				"frozen Adam group must not change"
+			);
+		}
+		let adam_path = directory.join("grouped_adam.oam");
+		oa::ml::save_checkpoint(&adam_path, &adam_src, &adam_opt)?;
+
+		let adam_dst = TwoLayerModule::new(0x4144_4199)?;
+		let mut adam_restored = oa::ml::optim::Adam::new_with_groups(
+			vec![
+				oa::ml::optim::ParameterGroup::new("first", adam_dst.first.all_parameters()?)
+					.with_lr_scale(2.0),
+				oa::ml::optim::ParameterGroup::new("second", adam_dst.second.all_parameters()?).frozen(),
+			],
+			0.5,
+			0.9,
+			0.999,
+			1.0e-8,
+		)?;
+		oa::ml::load_checkpoint(&adam_path, &adam_dst, &mut adam_restored)?;
+		assert_eq!(adam_restored.step_count(), 1);
+		assert_eq!(adam_restored.learning_rate(), 0.02);
+		assert_module_parameters_equal(&adam_src, &adam_dst)?;
+		train_module_once(&adam_src, &input, &targets, &mut adam_opt)?;
+		train_module_once(&adam_dst, &input, &targets, &mut adam_restored)?;
+		assert_module_parameters_equal(&adam_src, &adam_dst)?;
+		for (param, expected) in adam_dst
+			.second
+			.all_parameters()?
+			.iter()
+			.zip(&adam_frozen_before)
+		{
+			assert_eq!(
+				&param.data().read_f32()?,
+				expected,
+				"frozen Adam group stayed frozen after restore"
+			);
+		}
+
+		// 3. Explicit single-owner tied parameters: duplicate registration fails
+		// closed, shared forward accumulates gradients from both uses, and
+		// checkpoint save/restore continues bitwise identically.
+		let tied_src = TiedLinearModule::new(0x5449_4544)?;
+		let mut duplicate_registry = oa::ml::ModuleRegistry::new();
+		duplicate_registry.register_module("a", tied_src.shared.clone())?;
+		assert!(
+			duplicate_registry
+				.register_module("b", tied_src.shared.clone())
+				.is_err(),
+			"registering the same child handle twice must fail closed"
+		);
+		// Compare single-use vs tied double-use gradient on identical weights.
+		let single_use = oa::ml::nn::Linear::new_with_seed(2, 2, 0x5449_4544)?;
+		{
+			let tape = oa::ml::GradientTape::new();
+			let loss = oa::ml::loss::cross_entropy(&single_use.forward(&input)?, &targets)?;
+			tape.backward(&loss)?;
+		}
+		{
+			let tape = oa::ml::GradientTape::new();
+			let loss = oa::ml::loss::cross_entropy(&tied_src.forward(&input)?, &targets)?;
+			tape.backward(&loss)?;
+		}
+		let single_grad = single_use.all_parameters()?[0]
+			.gradient()
+			.expect("single-use grad")
+			.read_f32()?;
+		let tied_grad = tied_src.all_parameters()?[0]
+			.gradient()
+			.expect("tied grad")
+			.read_f32()?;
+		assert_ne!(
+			single_grad, tied_grad,
+			"tied double-use must accumulate both applications"
+		);
+
+		let mut tied_opt = AdamW::new(tied_src.all_parameters()?, 0.03)?;
+		train_module_once(&tied_src, &input, &targets, &mut tied_opt)?;
+		let tied_path = directory.join("tied.oam");
+		oa::ml::save_checkpoint(&tied_path, &tied_src, &tied_opt)?;
+
+		let tied_dst = TiedLinearModule::new(0x5449_9999)?;
+		let mut tied_restored = AdamW::new(tied_dst.all_parameters()?, 0.5)?;
+		oa::ml::load_checkpoint(&tied_path, &tied_dst, &mut tied_restored)?;
+		assert_eq!(tied_restored.step_count(), 1);
+		assert_eq!(tied_restored.learning_rate(), 0.03);
+		assert_module_parameters_equal(&tied_src, &tied_dst)?;
+		train_module_once(&tied_src, &input, &targets, &mut tied_opt)?;
+		train_module_once(&tied_dst, &input, &targets, &mut tied_restored)?;
+		assert_module_parameters_equal(&tied_src, &tied_dst)?;
+
+		std::fs::remove_dir_all(directory).expect("remove grouped/tied checkpoint directory");
+		Ok(())
+	}
+);

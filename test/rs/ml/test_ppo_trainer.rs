@@ -522,6 +522,16 @@ test_vk!(
 				"{a:?} vs {b:?}"
 			);
 			assert!((a.entropy - b.entropy).abs() < 0.00002);
+			assert!(a.approx_kl.is_finite() && b.approx_kl.is_finite());
+			assert!(
+				(a.approx_kl - b.approx_kl).abs() < 0.0001,
+				"approx_kl mismatch: {a:?} vs {b:?}"
+			);
+			assert!(a.clip_fraction.is_finite() && b.clip_fraction.is_finite());
+			assert!(
+				(a.clip_fraction - b.clip_fraction).abs() < 0.00002,
+				"clip_fraction mismatch: {a:?} vs {b:?}"
+			);
 		}
 		Ok(())
 	}
@@ -834,6 +844,76 @@ test_vk!(
 			}
 		}
 		env.close()?;
+		Ok(())
+	}
+);
+
+test_vk!(
+	ppo_compiled_nonzero_kl_and_clip_fraction_match_eager,
+	runtime,
+	{
+		use oa::ml::{AdamW, PpoUpdateProgram};
+		let mut results = Vec::new();
+		for compiled in [false, true] {
+			let m = model(&runtime, 91)?;
+			let mut optimizer = AdamW::new(m.all_parameters()?, 0.05)?;
+			let mut program = PpoUpdateProgram::default();
+			let c = PpoTrainerConfig {
+				horizon: 3,
+				update_epochs: 3,
+				update_minibatch_size: 4,
+				loss: oa::ml::loss::PpoLossConfig {
+					clip_epsilon: 0.005,
+					..Default::default()
+				},
+				..config(321)
+			};
+			let mut trainer = if compiled {
+				PpoTrainer::new_compiled(&runtime, &m, &mut optimizer, &mut program, c)?
+			} else {
+				PpoTrainer::new(&runtime, &m, &mut optimizer, c)?
+			};
+			collect_one(&runtime, &mut trainer)?;
+			let mut metrics = Vec::new();
+			while !trainer.is_done() {
+				trainer.update()?;
+				metrics.push(trainer.metrics());
+			}
+			trainer.finish()?;
+			results.push(metrics);
+		}
+		assert_eq!(results[0].len(), 3);
+		let mut saw_positive_kl = false;
+		let mut saw_positive_clip = false;
+		for (eager, compiled) in results[0].iter().zip(&results[1]) {
+			assert!(compiled.approx_kl.is_finite() && compiled.approx_kl >= 0.0);
+			assert!(compiled.clip_fraction.is_finite());
+			assert!((0.0..=1.0).contains(&compiled.clip_fraction));
+			assert!(
+				(eager.approx_kl - compiled.approx_kl).abs() < 0.0005,
+				"approx_kl mismatch: {eager:?} vs {compiled:?}"
+			);
+			assert!(
+				(eager.clip_fraction - compiled.clip_fraction).abs() < 0.0001,
+				"clip_fraction mismatch: {eager:?} vs {compiled:?}"
+			);
+			if compiled.approx_kl > 1e-4 {
+				saw_positive_kl = true;
+			}
+			if compiled.clip_fraction > 0.0 {
+				saw_positive_clip = true;
+			}
+		}
+		assert!(
+			saw_positive_kl,
+			"expected nonzero approx_kl across epochs: {:?}",
+			results[1]
+		);
+		assert!(
+			saw_positive_clip,
+			"expected nonzero clip_fraction across epochs: {:?}",
+			results[1]
+		);
 		Ok(())
 	}
 );

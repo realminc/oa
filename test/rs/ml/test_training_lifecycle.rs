@@ -1711,3 +1711,435 @@ test_vk!(
 		Ok(())
 	}
 );
+
+test_vk!(
+	dropout_fit_exact_resume_and_criteria_survive_fresh_process,
+	runtime,
+	{
+		use std::rc::Rc;
+
+		use oa::Matrix;
+		use oa::data::{DataLoader, DataLoaderConfig};
+		use oa::ml::{
+			AdamW, CheckpointCriteriaState, CheckpointManager, CheckpointManagerConfig, Module,
+			ModuleRegistry, RngStreamPosition, Training, TrainingFitOptions, loss,
+			nn::{Dropout, Linear},
+			restore_rng_states,
+		};
+
+		struct DropoutClassifier {
+			fc1: Rc<Linear>,
+			drop: Rc<Dropout>,
+			fc2: Rc<Linear>,
+			registry: ModuleRegistry,
+		}
+
+		impl DropoutClassifier {
+			fn new(seed: u64) -> oa::Result<Self> {
+				let fc1 = Rc::new(Linear::new_with_seed(2, 6, seed)?);
+				let drop = Rc::new(Dropout::new_with_seed(0.5, 99)?);
+				let fc2 = Rc::new(Linear::new_with_seed(6, 2, seed.wrapping_add(1))?);
+				let mut registry = ModuleRegistry::new();
+				registry.register_module("fc1", Rc::clone(&fc1) as Rc<dyn Module>)?;
+				registry.register_module("drop", Rc::clone(&drop) as Rc<dyn Module>)?;
+				registry.register_module("fc2", Rc::clone(&fc2) as Rc<dyn Module>)?;
+				Ok(Self {
+					fc1,
+					drop,
+					fc2,
+					registry,
+				})
+			}
+		}
+
+		impl Module for DropoutClassifier {
+			fn forward(&self, input: &Matrix) -> oa::Result<Matrix> {
+				let hidden = self.fc1.forward(input)?;
+				let hidden = self.drop.forward(&hidden)?;
+				self.fc2.forward(&hidden)
+			}
+
+			fn registry(&self) -> &ModuleRegistry {
+				&self.registry
+			}
+		}
+
+		let directory = std::env::var_os("OA_DROPOUT_RESUME_DIR")
+			.map(std::path::PathBuf::from)
+			.unwrap_or_else(|| {
+				std::env::temp_dir().join(format!("oa-dropout-fresh-resume-{}", std::process::id()))
+			});
+		let x = Matrix::new_from_slice(
+			[8, 2],
+			&[
+				-2.0_f32, 0.5, -1.5, 0.25, -1.0, -0.5, -0.5, 0.75, 0.5, -0.75, 1.0, 0.5, 1.5, -0.25, 2.0,
+				-0.5,
+			],
+		)?;
+		let labels = vec![0_u32, 0, 0, 0, 1, 1, 1, 1];
+		let config = DataLoaderConfig {
+			batch_size: 2,
+			shuffle: true,
+			seed: 42,
+			..DataLoaderConfig::default()
+		};
+		let weights_of = |model: &DropoutClassifier| -> oa::Result<Vec<f32>> {
+			Ok(
+				model
+					.all_parameters()?
+					.iter()
+					.flat_map(|parameter| parameter.data().read_f32().expect("weight readback"))
+					.collect(),
+			)
+		};
+		let manager_config = CheckpointManagerConfig {
+			directory: directory.clone(),
+			model_name: "dropout_resume".into(),
+			..CheckpointManagerConfig::new()
+		};
+
+		if std::env::var_os("OA_DROPOUT_RESUME_CHILD").is_some() {
+			// 1) Resume epochs 3..=4 without restore-best to prove every Dropout
+			// mask in epochs 3 and 4 matches the uninterrupted run bitwise.
+			{
+				let model = DropoutClassifier::new(0xffff)?;
+				let mut optimizer = AdamW::new(model.all_parameters()?, 0.5)?;
+				let manager = CheckpointManager::new(&runtime, manager_config.clone())?;
+				let step = manager.load_latest_into(&model, &mut optimizer)?;
+				let run_state = manager.load_latest_run_state()?;
+				assert_eq!(step, 8);
+				assert_eq!(run_state.epoch, 2);
+				assert_eq!(run_state.loader_cursor, 0);
+				assert_eq!(
+					run_state.rng_states,
+					vec![RngStreamPosition {
+						path: "drop.draw".to_owned(),
+						draw: 8,
+					}]
+				);
+				assert_eq!(
+					run_state.checkpoint,
+					Some(CheckpointCriteriaState {
+						best_metric: 1.5,
+						best_epoch: Some(1),
+					})
+				);
+				// Fail closed when RNG stream paths do not match the model.
+				assert!(
+					restore_rng_states(
+						&model,
+						&[RngStreamPosition {
+							path: "wrong.draw".to_owned(),
+							draw: 8,
+						}],
+					)
+					.is_err()
+				);
+				let mut train = DataLoader::classification(&runtime, x.clone(), labels.clone(), config)?;
+				Training::new(&runtime, &mut optimizer, oa::ml::TrainingConfig::new())?.fit_with_options(
+					&model,
+					&mut train,
+					4,
+					loss::cross_entropy,
+					TrainingFitOptions {
+						resume: Some(run_state),
+						..TrainingFitOptions::new()
+					},
+				)?;
+				let bytes: Vec<u8> = weights_of(&model)?
+					.iter()
+					.flat_map(|value| value.to_le_bytes())
+					.collect();
+				std::fs::write(directory.join("child-epoch4.bin"), bytes)
+					.expect("write child epoch4 weights");
+			}
+
+			// 2) Resume epochs 3..=4 WITH checkpoint + validation where epochs 3 and 4
+			// never beat epoch 1's 1.5; fit must retain best_epoch == Some(1) and
+			// restore epoch 1's master weights at train end.
+			{
+				let model = DropoutClassifier::new(0xeeee)?;
+				let mut optimizer = AdamW::new(model.all_parameters()?, 0.5)?;
+				let mut manager = CheckpointManager::new(&runtime, manager_config)?;
+				manager.load_latest_into(&model, &mut optimizer)?;
+				let run_state = manager.load_latest_run_state()?;
+				let mut train = DataLoader::classification(&runtime, x.clone(), labels.clone(), config)?;
+				let mut valid = DataLoader::classification(&runtime, x.clone(), labels.clone(), config)?;
+				let losses = [2.4, 2.6];
+				let mut calls = 0_usize;
+				let mut validate = || {
+					let mut report =
+						Training::evaluate_supervised(&model, &mut valid, loss::cross_entropy, false)?;
+					report.summary.loss = losses[calls];
+					calls += 1;
+					Ok(report)
+				};
+				let history = Training::new(&runtime, &mut optimizer, oa::ml::TrainingConfig::new())?
+					.fit_with_options(
+						&model,
+						&mut train,
+						4,
+						loss::cross_entropy,
+						TrainingFitOptions {
+							validation: Some(&mut validate),
+							checkpoint: Some((&mut manager, &model)),
+							resume: Some(run_state),
+							..TrainingFitOptions::new()
+						},
+					)?;
+				assert_eq!(history.best_epoch, Some(1));
+				assert_eq!(manager.best_metric(), 1.5);
+				let bytes: Vec<u8> = weights_of(&model)?
+					.iter()
+					.flat_map(|value| value.to_le_bytes())
+					.collect();
+				std::fs::write(directory.join("child-best.bin"), bytes)
+					.expect("write child restored best weights");
+			}
+			return Ok(());
+		}
+
+		// Reference uninterrupted 4-epoch run (no restore-best): final epoch-4 weights.
+		let reference_epoch4 = {
+			let model = DropoutClassifier::new(17)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.02)?;
+			let mut train = DataLoader::classification(&runtime, x.clone(), labels.clone(), config)?;
+			Training::new(&runtime, &mut optimizer, oa::ml::TrainingConfig::new())?.fit(
+				&model,
+				&mut train,
+				4,
+				loss::cross_entropy,
+			)?;
+			weights_of(&model)?
+		};
+
+		// Reference epoch-1 best weights.
+		let reference_epoch1 = {
+			let model = DropoutClassifier::new(17)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.02)?;
+			let mut train = DataLoader::classification(&runtime, x.clone(), labels.clone(), config)?;
+			Training::new(&runtime, &mut optimizer, oa::ml::TrainingConfig::new())?.fit(
+				&model,
+				&mut train,
+				1,
+				loss::cross_entropy,
+			)?;
+			weights_of(&model)?
+		};
+
+		// Interrupted first half: epoch 1 improves (1.5), epoch 2 does NOT improve (2.5).
+		// Managed fit still commits epoch 2's incremental + .runstate while keeping
+		// epoch 1 as master and recording best_epoch == Some(1), best_metric == 1.5.
+		{
+			let model = DropoutClassifier::new(17)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.02)?;
+			let mut manager = CheckpointManager::new(&runtime, manager_config)?;
+			let mut train = DataLoader::classification(&runtime, x.clone(), labels.clone(), config)?;
+			let mut valid = DataLoader::classification(&runtime, x.clone(), labels.clone(), config)?;
+			let losses = [1.5, 2.5];
+			let mut calls = 0_usize;
+			let mut validate = || {
+				let mut report =
+					Training::evaluate_supervised(&model, &mut valid, loss::cross_entropy, false)?;
+				report.summary.loss = losses[calls];
+				calls += 1;
+				Ok(report)
+			};
+			let history = Training::new(&runtime, &mut optimizer, oa::ml::TrainingConfig::new())?
+				.fit_with_options(
+					&model,
+					&mut train,
+					2,
+					loss::cross_entropy,
+					TrainingFitOptions {
+						validation: Some(&mut validate),
+						checkpoint: Some((&mut manager, &model)),
+						..TrainingFitOptions::new()
+					},
+				)?;
+			assert_eq!(history.best_epoch, Some(1));
+		}
+
+		let executable = std::env::current_exe().expect("test binary path");
+		let mut command = std::process::Command::new(executable);
+		command
+			.arg("training_lifecycle::dropout_fit_exact_resume_and_criteria_survive_fresh_process")
+			.arg("--exact")
+			.arg("--ignored")
+			.arg("--nocapture")
+			.env("OA_DROPOUT_RESUME_CHILD", "1")
+			.env("OA_DROPOUT_RESUME_DIR", &directory);
+		if let Ok(index) = std::env::var("OA_TEST_DEVICE_INDEX") {
+			command.env("OA_TEST_DEVICE_INDEX", index);
+		}
+		let status = command.status().expect("spawn dropout resume child");
+		assert!(
+			status.success(),
+			"fresh-process dropout resume child failed"
+		);
+
+		let read_f32s = |name: &str| -> Vec<f32> {
+			let bytes = std::fs::read(directory.join(name)).expect("read child weights");
+			let (chunks, _) = bytes.as_chunks::<4>();
+			chunks
+				.iter()
+				.map(|chunk| f32::from_le_bytes(*chunk))
+				.collect()
+		};
+		assert_eq!(
+			read_f32s("child-epoch4.bin"),
+			reference_epoch4,
+			"resumed Dropout fit weights must bitwise match uninterrupted 4-epoch run"
+		);
+		assert_eq!(
+			read_f32s("child-best.bin"),
+			reference_epoch1,
+			"resumed fit must restore epoch-1 best weights when later epochs do not improve"
+		);
+		std::fs::remove_dir_all(&directory).expect("remove dropout resume directory");
+		Ok(())
+	}
+);
+
+// ── Shared history bus feeds CSV & Summary sinks + separated update clocks ──
+
+struct ValidationAccuracyCommit;
+
+impl oa::ml::TrainingCallback for ValidationAccuracyCommit {
+	fn on_epoch_end(
+		&mut self,
+		context: &mut oa::ml::TrainingCallbackContext<'_>,
+	) -> oa::Result<oa::ml::TrainingControl> {
+		let value = 0.5 + 0.25 * context.snapshot().epoch() as f64;
+		context.commit_metric("validation", "accuracy", value);
+		Ok(oa::ml::TrainingControl::Continue)
+	}
+}
+
+test_vk!(
+	shared_history_bus_feeds_csv_and_summary_sinks_and_separates_update_clocks,
+	runtime,
+	{
+		use oa::Matrix;
+		use oa::ml::{
+			AdamW, CsvLoggerCallback, GradientTape, Module, SummaryCallback, Training, TrainingConfig,
+			loss, nn::Linear, optim::GradScaler,
+		};
+
+		let directory = std::env::temp_dir().join(format!("oa-slice-c-sinks-{}", std::process::id()));
+		std::fs::create_dir_all(&directory).expect("create temp sink directory");
+		let step_csv = directory.join("steps.csv");
+		let metrics_csv = directory.join("metrics.csv");
+
+		let model = Linear::new_with_seed(2, 2, 0x5451)?;
+		let params = model.all_parameters()?;
+		let mut optimizer = AdamW::new(params.clone(), 0.01)?;
+		let mut scaler = GradScaler::with_config(16.0, 2.0, 0.5, 2)?;
+
+		let mut val_commit = ValidationAccuracyCommit;
+		let mut csv = CsvLoggerCallback::new(&step_csv).with_metrics_path(&metrics_csv);
+		let mut summary = SummaryCallback::new();
+		assert_eq!(csv.metrics_path(), Some(metrics_csv.as_path()));
+
+		let input = Matrix::new_from_f32([2, 2], &[1.0, 0.0, 0.0, 1.0])?;
+		let targets = Matrix::new_from_slice([2], &[0_u32, 1])?;
+
+		let config = TrainingConfig {
+			total_steps: 4,
+			steps_per_epoch: 2,
+			batch_size: 2,
+			..TrainingConfig::default()
+		};
+		let (terminal, committed) = {
+			let mut training = Training::new(&runtime, &mut optimizer, config.clone())?;
+			// Register validation commit before sinks so both sinks observe it on
+			// the shared history bus at the same epoch boundary.
+			training.add_callback(&mut val_commit);
+			training.add_callback(&mut csv);
+			training.add_callback(&mut summary);
+
+			let mut stepped_flags = Vec::new();
+			for step_idx in 0..4_usize {
+				assert!(training.begin_step()?);
+				training.zero_grad();
+				let tape = GradientTape::new();
+				let logits = model.forward(&input)?;
+				let loss_val = loss::cross_entropy(&logits, &targets)?;
+				let scaled = if step_idx == 2 {
+					// Step 3 (first step of epoch 2): induce an authentic non-finite
+					// gradient so GradScaler detects overflow on device and skips the update.
+					scaler.scale_loss(&loss_val)?.scale(1.0e38_f32)?
+				} else {
+					scaler.scale_loss(&loss_val)?
+				};
+				tape.backward(&scaled)?;
+				let check = scaler.unscale_gradients(&params)?;
+				let stepped = training.complete_step_scaled(&loss_val, &check, &mut scaler)?;
+				stepped_flags.push(stepped);
+			}
+			assert_eq!(stepped_flags, vec![true, true, false, true]);
+			let committed = training.committed_metrics().to_vec();
+			let terminal = training.finish()?;
+			(terminal, committed)
+		};
+
+		// Separated clocks: 4 data steps / attempted updates, 3 applied, 1 skipped.
+		assert_eq!(terminal.step_count(), 4);
+		assert_eq!(terminal.attempted_updates(), 4);
+		assert_eq!(terminal.applied_updates(), 3);
+		assert_eq!(terminal.skipped_updates(), 1);
+		assert_eq!(optimizer.step_count(), 3);
+
+		// Epoch 1 had 0 skips so skipped_updates was not emitted; epoch 2 had 1 skip.
+		assert!(
+			!committed
+				.iter()
+				.any(|m| m.epoch == 1 && m.split == "train" && m.name == "skipped_updates")
+		);
+		let skipped_entry = committed
+			.iter()
+			.find(|m| m.epoch == 2 && m.split == "train" && m.name == "skipped_updates")
+			.expect("epoch 2 must commit train/skipped_updates on the shared bus");
+		assert_eq!(skipped_entry.value, 1.0);
+
+		// Companion metrics CSV streams committed_metrics() verbatim without re-deriving.
+		let step_text = std::fs::read_to_string(&step_csv).expect("read step CSV");
+		assert_eq!(step_text.lines().count(), 5, "header + 4 completed steps");
+		let metrics_text = std::fs::read_to_string(&metrics_csv).expect("read metrics CSV");
+		let lines: Vec<&str> = metrics_text.lines().collect();
+		assert_eq!(lines[0], "epoch,step,split,name,value");
+		assert_eq!(lines.len(), committed.len() + 1);
+		for (line, entry) in lines[1..].iter().zip(&committed) {
+			let expected = format!(
+				"{},{},{},{},{}",
+				entry.epoch, entry.step, entry.split, entry.name, entry.value
+			);
+			assert_eq!(*line, expected);
+		}
+
+		// SummaryCallback reads the shared history bus and reports separated update clocks.
+		let summary_metrics = summary.committed_metrics();
+		assert!(summary_metrics.iter().any(|m| {
+			m.split == "validation" && m.name == "accuracy" && (m.value - 1.0).abs() < 1.0e-12
+		}));
+		assert!(
+			summary_metrics
+				.iter()
+				.any(|m| m.split == "train" && m.name == "skipped_updates" && m.value == 1.0)
+		);
+		let report = summary.render_report(terminal, &config);
+		assert!(
+			report.contains("3 applied / 1 skipped updates"),
+			"summary report missing separated update clock:
+{report}"
+		);
+		assert!(
+			report.contains("Metrics:") && report.contains("validation/accuracy"),
+			"summary report missing committed bus metrics:
+{report}"
+		);
+
+		std::fs::remove_dir_all(&directory).expect("remove temp sink directory");
+		Ok(())
+	}
+);

@@ -883,3 +883,104 @@ test_vk!(
 		Ok(())
 	}
 );
+
+test_vk!(
+	grad_accumulation_with_scaler_and_clip_grad_norm_matches_reference_and_backs_off_on_overflow,
+	_runtime,
+	{
+		let full_x =
+			oa::Matrix::new_from_f32([4, 2], &[1.0, -0.5, -0.75, 1.25, 0.5, 0.25, -1.5, -0.25])?;
+		let full_y = oa::Matrix::new_from_slice([4], &[0_u32, 1, 1, 0])?;
+		let mb0_x = oa::Matrix::new_from_f32([2, 2], &[1.0, -0.5, -0.75, 1.25])?;
+		let mb0_y = oa::Matrix::new_from_slice([2], &[0_u32, 1])?;
+		let mb1_x = oa::Matrix::new_from_f32([2, 2], &[0.5, 0.25, -1.5, -0.25])?;
+		let mb1_y = oa::Matrix::new_from_slice([2], &[1_u32, 0])?;
+
+		let init_w = [0.4_f32, -0.3, 0.2, 0.5];
+		let init_b = [0.05_f32, -0.05];
+		let reference = oa::ml::nn::Linear::new_from_matrices(
+			oa::Matrix::new_from_f32([2, 2], &init_w)?,
+			oa::Matrix::new_from_f32([2], &init_b)?,
+		)?;
+		let scaled = oa::ml::nn::Linear::new_from_matrices(
+			oa::Matrix::new_from_f32([2, 2], &init_w)?,
+			oa::Matrix::new_from_f32([2], &init_b)?,
+		)?;
+
+		let ref_params = reference.parameters();
+		let mut ref_opt = oa::ml::AdamW::new(ref_params.clone(), 0.05)?;
+		ref_opt.zero_grad();
+		let ref_tape = oa::ml::GradientTape::new();
+		let ref_loss = oa::ml::loss::cross_entropy(&reference.forward(&full_x)?, &full_y)?;
+		ref_tape.backward(&ref_loss)?;
+		let ref_grads: Vec<oa::Matrix> = ref_params
+			.iter()
+			.filter_map(oa::ml::Parameter::gradient)
+			.collect();
+		oa::ml::optim::clip_grad_norm(&ref_grads, 0.25)?;
+		ref_opt.step()?;
+
+		let scaled_params = scaled.parameters();
+		let mut scaled_opt = oa::ml::AdamW::new(scaled_params.clone(), 0.05)?;
+		let mut scaler = oa::ml::optim::GradScaler::with_config(16.0, 2.0, 0.5, 1)?;
+		scaled_opt.zero_grad();
+		for (mb_x, mb_y) in [(&mb0_x, &mb0_y), (&mb1_x, &mb1_y)] {
+			let tape = oa::ml::GradientTape::new();
+			let mb_loss = oa::ml::loss::cross_entropy(&scaled.forward(mb_x)?, mb_y)?;
+			let weighted = mb_loss.scale(0.5)?;
+			let scaled_loss = scaler.scale_loss(&weighted)?;
+			tape.backward(&scaled_loss)?;
+		}
+		let check = scaler.unscale_gradients(&scaled_params)?;
+		assert!(check.read_f32()?[0].is_finite());
+		let unscaled_grads: Vec<oa::Matrix> = scaled_params
+			.iter()
+			.filter_map(oa::ml::Parameter::gradient)
+			.collect();
+		oa::ml::optim::clip_grad_norm(&unscaled_grads, 0.25)?;
+		assert!(scaler.step_optimizer(&mut scaled_opt, &check)?);
+		scaler.update();
+		assert_eq!(scaled_opt.step_count(), 1);
+		assert_eq!(scaler.scale(), 32.0);
+
+		for (ref_p, scaled_p) in ref_params.iter().zip(&scaled_params) {
+			assert_close(
+				&scaled_p.data().read_f32()?,
+				&ref_p.data().read_f32()?,
+				1.0e-5,
+			);
+		}
+
+		// Second accumulated window injects a non-finite microbatch: unscale
+		// detects non-finiteness, clip does not mask the check, step is skipped,
+		// weights and step counter stay frozen bitwise, and scale backs off.
+		let before_overflow: Vec<Vec<f32>> = scaled_params
+			.iter()
+			.map(|p| p.data().read_f32().expect("read param before overflow"))
+			.collect();
+		let inf_x = oa::Matrix::new_from_f32([2, 2], &[f32::INFINITY, 0.0, 0.0, 1.0])?;
+		scaled_opt.zero_grad();
+		for (mb_x, mb_y) in [(&mb0_x, &mb0_y), (&inf_x, &mb1_y)] {
+			let tape = oa::ml::GradientTape::new();
+			let mb_loss = oa::ml::loss::cross_entropy(&scaled.forward(mb_x)?, mb_y)?;
+			let weighted = mb_loss.scale(0.5)?;
+			let scaled_loss = scaler.scale_loss(&weighted)?;
+			tape.backward(&scaled_loss)?;
+		}
+		let overflow_check = scaler.unscale_gradients(&scaled_params)?;
+		assert!(!overflow_check.read_f32()?[0].is_finite());
+		let overflow_grads: Vec<oa::Matrix> = scaled_params
+			.iter()
+			.filter_map(oa::ml::Parameter::gradient)
+			.collect();
+		oa::ml::optim::clip_grad_norm(&overflow_grads, 0.25)?;
+		assert!(!scaler.step_optimizer(&mut scaled_opt, &overflow_check)?);
+		scaler.update();
+		assert_eq!(scaled_opt.step_count(), 1);
+		assert_eq!(scaler.scale(), 16.0);
+		for (p, expected) in scaled_params.iter().zip(&before_overflow) {
+			assert_eq!(&p.data().read_f32()?, expected);
+		}
+		Ok(())
+	}
+);

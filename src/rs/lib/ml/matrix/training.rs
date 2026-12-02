@@ -1,5 +1,7 @@
-//! Stateless state-slot accumulation and exact categorical cursor sampling.
-//! Donors: core flat add.gen.slang, Philox uniform and dense sample_logits.
+//! Stateless state-slot accumulation, exact categorical cursor sampling,
+//! and device-reduced top-k accuracy counting.
+//! Donors: core flat add.gen.slang, Philox uniform, dense sample_logits,
+//! and last-axis categorical_accuracy_count.
 use crate::runtime::{BufferBinding, ComputeDispatch, KernelId, PushConstant, SemanticDispatch};
 use crate::{DType, Error, Matrix, OpAttribute, Result};
 
@@ -71,6 +73,115 @@ pub fn training_accumulate(
 			}],
 		},
 	)
+}
+
+/// Count inclusive top-k matches and out-of-range labels on the owning device.
+///
+/// Returns `(correct, invalid)` where each output is a `[1]` U32 Matrix on the
+/// logits runtime. A row is counted as correct when its label is in range
+/// (`label < classes`) and fewer than `k` logits strictly exceed `logits[row, label]`.
+/// Records GPU work without submitting or reading back.
+///
+/// # Errors
+///
+/// Returns an error when `k == 0`, `logits` is not nonempty rank-two-or-greater F32,
+/// `labels` does not match the leading shape or use U8/U32/I32, inputs belong to
+/// different runtimes, extents overflow the shader ABI, or recording fails.
+pub fn topk_accuracy_count_checked(
+	logits: &Matrix,
+	labels: &Matrix,
+	k: usize,
+) -> Result<(Matrix, Matrix)> {
+	if k == 0 {
+		return Err(Error::invalid_argument(
+			"topk_accuracy_count requires k >= 1",
+		));
+	}
+	if logits.dtype() != DType::F32 || logits.shape().len() < 2 || logits.num_elements() == 0 {
+		return Err(Error::invalid_argument(
+			"topk_accuracy_count requires nonempty rank-two-or-greater F32 logits",
+		));
+	}
+	let classes = *logits.shape().last().ok_or_else(|| {
+		Error::invalid_argument("topk_accuracy_count logits must expose a class axis")
+	})?;
+	let label_shape = &logits.shape()[..logits.shape().len() - 1];
+	if labels.shape() != label_shape {
+		return Err(Error::invalid_argument(format!(
+			"topk_accuracy_count labels have shape {:?}; expected {:?}",
+			labels.shape(),
+			label_shape
+		)));
+	}
+	let label_dtype = match labels.dtype() {
+		DType::U8 => 0_u32,
+		DType::U32 => 1_u32,
+		DType::I32 => 2_u32,
+		other => {
+			return Err(Error::invalid_argument(format!(
+				"topk_accuracy_count labels must use U8, U32, or I32; found {}",
+				other.token()
+			)));
+		}
+	};
+	let runtime = logits.runtime();
+	if !runtime.same_as(labels.runtime()) {
+		return Err(Error::invalid_argument(
+			"topk_accuracy_count inputs must belong to the same runtime",
+		));
+	}
+	let rows = labels.num_elements();
+	let rows_u32 = u32::try_from(rows)
+		.map_err(|_| Error::resource_exhausted("topk_accuracy_count rows overflow u32"))?;
+	let classes_u32 = u32::try_from(classes)
+		.map_err(|_| Error::resource_exhausted("topk_accuracy_count classes overflow u32"))?;
+	let k_u32 = u32::try_from(k.min(classes)).unwrap_or(classes_u32);
+	let correct = Matrix::allocate(runtime, vec![1], 1, DType::U32)?;
+	let invalid = Matrix::allocate(runtime, vec![1], 1, DType::U32)?;
+	let buffers = [
+		BufferBinding::read(logits.storage()),
+		BufferBinding::read(labels.storage()),
+		BufferBinding::write(correct.storage()),
+		BufferBinding::write(invalid.storage()),
+	];
+	let push = [
+		PushConstant::U32(rows_u32),
+		PushConstant::U32(classes_u32),
+		PushConstant::U32(k_u32),
+		PushConstant::U32(label_dtype),
+	];
+	runtime.record_semantic(
+		ComputeDispatch {
+			kernel: KernelId::MlTopKAccuracyCountF32,
+			buffers: &buffers,
+			push_constants: &push,
+			workgroups: [1, 1, 1],
+			indirect: None,
+		},
+		SemanticDispatch {
+			contract: crate::core::operation::ml::TOPK_ACCURACY_COUNT,
+			inputs: &[logits, labels],
+			outputs: &[&correct, &invalid],
+			attributes: &[OpAttribute::UnsignedInteger {
+				name: "k".into(),
+				value: k as u64,
+			}],
+		},
+	)?;
+	Ok((correct, invalid))
+}
+
+/// Count inclusive top-k matches on the owning device as a `[1]` U32 Matrix.
+///
+/// Mirrors [`crate::matrix::categorical_accuracy_count`] so captured or deferred
+/// accuracy pipelines can accumulate top-k counts on device without reading logits
+/// back to the host.
+///
+/// # Errors
+///
+/// Returns the same validation and recording errors as [`topk_accuracy_count_checked`].
+pub fn topk_accuracy_count(logits: &Matrix, labels: &Matrix, k: usize) -> Result<Matrix> {
+	Ok(topk_accuracy_count_checked(logits, labels, k)?.0)
 }
 
 pub(in crate::ml) fn sample_categorical_cursor(logits: &Matrix, cursor: &Matrix) -> Result<Matrix> {

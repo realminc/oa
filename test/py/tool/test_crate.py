@@ -22,7 +22,7 @@ class CrateTests(unittest.TestCase):
 			".oa-public-snapshot": b'public_version=0.8.6\n',
 			"src/rs/lib/lib.rs": b'', "build.rs": b'', "rustfmt.toml": b'',
 			"tool/gen/fn/generate.py": b'',
-			"LICENSE": b'BSL', "NOTICE.md": b'Attributions', "Cargo.lock": b'', "README.md": b'OA',
+			"LICENSE": b'Apache-2.0', "NOTICE.md": b'Attributions', "Cargo.lock": b'', "README.md": b'OA',
 		}
 		files.update(extra or {})
 		directory = tempfile.TemporaryDirectory()

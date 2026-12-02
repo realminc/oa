@@ -10,6 +10,9 @@ mod training;
 #[path = "ml/test_loss.rs"]
 mod loss;
 
+#[path = "ml/test_loss_options.rs"]
+mod loss_options;
+
 #[path = "ml/test_metric.rs"]
 mod metric;
 
@@ -78,8 +81,10 @@ mod model_file;
 
 #[path = "ml/test_optimizer.rs"]
 mod optimizer;
+
 #[path = "ml/test_optim_contracts.rs"]
 mod optimizer_contracts;
+
 #[path = "ml/test_precision.rs"]
 mod precision;
 

@@ -39,6 +39,16 @@ impl PythonParameter {
 		self.inner.gradient().map(PythonMatrix::wrap)
 	}
 
+	/// Clear any accumulated gradient without changing `requires_grad`.
+	pub fn clear_gradient(&self) {
+		self.inner.clear_gradient();
+	}
+
+	/// Return whether both handles refer to the same live parameter cell.
+	pub fn same_as(&self, other: &PythonParameter) -> bool {
+		self.inner.same_as(&other.inner)
+	}
+
 	/// Enable or disable gradient accumulation.
 	pub fn set_requires_grad(&self, requires_grad: bool) {
 		self.inner.set_requires_grad(requires_grad);

@@ -617,7 +617,14 @@
       "name": "pow",
       "fusion_class": "pointwise",
       "tape_op": "pow", "tape_shape": "scalar",
+      "autograd": {
+        "mode": "generated",
+        "family": "elemwise",
+        "node": "Pow",
+        "saved_fields": [["input", "matrix"], ["output_id", "output_identity"], ["exponent", "f32"]]
+      },
       "kind": "unary_scalar",
+      "differentiation": "reverse",
       "doc": "Raise every FP32 matrix element to a scalar exponent.",
       "kernel_id": "MatrixPowF32",
       "expression": "input < 0.0f && push.scalar == floor(push.scalar) ? (fmod(push.scalar, 2.0f) != 0.0f ? -pow(abs(input), push.scalar) : pow(abs(input), push.scalar)) : pow(input, push.scalar)",

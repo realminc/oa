@@ -4,11 +4,14 @@ use crate::{
 	DType, Error, Matrix, Result,
 	data::{Batch, DataLoader},
 	ml::{
-		CheckpointManager, GradientTape, Module, autograd::recording_active, matrix::detach, metric,
+		CheckpointCriteriaState, CheckpointManager, GradientTape, Module, autograd::recording_active,
+		capture_rng_states, matrix::detach, metric, restore_rng_states,
 	},
 };
 
-use super::{ExecutionMode, Training, TrainingOptimizer, TrainingSnapshot};
+use super::{CaptureEligibility, ExecutionMode, Training, TrainingOptimizer, TrainingSnapshot};
+use crate::ml::optim::GradScaler;
+use crate::ml::precision::{EffectivePrecision, PrecisionPolicy};
 use crate::ml::types::ValidationResult;
 
 /// A supervised evaluation summary with optional exact classification counts.
@@ -46,6 +49,10 @@ pub struct TrainingHistory {
 	pub epochs: Vec<TrainingEpoch>,
 	pub snapshot: TrainingSnapshot,
 	pub best_epoch: Option<u64>,
+	/// Effective precision planes under which this fit executed.
+	pub precision: EffectivePrecision,
+	/// Whole-program capture eligibility observed by this fit.
+	pub capture_eligibility: CaptureEligibility,
 }
 
 /// Optional classification metrics, validation, and checkpointing for a fit.
@@ -73,10 +80,18 @@ pub struct TrainingFitOptions<'fit, 'runtime> {
 	/// the run, so a resumed fit executes `resume.epoch..epochs`. A nonzero
 	/// loader cursor continues a partial first epoch; commits the managed fit
 	/// writes itself always land on epoch boundaries, but manual loops may
-	/// commit mid-epoch. The scaler half of the state is not consumed here:
-	/// managed fit drives no `GradScaler`, so a scaled run restores it through
-	/// `GradScaler::restore_state` before resuming.
+	/// commit mid-epoch. Registered per-module RNG streams and checkpoint
+	/// best-selection criteria carried in `resume` are restored before the
+	/// resumed loop runs. When `scaler` is also provided, `resume.scaler` is
+	/// restored onto it before the resumed loop runs.
 	pub resume: Option<crate::ml::RunState>,
+	/// Optional runtime-scoped precision policy entered for the duration of
+	/// this fit and restored automatically when the fit returns.
+	pub precision: Option<PrecisionPolicy>,
+	/// Optional dynamic gradient scaler for mixed-precision managed fits.
+	/// Required whenever the effective precision policy requires scaling
+	/// (such as [`PrecisionPolicy::f16_storage`]).
+	pub scaler: Option<&'fit mut GradScaler>,
 }
 
 impl TrainingFitOptions<'_, '_> {
@@ -131,15 +146,17 @@ impl Training<'_, '_> {
 		options: TrainingFitOptions<'_, '_>,
 	) -> Result<TrainingHistory> {
 		model.train(true);
-		// Position the loader before the loop: a mid-epoch resume starts above
-		// index zero, where the per-epoch reset trigger never fires. Boundary
-		// resumes (cursor zero) would equivalently be served by the trigger,
-		// but seeking uniformly keeps one positioning path — reset_epoch and
-		// seek derive the identical order for the same epoch.
+		// Position the loader and restore registered module RNG streams before
+		// the loop: a mid-epoch resume starts above index zero, where the
+		// per-epoch reset trigger never fires. Boundary resumes (cursor zero)
+		// would equivalently be served by the trigger, but seeking uniformly
+		// keeps one positioning path — reset_epoch and seek derive the
+		// identical order for the same epoch.
 		if let Some(resume) = &options.resume {
 			loader.seek(resume.epoch, resume.loader_cursor)?;
+			restore_rng_states(model, &resume.rng_states)?;
 		}
-		let accumulation_parameters = if options.accumulation_steps > 1 {
+		let managed_parameters = if options.accumulation_steps > 1 || options.scaler.is_some() {
 			Some(model.all_parameters()?)
 		} else {
 			None
@@ -158,7 +175,7 @@ impl Training<'_, '_> {
 			|x| model.forward(x),
 			loss,
 			options,
-			accumulation_parameters,
+			managed_parameters,
 		)
 	}
 
@@ -187,6 +204,35 @@ impl Training<'_, '_> {
 			loss,
 			options,
 			None,
+		)
+	}
+
+	/// Fit supervised batches supplied by a caller-defined source with an
+	/// explicit parameter set for gradient accumulation or dynamic loss scaling.
+	///
+	/// # Errors
+	///
+	/// Returns errors from the supervised fit, validation, precision scope,
+	/// gradient scaling, or checkpoint policy.
+	#[allow(clippy::too_many_arguments)]
+	pub fn fit_supervised_batches_with_parameters(
+		self,
+		epochs: u64,
+		batches_per_epoch: u64,
+		batch_at: impl FnMut(u64, u64) -> Result<Batch>,
+		forward: impl FnMut(&Matrix) -> Result<Matrix>,
+		loss: impl FnMut(&Matrix, &Matrix) -> Result<Matrix>,
+		parameters: &[crate::ml::Parameter],
+		options: TrainingFitOptions<'_, '_>,
+	) -> Result<TrainingHistory> {
+		self.fit_supervised_batches_inner(
+			epochs,
+			batches_per_epoch,
+			batch_at,
+			forward,
+			loss,
+			options,
+			Some(parameters.to_vec()),
 		)
 	}
 
@@ -300,11 +346,52 @@ impl Training<'_, '_> {
 				"fit resume cursor is outside the epoch",
 			));
 		}
+		let mut best_epoch = None;
+		if let (Some((manager, _)), Some(criteria)) = (
+			options.checkpoint.as_mut(),
+			options.resume.as_ref().and_then(|resume| resume.checkpoint),
+		) {
+			if let Some(epoch) = criteria.best_epoch {
+				if epoch == 0 {
+					return Err(Error::invalid_argument(
+						"fit resume best epoch must be one-based",
+					));
+				}
+				if !criteria.best_metric.is_finite() {
+					return Err(Error::invalid_argument(
+						"fit resume best epoch requires a finite best metric",
+					));
+				}
+			}
+			manager.restore_best_metric(criteria.best_metric)?;
+			best_epoch = criteria.best_epoch;
+		}
+		let _precision_scope = options
+			.precision
+			.map(|policy| policy.enter(self.runtime))
+			.transpose()?;
+		let effective_precision = PrecisionPolicy::current(self.runtime);
+		if effective_precision.scaler_required && options.scaler.is_none() {
+			return Err(Error::failed_precondition(
+				"effective precision policy requires a GradScaler in TrainingFitOptions",
+			));
+		}
 		let window = options.accumulation_steps.max(1);
 		if window > 1 && accumulation_parameters.is_none() {
 			return Err(Error::invalid_argument(
 				"gradient accumulation requires the managed model fit — caller-driven batch sources do not expose the parameter set",
 			));
+		}
+		if options.scaler.is_some() && accumulation_parameters.is_none() {
+			return Err(Error::invalid_argument(
+				"gradient scaling requires the managed model fit — caller-driven batch sources do not expose the parameter set",
+			));
+		}
+		if let (Some(scaler), Some(scaler_state)) = (
+			options.scaler.as_deref_mut(),
+			options.resume.as_ref().and_then(|resume| resume.scaler),
+		) {
+			scaler.restore_state(scaler_state)?;
 		}
 		without_active_tape()?;
 		// Lifecycle steps count applied updates, not microbatches: schedules
@@ -322,7 +409,6 @@ impl Training<'_, '_> {
 		}
 
 		let mut history = Vec::new();
-		let mut best_epoch = None;
 		for epoch in start_epoch..epochs {
 			let before = self.snapshot();
 			let mut counts = Vec::new();
@@ -358,11 +444,16 @@ impl Training<'_, '_> {
 						// objective scales to a per-sample sum before backward,
 						// so accumulated gradients carry exact sample
 						// weighting regardless of how the window tails.
-						let backward_loss = if window > 1 {
+						let unscaled_backward_loss = if window > 1 {
 							let factor = Matrix::new_from_slice_on(self.runtime, vec![], &[samples as f32])?;
 							step.loss.mul(&factor)?
 						} else {
 							step.loss.clone()
+						};
+						let backward_loss = if let Some(scaler) = options.scaler.as_deref() {
+							scaler.scale_loss(&unscaled_backward_loss)?
+						} else {
+							unscaled_backward_loss.clone()
 						};
 						tape.backward(&backward_loss)?;
 						// Registered prediction metrics observe the batch before the
@@ -378,7 +469,7 @@ impl Training<'_, '_> {
 							.checked_add(samples)
 							.ok_or_else(|| Error::resource_exhausted("accumulated samples overflow u64"))?;
 						if window > 1 {
-							let detached = detach(&backward_loss)?;
+							let detached = detach(&unscaled_backward_loss)?;
 							window_loss = Some(match window_loss {
 								None => detached,
 								Some(acc) => acc.add(&detached)?,
@@ -406,7 +497,13 @@ impl Training<'_, '_> {
 					} else {
 						completion_loss.expect("a window runs at least one microbatch")
 					};
-					self.complete_step(&completion_loss)?;
+					if let Some(scaler) = options.scaler.as_deref_mut() {
+						let check =
+							scaler.unscale_gradients(accumulation_parameters.as_deref().unwrap_or(&[]))?;
+						self.complete_step_scaled(&completion_loss, &check, scaler)?;
+					} else {
+						self.complete_step(&completion_loss)?;
+					}
 					Ok(())
 				})();
 				if let Err(error) = result {
@@ -447,20 +544,47 @@ impl Training<'_, '_> {
 						(validation, options.checkpoint.as_mut())
 					{
 						let optimizer = checkpoint_optimizer(&mut self.optimizer)?;
+						let improved = manager.is_better(validation.summary.loss);
+						let next_best_metric = if improved {
+							validation.summary.loss
+						} else {
+							manager.best_metric()
+						};
+						let next_best_epoch = if improved {
+							Some(epoch + 1)
+						} else {
+							best_epoch
+						};
 						// Commits land on epoch boundaries: the next position is
-						// the first batch of the following epoch. Managed fit
-						// drives no GradScaler, so the scaler half stays absent.
+						// the first batch of the following epoch. When a GradScaler
+						// drives the fit, persist its dynamic scale and growth
+						// counter alongside the checkpoint. Always persist the
+						// incremental checkpoint and companion run state
+						// (`force = true`) so non-improving epochs still record
+						// current weights, optimizer state, RNG positions, and
+						// preserved best criteria without overwriting master.
+						let scaler_state = options
+							.scaler
+							.as_deref()
+							.map(GradScaler::capture_state)
+							.transpose()?;
 						let run_state = crate::ml::RunState {
 							epoch: epoch + 1,
 							loader_cursor: 0,
-							scaler: None,
+							scaler: scaler_state,
+							rng_states: capture_rng_states(*model)?,
+							checkpoint: Some(CheckpointCriteriaState {
+								best_metric: next_best_metric,
+								best_epoch: next_best_epoch,
+							}),
+							early_stopping: None,
 						};
 						if manager.maybe_save_with_run_state(
 							*model,
 							optimizer,
-							after.step_count(),
+							optimizer.step_count(),
 							validation.summary.loss,
-							false,
+							true,
 							&run_state,
 						)? {
 							best_epoch = Some(epoch + 1);
@@ -497,10 +621,13 @@ impl Training<'_, '_> {
 				return self.fail(error);
 			}
 		}
+		let capture_eligibility = self.capture_eligibility();
 		Ok(TrainingHistory {
 			epochs: history,
 			snapshot: self.finish()?,
 			best_epoch,
+			precision: effective_precision,
+			capture_eligibility,
 		})
 	}
 

@@ -412,6 +412,10 @@
 					[
 						"seed",
 						"u64"
+					],
+					[
+						"replay_state",
+						"optional_matrix"
 					]
 				]
 			},
@@ -590,6 +594,10 @@
 					[
 						"seed",
 						"u64"
+					],
+					[
+						"replay_state",
+						"Option<&Matrix>"
 					]
 				],
 				"returns": "Matrix",

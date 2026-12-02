@@ -2329,15 +2329,21 @@ pub(crate) fn plan_matmul_nt_lowered(
 	k: u32,
 ) -> Result<MatmulPlan> {
 	let mut problem = MatmulProblem::contiguous(m, n, k);
-	problem.precision_hint = forced_precision_hint();
+	problem.precision_hint = forced_precision_hint(runtime);
 	plan_matmul_nt_problem(runtime, &problem, &MatmulPreference::default())
 }
 
-/// `OA_FORCE_PRECISION` request for the canonical contiguous route. `FP16`
-/// selects the FP16-storage/FP32-accumulate math mode; `BF16` keeps the
-/// donor's tensor-core request; `FP32` pins the F32 route. Any other value
-/// leaves the problem's `Auto` policy.
-fn forced_precision_hint() -> GemmPrecision {
+/// Runtime-scoped or `OA_FORCE_PRECISION` request for the canonical contiguous
+/// route. `FP16` selects the FP16-storage/FP32-accumulate math mode; `BF16`
+/// keeps the donor's tensor-core request; `FP32` pins the F32 route. Any other
+/// value leaves the problem's `Auto` policy.
+fn forced_precision_hint(runtime: &RuntimeHandle) -> GemmPrecision {
+	if let Some(storage) = runtime.precision_override() {
+		return match storage {
+			crate::ml::StoragePrecision::F32 => GemmPrecision::F32,
+			crate::ml::StoragePrecision::F16 => GemmPrecision::F16,
+		};
+	}
 	match crate::core::env_flag::EnvFlag::get_string("OA_FORCE_PRECISION", "").as_str() {
 		"FP16" => GemmPrecision::F16,
 		"BF16" => GemmPrecision::Bf16,

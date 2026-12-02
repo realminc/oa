@@ -8,7 +8,9 @@ use std::{
 
 use crate::{Error, Result};
 
-use super::{TrainingCallbackContext, TrainingConfig, TrainingControl, TrainingSnapshot};
+use super::{
+	CommittedMetric, TrainingCallbackContext, TrainingConfig, TrainingControl, TrainingSnapshot,
+};
 
 mod checkpoint;
 mod csv;
@@ -234,11 +236,12 @@ impl TrainingCallback for ProgressBarCallback {
 	}
 }
 
-/// Final loss, wall-time, device-time, throughput, and run summary.
+/// Final loss, wall-time, device-time, throughput, committed metrics, and run summary.
 pub struct SummaryCallback {
 	track_initial_loss: bool,
 	initial_loss: Option<f32>,
 	validation_metric: Option<ValidationMetric>,
+	committed_metrics: Vec<CommittedMetric>,
 }
 
 impl SummaryCallback {
@@ -255,12 +258,34 @@ impl SummaryCallback {
 			track_initial_loss,
 			initial_loss: None,
 			validation_metric: None,
+			committed_metrics: Vec::new(),
 		}
 	}
 
 	/// Display the latest completed validation metric in the final report.
 	pub fn set_validation_metric(&mut self, metric: ValidationMetric) {
 		self.validation_metric = Some(metric);
+	}
+
+	/// Return the latest committed value per `(split, name)` observed from the
+	/// shared training history bus in deterministic first-seen order.
+	#[must_use]
+	pub fn committed_metrics(&self) -> &[CommittedMetric] {
+		&self.committed_metrics
+	}
+
+	fn record_committed(&mut self, entries: &[CommittedMetric]) {
+		for entry in entries {
+			if let Some(existing) = self
+				.committed_metrics
+				.iter_mut()
+				.find(|item| item.split == entry.split && item.name == entry.name)
+			{
+				*existing = entry.clone();
+			} else {
+				self.committed_metrics.push(entry.clone());
+			}
+		}
 	}
 
 	/// Format the complete summary without writing it.
@@ -281,6 +306,15 @@ impl SummaryCallback {
 			&& let Some(value) = metric.value()
 		{
 			report.push_str(&format!("  Validation: {} {value:.6}\n", metric.name()));
+		}
+		if !self.committed_metrics.is_empty() {
+			report.push_str("  Metrics:\n");
+			for entry in &self.committed_metrics {
+				report.push_str(&format!(
+					"    {}/{}: {:.6}\n",
+					entry.split, entry.name, entry.value
+				));
+			}
 		}
 		report.push_str(&format!(
 			"  Wall: {:.2} ms/step · {} sample/s",
@@ -348,6 +382,13 @@ impl SummaryCallback {
 			state.step_count(),
 			config.batch_size
 		));
+		if state.skipped_updates() > 0 {
+			report.push_str(&format!(
+				" · {} applied / {} skipped updates",
+				state.applied_updates(),
+				state.skipped_updates()
+			));
+		}
 		if config.sequence_length > 0 {
 			report.push_str(&format!(
 				" · sequence {} {}/sample",
@@ -376,7 +417,13 @@ impl TrainingCallback for SummaryCallback {
 		Ok(TrainingControl::Continue)
 	}
 
+	fn on_epoch_end(&mut self, context: &mut TrainingCallbackContext<'_>) -> Result<TrainingControl> {
+		self.record_committed(context.committed_metrics());
+		Ok(TrainingControl::Continue)
+	}
+
 	fn on_train_end(&mut self, context: &mut TrainingCallbackContext<'_>) -> Result<TrainingControl> {
+		self.record_committed(context.committed_metrics());
 		write_stdout(&self.render_report(context.snapshot(), context.config()))?;
 		Ok(TrainingControl::Continue)
 	}

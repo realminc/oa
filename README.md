@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://realminc.github.io/developer/oa">
+  <a href="https://realminc.github.io/developer/oa/">
     <img src="docs/external/asset/image/coverMl.jpg" width="100%" alt="OA machine learning cover">
   </a>
 </p>
@@ -18,9 +18,9 @@ Cargo package is **`oarust`**; the library and Python import namespace are
 [![CI](https://github.com/realminc/oa/actions/workflows/ci.yml/badge.svg)](https://github.com/realminc/oa/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/oarust?label=crates.io&cacheSeconds=300)](https://crates.io/crates/oarust)
 [![PyPI](https://img.shields.io/pypi/v/oapython?label=pypi&cacheSeconds=300)](https://pypi.org/project/oapython/)
-[![License](https://img.shields.io/badge/license-BSL--1.1-3b3b3b)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-3b3b3b)](LICENSE)
 
-[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/oa)
+[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/oa/)
 
 This repository is the primary OA implementation. The earlier C++ codebase
 continues separately as the donor and compatibility reference. OA is a
@@ -31,7 +31,7 @@ oracles, and recorded hardware evidence rather than to API surface alone.
 
 ```toml
 [dependencies]
-oarust = "0.17"
+oarust = "0.20"
 ```
 
 ```bash
@@ -249,7 +249,7 @@ on admitted devices. See [test organization](test/README.md).
 Runnable tutorials, benchmarks, and examples moved to the standalone
 oasdk source companion in v0.17.0 and are not part of this source tree.
 
-OA is licensed under the Business Source License 1.1. See `LICENSE`.
+OA is licensed under the Apache License, Version 2.0. See `LICENSE`.
 
 <p align="center">
   <a href="https://realminc.github.io/landing/">

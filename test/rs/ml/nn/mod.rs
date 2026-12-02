@@ -40,6 +40,8 @@ mod mamba3;
 mod misc;
 #[path = "test_moe.rs"]
 mod moe;
+#[path = "test_nn_audit.rs"]
+mod nn_audit;
 #[path = "test_nn_parity.rs"]
 mod nn_parity;
 #[path = "test_padding.rs"]

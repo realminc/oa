@@ -32,9 +32,10 @@ fn pool_1d(
 	}
 	let window_count = (padded - kernel_size) / stride + 1;
 	let padded_input = if padding > 0 {
-		let zeros = Matrix::new_from_f32(
-			[batch, channels, padding],
-			&vec![0.0; batch * channels * padding],
+		let zeros = Matrix::new_from_slice_handle(
+			input.runtime(),
+			vec![batch, channels, padding],
+			&vec![0.0_f32; batch * channels * padding],
 		)?;
 		matrix::concat(&[zeros.clone(), input.clone(), zeros], 2)?
 	} else {

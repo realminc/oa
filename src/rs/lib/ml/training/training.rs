@@ -47,6 +47,40 @@ pub enum TrainingControl {
 	Stop,
 }
 
+/// User-visible whole-program capture eligibility for a [`Training`] run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureEligibility {
+	/// The run may capture a whole-program replay graph on its next automatic step.
+	Eligible,
+	/// Whole-program capture is currently active and replaying a captured program.
+	Active,
+	/// Whole-program capture is unavailable; execution remains eager for the reported reason.
+	Ineligible { reason: String },
+}
+
+impl CaptureEligibility {
+	/// Whether whole-program capture is currently eligible or already active.
+	#[must_use]
+	pub const fn is_eligible(&self) -> bool {
+		matches!(self, Self::Eligible | Self::Active)
+	}
+
+	/// Whether a captured training program is currently active.
+	#[must_use]
+	pub const fn is_active(&self) -> bool {
+		matches!(self, Self::Active)
+	}
+
+	/// Human-readable reason when capture is ineligible, or `None` otherwise.
+	#[must_use]
+	pub fn reason(&self) -> Option<&str> {
+		match self {
+			Self::Ineligible { reason } => Some(reason.as_str()),
+			Self::Eligible | Self::Active => None,
+		}
+	}
+}
+
 /// Immutable state supplied to metrics and callbacks.
 #[derive(Clone, Copy, Debug)]
 pub struct TrainingSnapshot {
@@ -72,6 +106,9 @@ pub struct TrainingSnapshot {
 	epoch_elapsed: Duration,
 	training_mean_loss: f64,
 	epoch_mean_loss: f64,
+	attempted_updates: u64,
+	applied_updates: u64,
+	skipped_updates: u64,
 }
 
 /// One metric value committed to the shared training history.
@@ -194,6 +231,21 @@ impl TrainingSnapshot {
 
 	pub const fn epoch_mean_loss(self) -> f64 {
 		self.epoch_mean_loss
+	}
+
+	/// Total optimizer updates attempted across completed steps (including skipped AMP updates).
+	pub const fn attempted_updates(self) -> u64 {
+		self.attempted_updates
+	}
+
+	/// Total optimizer updates actually applied (excluding skipped AMP overflow updates).
+	pub const fn applied_updates(self) -> u64 {
+		self.applied_updates
+	}
+
+	/// Total optimizer updates skipped due to non-finite gradients or AMP overflow.
+	pub const fn skipped_updates(self) -> u64 {
+		self.skipped_updates
 	}
 
 	/// Return completed samples per wall-clock second.
@@ -413,6 +465,10 @@ impl TrainingOptimizer<'_> {
 		}
 	}
 
+	const fn supports_capture(&self) -> bool {
+		matches!(self, Self::AdamW(_))
+	}
+
 	fn adamw_mut(&mut self) -> Result<&mut AdamW> {
 		match self {
 			Self::AdamW(optimizer) => Ok(*optimizer),
@@ -459,6 +515,9 @@ pub struct Training<'runtime, 'hooks> {
 	sample_weighted_loss: bool,
 	stable_resource_inputs_sealed: bool,
 	step_count: u64,
+	attempted_updates: u64,
+	applied_updates: u64,
+	skipped_updates: u64,
 	last_epoch_started: u64,
 	pending_source_units: Option<u64>,
 	pending_step_samples: Option<u64>,
@@ -583,6 +642,9 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 			sample_weighted_loss: false,
 			stable_resource_inputs_sealed: false,
 			step_count: initial_step,
+			attempted_updates: initial_step,
+			applied_updates: initial_step,
+			skipped_updates: 0,
 			last_epoch_started: 0,
 			pending_source_units: None,
 			pending_step_samples: None,
@@ -903,7 +965,7 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 			Ok(values) => values,
 			Err(error) => return self.fail(error),
 		};
-		self.complete(values[0], gpu_time)?;
+		self.complete_with_update(values[0], gpu_time, stepped)?;
 		Ok(stepped)
 	}
 
@@ -1136,6 +1198,35 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 		self.last_program_capture_fallback.as_deref()
 	}
 
+	/// Report whether whole-program capture is eligible, active, or ineligible
+	/// for this training run, together with the restriction or fallback reason.
+	#[must_use]
+	pub fn capture_eligibility(&self) -> CaptureEligibility {
+		if self.program.is_some() || self.execution_mode == Some(ExecutionMode::Captured) {
+			return CaptureEligibility::Active;
+		}
+		if self.program_capture_disabled {
+			let reason = self
+				.last_program_capture_fallback
+				.clone()
+				.unwrap_or_else(|| {
+					"whole-program capture rejected and fell back to eager execution".to_owned()
+				});
+			return CaptureEligibility::Ineligible { reason };
+		}
+		if !self.optimizer.supports_capture() {
+			return CaptureEligibility::Ineligible {
+				reason: "captured training currently requires AdamW".to_owned(),
+			};
+		}
+		if self.execution_mode == Some(ExecutionMode::Eager) {
+			return CaptureEligibility::Ineligible {
+				reason: "training loop is bound to eager execution".to_owned(),
+			};
+		}
+		CaptureEligibility::Eligible
+	}
+
 	/// Discard the automatically captured program, or re-enable capture after a
 	/// prior rejection, so the next step records a new fixed-shape program after
 	/// preparation.
@@ -1289,6 +1380,9 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 				.saturating_sub(self.excluded_epoch),
 			training_mean_loss: training_loss,
 			epoch_mean_loss: epoch_loss,
+			attempted_updates: self.attempted_updates,
+			applied_updates: self.applied_updates,
+			skipped_updates: self.skipped_updates,
 		}
 	}
 
@@ -1351,6 +1445,15 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 	}
 
 	fn complete(&mut self, loss: f32, gpu_time: Option<Duration>) -> Result<()> {
+		self.complete_with_update(loss, gpu_time, true)
+	}
+
+	fn complete_with_update(
+		&mut self,
+		loss: f32,
+		gpu_time: Option<Duration>,
+		applied: bool,
+	) -> Result<()> {
 		let batch_size = self
 			.pending_step_samples
 			.take()
@@ -1427,6 +1530,12 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 		self.total_units = total_units;
 		self.total_source_units = total_source_units;
 		self.epoch_source_units = epoch_source_units;
+		self.attempted_updates = self.attempted_updates.saturating_add(1);
+		if applied {
+			self.applied_updates = self.applied_updates.saturating_add(1);
+		} else {
+			self.skipped_updates = self.skipped_updates.saturating_add(1);
+		}
 		self.close_stable_resource_frame();
 		let snapshot = self.snapshot();
 		for metric in &mut self.metrics {
@@ -1493,6 +1602,15 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 				name: "capture_fallbacks".to_owned(),
 				value: fallbacks as f64,
 			});
+			if self.skipped_updates > 0 {
+				self.committed_metrics.push(CommittedMetric {
+					epoch,
+					step,
+					split: "train".to_owned(),
+					name: "skipped_updates".to_owned(),
+					value: self.skipped_updates as f64,
+				});
+			}
 			if self.fire_checked(CallbackPhase::EpochEnd)? == TrainingControl::Stop {
 				self.stop_requested = true;
 			}

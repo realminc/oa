@@ -605,7 +605,7 @@ PROVIDER_ROLES = {
 		"flash_operation": "flash_attention_causal",
 		"standard_operation": "scaled_dot_product_attention",
 		"softmax_operation": "softmax_scaled_masked",
-		"dropout_operation": "core_matrix::dropout",
+		"dropout_operation": "core_matrix::dropout_streamed",
 		"kv_operation": "bmm_tn",
 		"linear_operation": "super::super::matrix::causal_linear_attention",
 		"add_operation": "core_matrix::add",

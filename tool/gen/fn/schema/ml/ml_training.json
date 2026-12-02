@@ -1295,6 +1295,15 @@
 			"classification": "new",
 			"donors": [],
 			"reason": "No CTC forward-backward donor exists. Implements the standard log-domain alpha/beta lattice with one workgroup per batch item, a two-row shared-memory ping-pong over at most 513 states, and a deterministic CAS posterior accumulation scaled by the batch mean. Variable input and target lengths are read per item and clamped to the extents the host admits."
+		},
+		{
+			"family": "topk_accuracy_count",
+			"operations": [
+				"topk_accuracy_count"
+			],
+			"classification": "new",
+			"donors": [],
+			"reason": "Audited OA C++ matrix reduce and ML metric sources: no device-reduced inclusive top-k accuracy counter donor exists. Follows the existing single-workgroup last-axis categorical_accuracy_count reduction structure to count rows with fewer than k logits strictly exceeding the label logit plus out-of-range labels on device without host-side logit readback."
 		}
 	],
 	"composite_contracts": [
@@ -32473,6 +32482,109 @@
 				],
 				[
 					"blank",
+					"uint32"
+				]
+			]
+		},
+		{
+			"stable_id": 822,
+			"name": "topk_accuracy_count",
+			"fusion_class": "reduce",
+			"semantic_domain": "ml::matrix",
+			"kernel_id": "MlTopKAccuracyCountF32",
+			"source": "src/slang/ml/training/topk_accuracy_count.slang",
+			"variant": "generic",
+			"differentiation": "none",
+			"semantic_attributes": [
+				[
+					"k",
+					"unsigned_integer"
+				]
+			],
+			"physical_write": {
+				"writes": [
+					{
+						"binding": 2,
+						"domain": "scalar",
+						"partition": "exclusive_per_workgroup",
+						"extent": "one_scalar",
+						"collision": "exclusive",
+						"tail": "bounds_checked"
+					},
+					{
+						"binding": 3,
+						"domain": "scalar",
+						"partition": "exclusive_per_workgroup",
+						"extent": "one_scalar",
+						"collision": "exclusive",
+						"tail": "bounds_checked"
+					}
+				],
+				"workspace": "exclusive_per_workgroup"
+			},
+			"contract": {
+				"input_kinds": [
+					"matrix",
+					"class_indices"
+				],
+				"output_kinds": [
+					"matrix",
+					"matrix"
+				],
+				"shape_rule": "categorical_rows_to_u32_scalar_pair",
+				"dtype_rule": "f32_logits_u8_u32_or_i32_labels_u32_output",
+				"effects": [
+					"read_inputs",
+					"write_outputs"
+				],
+				"mutated_inputs": [],
+				"output_alias_inputs": [
+					-1,
+					-1
+				],
+				"lowering": "compute_dispatch"
+			},
+			"test": {
+				"oracle": "inclusive_topk_accuracy_count",
+				"shapes": [
+					[
+						3,
+						3
+					]
+				],
+				"tolerance": 0
+			},
+			"push_fields": [
+				[
+					"logits_index",
+					"uint32"
+				],
+				[
+					"labels_index",
+					"uint32"
+				],
+				[
+					"correct_index",
+					"uint32"
+				],
+				[
+					"invalid_index",
+					"uint32"
+				],
+				[
+					"rows",
+					"uint32"
+				],
+				[
+					"classes",
+					"uint32"
+				],
+				[
+					"k",
+					"uint32"
+				],
+				[
+					"label_dtype",
 					"uint32"
 				]
 			]

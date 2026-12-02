@@ -2,7 +2,7 @@
 
 use crate::{Error, Matrix, Result, Runtime, matrix};
 
-use super::super::{Module, ModuleRegistry, Parameter, random};
+use super::super::{Module, ModuleRegistry, Parameter, autograd, random};
 
 /// Trainable bilinear interaction `out[n, o] = sum_i,j x1[n,i] W[o,i,j] x2[n,j] + b[o]`.
 ///
@@ -195,12 +195,14 @@ impl Bilinear {
 			&input2.reshape([batch, 1, self.in2_features])?,
 		)?
 		.reshape([batch, self.in1_features * self.in2_features])?;
+		autograd::record_parameter_leaf(&self.weight)?;
 		let flat = self
 			.weight
 			.data()
 			.reshape([self.out_features, self.in1_features * self.in2_features])?;
 		let mut output = matrix::matmul(&outer, &flat)?;
 		if let Some(bias) = &self.bias {
+			autograd::record_parameter_leaf(bias)?;
 			output = matrix::add(&output, &bias.data())?;
 		}
 		Ok(output)

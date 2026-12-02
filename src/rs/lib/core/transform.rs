@@ -412,27 +412,28 @@ fn quat_look_at(eye: Vec3, target: Vec3, world_up: Vec3) -> Option<Quat> {
 }
 
 /// Extract a quaternion from three orthonormal row-basis vectors (Shepperd).
+///
+/// The returned quaternion satisfies `q.try_rotate(e_x) == r`,
+/// `q.try_rotate(e_y) == u`, and `q.try_rotate(e_z) == f`.
 fn quat_from_rotation_rows(r: Vec3, u: Vec3, f: Vec3) -> Quat {
-	// The 3×3 rotation matrix in column-major (OpenGL) is:
+	// Equivalent column-vector active rotation matrix R = [r, u, f]:
 	//   [ r.x  u.x  f.x ]
 	//   [ r.y  u.y  f.y ]
 	//   [ r.z  u.z  f.z ]
-	// but OA row-vector means rows ARE the basis vectors:
-	//   m[0] = r, m[1] = u, m[2] = f
-	// Trace = r.x + u.y + f.z
+	// Row-vector form stores these same basis vectors as rows: v * M = R * v.
 	let trace = r.x + u.y + f.z;
 	if trace > 0.0 {
 		let s = (trace + 1.0).sqrt() * 2.0; // s = 4w
 		Quat {
 			w: 0.25 * s,
-			x: (f.y - u.z) / s,
-			y: (r.z - f.x) / s,
-			z: (u.x - r.y) / s,
+			x: (u.z - f.y) / s,
+			y: (f.x - r.z) / s,
+			z: (r.y - u.x) / s,
 		}
 	} else if r.x > u.y && r.x > f.z {
 		let s = (1.0 + r.x - u.y - f.z).sqrt() * 2.0; // s = 4x
 		Quat {
-			w: (f.y - u.z) / s,
+			w: (u.z - f.y) / s,
 			x: 0.25 * s,
 			y: (r.y + u.x) / s,
 			z: (r.z + f.x) / s,
@@ -440,7 +441,7 @@ fn quat_from_rotation_rows(r: Vec3, u: Vec3, f: Vec3) -> Quat {
 	} else if u.y > f.z {
 		let s = (1.0 + u.y - r.x - f.z).sqrt() * 2.0; // s = 4y
 		Quat {
-			w: (r.z - f.x) / s,
+			w: (f.x - r.z) / s,
 			x: (r.y + u.x) / s,
 			y: 0.25 * s,
 			z: (u.z + f.y) / s,
@@ -448,7 +449,7 @@ fn quat_from_rotation_rows(r: Vec3, u: Vec3, f: Vec3) -> Quat {
 	} else {
 		let s = (1.0 + f.z - r.x - u.y).sqrt() * 2.0; // s = 4z
 		Quat {
-			w: (u.x - r.y) / s,
+			w: (r.y - u.x) / s,
 			x: (r.z + f.x) / s,
 			y: (u.z + f.y) / s,
 			z: 0.25 * s,

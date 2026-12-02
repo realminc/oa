@@ -94,31 +94,108 @@ fn with_actor_critic<R>(
 	))
 }
 
-/// A heap-pinned type-erased module borrow.  Holds a `PyRef` on the heap so
-/// the inner `*const dyn Module` raw pointer remains valid until this is dropped.
+/// Bridges any Python module with `forward(x)`/`__call__(x)` and
+/// `all_parameters()`/`parameters()` into an owned `oa::ml::Module`.
+struct PyModuleAdapter {
+	py_obj: Py<PyAny>,
+	registry: oa::ml::ModuleRegistry,
+}
+
+impl PyModuleAdapter {
+	fn from_py(model: &Bound<'_, PyAny>) -> PyResult<Self> {
+		if !model.hasattr("forward")? && !model.is_callable() {
+			return Err(pyo3::exceptions::PyTypeError::new_err(
+				"model must be a recognized Module type or provide forward(x) and all_parameters()/parameters()",
+			));
+		}
+		let params_obj = if model.hasattr("all_parameters")? {
+			model.call_method0("all_parameters")?
+		} else if model.hasattr("parameters")? {
+			model.call_method0("parameters")?
+		} else {
+			return Err(pyo3::exceptions::PyTypeError::new_err(
+				"model must expose all_parameters() or parameters()",
+			));
+		};
+		let mut registry = oa::ml::ModuleRegistry::new();
+		for (idx, item) in params_obj.try_iter()?.enumerate() {
+			let item = item?;
+			let param = item.extract::<PyRef<'_, PythonParameter>>().map_err(|_| {
+				pyo3::exceptions::PyTypeError::new_err(
+					"all_parameters() / parameters() must yield Parameter objects",
+				)
+			})?;
+			registry
+				.register_parameter(format!("p{idx}"), param.inner.clone())
+				.map_err(python_error)?;
+		}
+		Ok(Self {
+			py_obj: model.clone().unbind(),
+			registry,
+		})
+	}
+}
+
+impl oa::ml::Module for PyModuleAdapter {
+	fn forward(&self, input: &oa::Matrix) -> oa::Result<oa::Matrix> {
+		Python::attach(|py| {
+			let obj = self.py_obj.bind(py);
+			let mat = PythonMatrix::wrap(input.clone());
+			let out = if obj.hasattr("forward").unwrap_or(false) {
+				obj.call_method1("forward", (mat,))
+			} else {
+				obj.call1((mat,))
+			}
+			.map_err(|e| oa::Error::callback(e.to_string()))?;
+			let out_mat = out
+				.extract::<PyRef<'_, PythonMatrix>>()
+				.map_err(|e| oa::Error::callback(format!("module forward must return a Matrix: {e}")))?;
+			Ok(out_mat.inner.clone())
+		})
+	}
+
+	fn registry(&self) -> &oa::ml::ModuleRegistry {
+		&self.registry
+	}
+}
+
+/// Native module borrow or heap-pinned Python module adapter.
 enum ModuleBorrow<'py> {
 	Actor(PyRef<'py, super::actor_critic::PythonCategoricalActorCritic>),
+	Linear(PyRef<'py, crate::ml::nn::PythonLinear>),
+	Adapter(Box<PyModuleAdapter>),
 }
 
 impl<'py> ModuleBorrow<'py> {
-	fn as_module_ptr(&self) -> *const dyn oa::ml::Module {
+	fn into_module_ptr(
+		self,
+		adapters: &mut Vec<Box<dyn oa::ml::Module>>,
+	) -> *const dyn oa::ml::Module {
 		match self {
 			Self::Actor(m) => &m.inner as *const dyn oa::ml::Module,
+			Self::Linear(m) => &m.inner as *const dyn oa::ml::Module,
+			Self::Adapter(boxed) => {
+				let dyn_box: Box<dyn oa::ml::Module> = boxed;
+				let ptr: *const dyn oa::ml::Module = &*dyn_box as *const dyn oa::ml::Module;
+				adapters.push(dyn_box);
+				ptr
+			}
 		}
 	}
 }
 
 fn extract_module_borrow<'py>(model: &Bound<'py, PyAny>) -> PyResult<ModuleBorrow<'py>> {
 	use super::actor_critic::PythonCategoricalActorCritic;
-	macro_rules! try_m {
-		($($ty:ty, $variant:ident),+ $(,)?) => {
-			$(if let Ok(b) = model.extract::<PyRef<$ty>>() { return Ok(ModuleBorrow::$variant(b)); })+
-		};
+	use crate::ml::nn::PythonLinear;
+	if let Ok(b) = model.extract::<PyRef<PythonCategoricalActorCritic>>() {
+		return Ok(ModuleBorrow::Actor(b));
 	}
-	try_m!(PythonCategoricalActorCritic, Actor,);
-	Err(pyo3::exceptions::PyTypeError::new_err(
-		"model must be a recognized Module type",
-	))
+	if let Ok(b) = model.extract::<PyRef<PythonLinear>>() {
+		return Ok(ModuleBorrow::Linear(b));
+	}
+	Ok(ModuleBorrow::Adapter(Box::new(PyModuleAdapter::from_py(
+		model,
+	)?)))
 }
 
 // ── PpoTrainer ────────────────────────────────────────────────────────────────
@@ -447,14 +524,16 @@ impl PythonPpoTrainer {
 /// Stateful DQN training coordinator.
 #[pyclass(name = "DqnTrainer", unsendable)]
 pub(crate) struct PythonDqnTrainer {
+	// `inner` MUST be declared before owned handles and adapters so it drops first.
+	inner: Option<oa::ml::DqnTrainer<'static, 'static>>,
+	_adapters: Vec<Box<dyn oa::ml::Module>>,
+	_callbacks: Vec<Box<dyn oa::ml::TrainingCallback>>,
+	_metrics: Vec<Box<dyn oa::ml::TrainingMetric>>,
 	_runtime: Py<PythonRuntime>,
 	_online: Py<PyAny>,
 	_target: Py<PyAny>,
 	_optimizer: Py<PyAny>,
 	_replay: Py<PythonReplayBuffer>,
-	_callbacks: Vec<Box<dyn oa::ml::TrainingCallback>>,
-	_metrics: Vec<Box<dyn oa::ml::TrainingMetric>>,
-	inner: Option<oa::ml::DqnTrainer<'static, 'static>>,
 	config: oa::ml::DqnTrainerConfig,
 }
 
@@ -476,6 +555,7 @@ impl PythonDqnTrainer {
 	) -> PyResult<Self> {
 		let runtime = PythonRuntime::resolve_owned(py, runtime)?;
 		let cfg = config.inner.clone();
+		let mut adapters: Vec<Box<dyn oa::ml::Module>> = Vec::new();
 		let inner = {
 			let eng = runtime.bind(py).borrow();
 			let runtime_ptr: *const oa::Runtime = &eng.inner as *const oa::Runtime;
@@ -483,10 +563,8 @@ impl PythonDqnTrainer {
 			let replay_ptr: *const oa::ml::ReplayBuffer =
 				&replay_ref.inner as *const oa::ml::ReplayBuffer;
 			let result: oa::ml::DqnTrainer<'static, 'static> = {
-				let on_borrow = extract_module_borrow(online.bind(py))?;
-				let on_ptr = on_borrow.as_module_ptr();
-				let tgt_borrow = extract_module_borrow(target.bind(py))?;
-				let tgt_ptr = tgt_borrow.as_module_ptr();
+				let on_ptr = extract_module_borrow(online.bind(py))?.into_module_ptr(&mut adapters);
+				let tgt_ptr = extract_module_borrow(target.bind(py))?.into_module_ptr(&mut adapters);
 				with_optimizer_mut(optimizer.bind(py), |opt| {
 					let opt_ptr: *mut dyn oa::ml::Optimizer = opt as *mut dyn oa::ml::Optimizer;
 					unsafe {
@@ -507,14 +585,15 @@ impl PythonDqnTrainer {
 			result
 		};
 		Ok(Self {
+			inner: Some(inner),
+			_adapters: adapters,
+			_callbacks: Vec::new(),
+			_metrics: Vec::new(),
 			_runtime: runtime,
 			_online: online,
 			_target: target,
 			_optimizer: optimizer,
 			_replay: replay,
-			_callbacks: Vec::new(),
-			_metrics: Vec::new(),
-			inner: Some(inner),
 			config: cfg,
 		})
 	}
@@ -549,6 +628,72 @@ impl PythonDqnTrainer {
 	/// Deep-copy every online parameter into the target module.
 	pub fn sync_target(&self) -> PyResult<()> {
 		self.trainer()?.sync_target().map_err(python_error)
+	}
+
+	/// Construct a resumed DQN trainer at `completed_updates` without overwriting
+	/// restored target-network weights.
+	#[staticmethod]
+	#[allow(clippy::too_many_arguments)]
+	#[pyo3(signature = (online, target, optimizer, replay, config, completed_updates, runtime=None))]
+	pub fn new_resumed(
+		py: Python<'_>,
+		online: Py<PyAny>,
+		target: Py<PyAny>,
+		optimizer: Py<PyAny>,
+		replay: Py<PythonReplayBuffer>,
+		config: &PythonDqnTrainerConfig,
+		completed_updates: u64,
+		runtime: Option<Py<PythonRuntime>>,
+	) -> PyResult<Self> {
+		let runtime = PythonRuntime::resolve_owned(py, runtime)?;
+		let cfg = config.inner.clone();
+		let mut adapters: Vec<Box<dyn oa::ml::Module>> = Vec::new();
+		let inner = {
+			let eng = runtime.bind(py).borrow();
+			let runtime_ptr: *const oa::Runtime = &eng.inner as *const oa::Runtime;
+			let replay_ref = replay.bind(py).borrow();
+			let replay_ptr: *const oa::ml::ReplayBuffer =
+				&replay_ref.inner as *const oa::ml::ReplayBuffer;
+			let result: oa::ml::DqnTrainer<'static, 'static> = {
+				let on_ptr = extract_module_borrow(online.bind(py))?.into_module_ptr(&mut adapters);
+				let tgt_ptr = extract_module_borrow(target.bind(py))?.into_module_ptr(&mut adapters);
+				with_optimizer_mut(optimizer.bind(py), |opt| {
+					let opt_ptr: *mut dyn oa::ml::Optimizer = opt as *mut dyn oa::ml::Optimizer;
+					unsafe {
+						std::mem::transmute::<
+							oa::Result<oa::ml::DqnTrainer<'_, '_>>,
+							oa::Result<oa::ml::DqnTrainer<'static, 'static>>,
+						>(oa::ml::DqnTrainer::new_resumed(
+							&*runtime_ptr,
+							&*on_ptr,
+							&*tgt_ptr,
+							&mut *opt_ptr,
+							&*replay_ptr,
+							cfg.clone(),
+							completed_updates,
+						))
+					}
+				})?
+			};
+			result
+		};
+		Ok(Self {
+			inner: Some(inner),
+			_adapters: adapters,
+			_callbacks: Vec::new(),
+			_metrics: Vec::new(),
+			_runtime: runtime,
+			_online: online,
+			_target: target,
+			_optimizer: optimizer,
+			_replay: replay,
+			config: cfg,
+		})
+	}
+
+	/// Return the cumulative number of completed updates (including any resumed offset).
+	pub fn completed_updates(&self) -> PyResult<u64> {
+		Ok(self.trainer()?.completed_updates())
 	}
 
 	/// Return whether the update budget or a callback stop has been reached.
@@ -592,6 +737,11 @@ impl PythonDqnTrainer {
 /// Stateful fixed-temperature SAC coordinator.
 #[pyclass(name = "SacTrainer", unsendable)]
 pub(crate) struct PythonSacTrainer {
+	// `inner` MUST be declared before owned handles and adapters so it drops first.
+	inner: Option<oa::ml::SacTrainer<'static, 'static>>,
+	_adapters: Vec<Box<dyn oa::ml::Module>>,
+	_callbacks: Vec<Box<dyn oa::ml::TrainingCallback>>,
+	_metrics: Vec<Box<dyn oa::ml::TrainingMetric>>,
 	_runtime: Py<PythonRuntime>,
 	_actor: Py<PyAny>,
 	_critic1: Py<PyAny>,
@@ -601,9 +751,6 @@ pub(crate) struct PythonSacTrainer {
 	_actor_optimizer: Py<PyAny>,
 	_critic_optimizer: Py<PyAny>,
 	_replay: Py<PythonReplayBuffer>,
-	_callbacks: Vec<Box<dyn oa::ml::TrainingCallback>>,
-	_metrics: Vec<Box<dyn oa::ml::TrainingMetric>>,
-	inner: Option<oa::ml::SacTrainer<'static, 'static>>,
 	config: oa::ml::SacTrainerConfig,
 }
 
@@ -631,6 +778,7 @@ impl PythonSacTrainer {
 	) -> PyResult<Self> {
 		let runtime = PythonRuntime::resolve_owned(py, runtime)?;
 		let cfg = config.inner.clone();
+		let mut adapters: Vec<Box<dyn oa::ml::Module>> = Vec::new();
 		let inner = {
 			let eng = runtime.bind(py).borrow();
 			let runtime_ptr: *const oa::Runtime = &eng.inner as *const oa::Runtime;
@@ -638,16 +786,13 @@ impl PythonSacTrainer {
 			let replay_ptr: *const oa::ml::ReplayBuffer =
 				&replay_ref.inner as *const oa::ml::ReplayBuffer;
 			let result: oa::ml::SacTrainer<'static, 'static> = {
-				let a_borrow = extract_module_borrow(actor.bind(py))?;
-				let a_ptr = a_borrow.as_module_ptr();
-				let c1_borrow = extract_module_borrow(critic1.bind(py))?;
-				let c1_ptr = c1_borrow.as_module_ptr();
-				let c2_borrow = extract_module_borrow(critic2.bind(py))?;
-				let c2_ptr = c2_borrow.as_module_ptr();
-				let tc1_borrow = extract_module_borrow(target_critic1.bind(py))?;
-				let tc1_ptr = tc1_borrow.as_module_ptr();
-				let tc2_borrow = extract_module_borrow(target_critic2.bind(py))?;
-				let tc2_ptr = tc2_borrow.as_module_ptr();
+				let a_ptr = extract_module_borrow(actor.bind(py))?.into_module_ptr(&mut adapters);
+				let c1_ptr = extract_module_borrow(critic1.bind(py))?.into_module_ptr(&mut adapters);
+				let c2_ptr = extract_module_borrow(critic2.bind(py))?.into_module_ptr(&mut adapters);
+				let tc1_ptr =
+					extract_module_borrow(target_critic1.bind(py))?.into_module_ptr(&mut adapters);
+				let tc2_ptr =
+					extract_module_borrow(target_critic2.bind(py))?.into_module_ptr(&mut adapters);
 				with_optimizer_mut(actor_optimizer.bind(py), |aopt| {
 					let aopt_ptr: *mut dyn oa::ml::Optimizer = aopt;
 					let cfg2 = cfg.clone();
@@ -677,6 +822,10 @@ impl PythonSacTrainer {
 			result
 		};
 		Ok(Self {
+			inner: Some(inner),
+			_adapters: adapters,
+			_callbacks: Vec::new(),
+			_metrics: Vec::new(),
 			_runtime: runtime,
 			_actor: actor,
 			_critic1: critic1,
@@ -686,9 +835,6 @@ impl PythonSacTrainer {
 			_actor_optimizer: actor_optimizer,
 			_critic_optimizer: critic_optimizer,
 			_replay: replay,
-			_callbacks: Vec::new(),
-			_metrics: Vec::new(),
-			inner: Some(inner),
 			config: cfg,
 		})
 	}
@@ -724,6 +870,94 @@ impl PythonSacTrainer {
 	/// Exactly synchronize both online critics into their target peers.
 	pub fn sync_targets(&self) -> PyResult<()> {
 		self.trainer()?.sync_targets().map_err(python_error)
+	}
+
+	/// Construct a resumed SAC trainer at `completed_updates` without
+	/// overwriting restored target-critic weights.
+	#[staticmethod]
+	#[allow(clippy::too_many_arguments)]
+	#[pyo3(signature = (actor, critic1, critic2, target_critic1, target_critic2, actor_optimizer, critic_optimizer, replay, config, completed_updates, runtime=None))]
+	pub fn new_resumed(
+		py: Python<'_>,
+		actor: Py<PyAny>,
+		critic1: Py<PyAny>,
+		critic2: Py<PyAny>,
+		target_critic1: Py<PyAny>,
+		target_critic2: Py<PyAny>,
+		actor_optimizer: Py<PyAny>,
+		critic_optimizer: Py<PyAny>,
+		replay: Py<PythonReplayBuffer>,
+		config: &PythonSacTrainerConfig,
+		completed_updates: u64,
+		runtime: Option<Py<PythonRuntime>>,
+	) -> PyResult<Self> {
+		let runtime = PythonRuntime::resolve_owned(py, runtime)?;
+		let cfg = config.inner.clone();
+		let mut adapters: Vec<Box<dyn oa::ml::Module>> = Vec::new();
+		let inner = {
+			let eng = runtime.bind(py).borrow();
+			let runtime_ptr: *const oa::Runtime = &eng.inner as *const oa::Runtime;
+			let replay_ref = replay.bind(py).borrow();
+			let replay_ptr: *const oa::ml::ReplayBuffer =
+				&replay_ref.inner as *const oa::ml::ReplayBuffer;
+			let result: oa::ml::SacTrainer<'static, 'static> = {
+				let a_ptr = extract_module_borrow(actor.bind(py))?.into_module_ptr(&mut adapters);
+				let c1_ptr = extract_module_borrow(critic1.bind(py))?.into_module_ptr(&mut adapters);
+				let c2_ptr = extract_module_borrow(critic2.bind(py))?.into_module_ptr(&mut adapters);
+				let tc1_ptr =
+					extract_module_borrow(target_critic1.bind(py))?.into_module_ptr(&mut adapters);
+				let tc2_ptr =
+					extract_module_borrow(target_critic2.bind(py))?.into_module_ptr(&mut adapters);
+				with_optimizer_mut(actor_optimizer.bind(py), |aopt| {
+					let aopt_ptr: *mut dyn oa::ml::Optimizer = aopt;
+					let cfg2 = cfg.clone();
+					with_optimizer_mut(critic_optimizer.bind(py), move |copt| {
+						let copt_ptr: *mut dyn oa::ml::Optimizer = copt;
+						unsafe {
+							std::mem::transmute::<
+								oa::Result<oa::ml::SacTrainer<'_, '_>>,
+								oa::Result<oa::ml::SacTrainer<'static, 'static>>,
+							>(oa::ml::SacTrainer::new_resumed(
+								&*runtime_ptr,
+								&*a_ptr,
+								&*c1_ptr,
+								&*c2_ptr,
+								&*tc1_ptr,
+								&*tc2_ptr,
+								&mut *aopt_ptr,
+								&mut *copt_ptr,
+								&*replay_ptr,
+								cfg2,
+								completed_updates,
+							))
+						}
+					})
+					.map_err(|e| oa::Error::callback(e.to_string()))
+				})?
+			};
+			result
+		};
+		Ok(Self {
+			inner: Some(inner),
+			_adapters: adapters,
+			_callbacks: Vec::new(),
+			_metrics: Vec::new(),
+			_runtime: runtime,
+			_actor: actor,
+			_critic1: critic1,
+			_critic2: critic2,
+			_target_critic1: target_critic1,
+			_target_critic2: target_critic2,
+			_actor_optimizer: actor_optimizer,
+			_critic_optimizer: critic_optimizer,
+			_replay: replay,
+			config: cfg,
+		})
+	}
+
+	/// Return the cumulative number of completed update pairs (including any resumed offset).
+	pub fn completed_updates(&self) -> PyResult<u64> {
+		Ok(self.trainer()?.completed_updates())
 	}
 
 	/// Return whether either coordinated loop has stopped or reached its budget.

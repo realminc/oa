@@ -59,6 +59,124 @@ impl NamedStateU32 {
 	}
 }
 
+struct CapturedCounterPair {
+	forward: Matrix,
+	backward: Matrix,
+}
+
+struct CapturedRngSlots {
+	last_capture_generation: u64,
+	slot_cursor: usize,
+	slots: Vec<CapturedCounterPair>,
+}
+
+struct RngStreamState {
+	draw: Cell<u64>,
+	captured: RefCell<Option<CapturedRngSlots>>,
+}
+
+/// Owned dotted path and stochastic draw counter that participates in exact
+/// training-run resume (`.runstate`), without polluting deployable `.oam`
+/// model files.
+#[derive(Clone)]
+pub struct NamedRngState {
+	path: String,
+	state: Rc<RngStreamState>,
+}
+
+impl NamedRngState {
+	/// Return the registration-derived dotted path.
+	pub fn path(&self) -> &str {
+		&self.path
+	}
+
+	/// Return the current draw position, reading the device-resident replay
+	/// counter when the stream has been captured.
+	///
+	/// # Errors
+	///
+	/// Returns an error when called during active capture or when device
+	/// readback fails.
+	pub fn draw(&self) -> Result<u64> {
+		if let Some(captured) = self.state.captured.borrow().as_ref()
+			&& let Some(first) = captured.slots.first()
+		{
+			if first.forward.runtime().capture_active() {
+				return Err(Error::failed_precondition(
+					"cannot observe captured RNG stream state during active capture",
+				));
+			}
+			let value = first
+				.forward
+				.read::<u32>()?
+				.first()
+				.copied()
+				.ok_or_else(|| Error::internal("captured RNG counter matrix is empty"))?;
+			return Ok(u64::from(value));
+		}
+		Ok(self.state.draw.get())
+	}
+
+	pub(crate) fn next_eager_draw(&self) -> Result<u64> {
+		if let Some(captured) = self.state.captured.borrow_mut().take()
+			&& let Some(first) = captured.slots.first()
+		{
+			let value = first
+				.forward
+				.read::<u32>()?
+				.first()
+				.copied()
+				.ok_or_else(|| Error::internal("captured RNG counter matrix is empty"))?;
+			self.state.draw.set(u64::from(value));
+		}
+		let draw = self.state.draw.get();
+		self.state.draw.set(draw.wrapping_add(1));
+		Ok(draw)
+	}
+
+	pub(crate) fn captured_slot(
+		&self,
+		runtime: &crate::runtime::RuntimeHandle,
+		generation: u64,
+	) -> Result<(usize, Matrix, Matrix)> {
+		let mut captured = self.state.captured.borrow_mut();
+		if let Some(existing) = captured.as_ref()
+			&& let Some(first) = existing.slots.first()
+			&& !first.forward.runtime().same_as(runtime)
+		{
+			return Err(Error::invalid_argument(
+				"module RNG stream was previously captured on another Runtime",
+			));
+		}
+		let slots = captured.get_or_insert_with(|| CapturedRngSlots {
+			last_capture_generation: generation,
+			slot_cursor: 0,
+			slots: Vec::new(),
+		});
+		if slots.last_capture_generation != generation {
+			slots.last_capture_generation = generation;
+			slots.slot_cursor = 0;
+		}
+		let slot_index = slots.slot_cursor;
+		if slot_index == slots.slots.len() {
+			let initial = u32::try_from(self.state.draw.get()).map_err(|_| {
+				Error::resource_exhausted("RNG stream draw counter exceeds u32 replay range")
+			})?;
+			let forward = Matrix::new_from_slice_handle(runtime, vec![1], &[initial])?;
+			let backward = Matrix::new_from_slice_handle(runtime, vec![1], &[initial])?;
+			slots.slots.push(CapturedCounterPair { forward, backward });
+		}
+		slots.slot_cursor += 1;
+		let pair = &slots.slots[slot_index];
+		Ok((slot_index, pair.forward.clone(), pair.backward.clone()))
+	}
+
+	pub(crate) fn restore_draw(&self, draw: u64) {
+		self.state.draw.set(draw);
+		*self.state.captured.borrow_mut() = None;
+	}
+}
+
 impl NamedBuffer {
 	/// Return the registration-derived dotted path.
 	pub fn path(&self) -> &str {
@@ -108,6 +226,11 @@ struct StateU32Entry {
 	value: Rc<Cell<u32>>,
 }
 
+struct RngStateEntry {
+	name: String,
+	state: Rc<RngStreamState>,
+}
+
 struct ChildEntry {
 	name: String,
 	module: Rc<dyn Module>,
@@ -121,6 +244,7 @@ pub struct ModuleRegistry {
 	parameters: Vec<ParameterEntry>,
 	buffers: Vec<BufferEntry>,
 	state_u32: Vec<StateU32Entry>,
+	rng_states: Vec<RngStateEntry>,
 	children: Vec<ChildEntry>,
 	training: Cell<bool>,
 }
@@ -132,6 +256,7 @@ impl ModuleRegistry {
 			parameters: Vec::new(),
 			buffers: Vec::new(),
 			state_u32: Vec::new(),
+			rng_states: Vec::new(),
 			children: Vec::new(),
 			training: Cell::new(true),
 		}
@@ -215,6 +340,154 @@ impl ModuleRegistry {
 		Ok(NamedStateU32 { path: name, value })
 	}
 
+	/// Register one direct stochastic RNG draw stream for exact run-state resume.
+	///
+	/// Unlike [`Self::register_state_u32`], RNG streams are excluded from `.oam`
+	/// model artifacts and persisted only in `.runstate` companion files.
+	///
+	/// # Errors
+	///
+	/// Returns an error for an invalid or duplicate local name.
+	pub fn register_rng_state(
+		&mut self,
+		name: impl Into<String>,
+		initial_draw: u64,
+	) -> Result<NamedRngState> {
+		let name = self.validate_new_name(name.into())?;
+		let state = Rc::new(RngStreamState {
+			draw: Cell::new(initial_draw),
+			captured: RefCell::new(None),
+		});
+		self.rng_states.push(RngStateEntry {
+			name: name.clone(),
+			state: state.clone(),
+		});
+		Ok(NamedRngState { path: name, state })
+	}
+
+	/// Attach an existing [`Parameter`] under a local or dotted path.
+	///
+	/// Intended for dynamic composition adapters (such as the Python `Module`
+	/// bridge) that flatten a validated module tree into one registry while
+	/// preserving each entry's dotted path.
+	///
+	/// # Errors
+	///
+	/// Returns an error for an invalid dotted path, duplicate name, or duplicate
+	/// parameter identity.
+	pub fn attach_parameter(&mut self, path: impl Into<String>, parameter: Parameter) -> Result<()> {
+		let path = self.validate_dotted_path(path.into(), "parameter")?;
+		if self
+			.parameters
+			.iter()
+			.any(|entry| entry.parameter.same_as(&parameter))
+		{
+			return Err(Error::failed_precondition(format!(
+				"parameter attached through multiple module paths, including {path}"
+			)));
+		}
+		self.parameters.push(ParameterEntry {
+			name: path,
+			parameter,
+		});
+		Ok(())
+	}
+
+	/// Attach an existing live [`NamedBuffer`] under a local or dotted path.
+	///
+	/// Mutations applied through checkpoint loading update the original buffer's
+	/// `Rc<RefCell<Matrix>>` in place.
+	///
+	/// # Errors
+	///
+	/// Returns an error for an invalid dotted path, duplicate name, or duplicate
+	/// semantic Matrix buffer.
+	pub fn attach_buffer(&mut self, path: impl Into<String>, buffer: NamedBuffer) -> Result<()> {
+		let path = self.validate_dotted_path(path.into(), "buffer")?;
+		let incoming = buffer.data.borrow();
+		if self
+			.buffers
+			.iter()
+			.any(|entry| entry.data.borrow().same_value_as(&incoming))
+		{
+			return Err(Error::failed_precondition(format!(
+				"buffer attached through multiple module paths, including {path}"
+			)));
+		}
+		drop(incoming);
+		self.buffers.push(BufferEntry {
+			name: path,
+			data: buffer.data,
+			persistent: buffer.persistent,
+		});
+		Ok(())
+	}
+
+	/// Attach a Matrix buffer under a local or dotted path and return its live
+	/// [`NamedBuffer`] handle so callers can observe replacements after load.
+	///
+	/// # Errors
+	///
+	/// Returns an error for an invalid dotted path, duplicate name, or duplicate
+	/// semantic Matrix buffer.
+	pub fn attach_buffer_matrix(
+		&mut self,
+		path: impl Into<String>,
+		data: Matrix,
+		persistent: bool,
+	) -> Result<NamedBuffer> {
+		let path = self.validate_dotted_path(path.into(), "buffer")?;
+		if self
+			.buffers
+			.iter()
+			.any(|entry| entry.data.borrow().same_value_as(&data))
+		{
+			return Err(Error::failed_precondition(format!(
+				"buffer attached through multiple module paths, including {path}"
+			)));
+		}
+		let cell = Rc::new(RefCell::new(data));
+		self.buffers.push(BufferEntry {
+			name: path.clone(),
+			data: cell.clone(),
+			persistent,
+		});
+		Ok(NamedBuffer {
+			path,
+			data: cell,
+			persistent,
+		})
+	}
+
+	/// Attach an existing [`NamedRngState`] under a local or dotted path.
+	///
+	/// Intended for dynamic composition adapters (such as the Python `Module`
+	/// bridge) that assemble live RNG handles from child modules into one flat
+	/// registry while keeping each stream's dotted path intact.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `path` is empty, contains empty or non-ASCII
+	/// segments, collides with an existing entry name, or attaches the same
+	/// live RNG stream more than once.
+	pub fn attach_rng_state(&mut self, path: impl Into<String>, state: NamedRngState) -> Result<()> {
+		let path = self.validate_dotted_path(path.into(), "RNG stream")?;
+		if self
+			.rng_states
+			.iter()
+			.any(|entry| Rc::ptr_eq(&entry.state, &state.state))
+		{
+			return Err(Error::failed_precondition(format!(
+				"RNG stream attached through multiple module paths, including {path}"
+			)));
+		}
+		self.rng_states.push(RngStateEntry {
+			name: path,
+			state: state.state,
+		});
+		Ok(())
+	}
+
 	/// Register one owned child handle.
 	///
 	/// The child immediately inherits this registry's train/eval mode.
@@ -239,6 +512,31 @@ impl ModuleRegistry {
 		Ok(())
 	}
 
+	fn validate_dotted_path(&self, path: String, label: &str) -> Result<String> {
+		if path.is_empty()
+			|| path.split('.').any(|segment| {
+				segment.is_empty()
+					|| !segment
+						.bytes()
+						.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+			}) {
+			return Err(Error::invalid_argument(format!(
+				"module {label} path {path:?} must contain nonempty ASCII segments separated by '.'"
+			)));
+		}
+		if self.parameters.iter().any(|entry| entry.name == path)
+			|| self.buffers.iter().any(|entry| entry.name == path)
+			|| self.state_u32.iter().any(|entry| entry.name == path)
+			|| self.rng_states.iter().any(|entry| entry.name == path)
+			|| self.children.iter().any(|entry| entry.name == path)
+		{
+			return Err(Error::invalid_argument(format!(
+				"module registration name {path:?} is already used"
+			)));
+		}
+		Ok(path)
+	}
+
 	fn validate_new_name(&self, name: String) -> Result<String> {
 		let mut bytes = name.bytes();
 		let first = bytes.next();
@@ -252,6 +550,7 @@ impl ModuleRegistry {
 		if self.parameters.iter().any(|entry| entry.name == name)
 			|| self.buffers.iter().any(|entry| entry.name == name)
 			|| self.state_u32.iter().any(|entry| entry.name == name)
+			|| self.rng_states.iter().any(|entry| entry.name == name)
 			|| self.children.iter().any(|entry| entry.name == name)
 		{
 			return Err(Error::invalid_argument(format!(
@@ -385,6 +684,19 @@ pub trait Module {
 		let mut output = Vec::new();
 		let mut modules = Vec::new();
 		collect_named_state_u32(self.registry(), "", &mut modules, &mut output)?;
+		Ok(output)
+	}
+
+	/// Return all direct and recursive stochastic RNG streams in deterministic
+	/// depth-first order.
+	///
+	/// # Errors
+	///
+	/// Returns `FailedPrecondition` for duplicate child ownership.
+	fn all_named_rng_states(&self) -> Result<Vec<NamedRngState>> {
+		let mut output = Vec::new();
+		let mut modules = Vec::new();
+		collect_named_rng_states(self.registry(), "", &mut modules, &mut output)?;
 		Ok(output)
 	}
 
@@ -546,6 +858,30 @@ fn collect_named_state_u32(
 	}
 	for child in &registry.children {
 		collect_named_state_u32(
+			child.module.registry(),
+			&join_path(prefix, &child.name),
+			modules,
+			output,
+		)?;
+	}
+	Ok(())
+}
+
+fn collect_named_rng_states(
+	registry: &ModuleRegistry,
+	prefix: &str,
+	modules: &mut Vec<*const ModuleRegistry>,
+	output: &mut Vec<NamedRngState>,
+) -> Result<()> {
+	register_tree_node(registry, prefix, modules)?;
+	for entry in &registry.rng_states {
+		output.push(NamedRngState {
+			path: join_path(prefix, &entry.name),
+			state: entry.state.clone(),
+		});
+	}
+	for child in &registry.children {
+		collect_named_rng_states(
 			child.module.registry(),
 			&join_path(prefix, &child.name),
 			modules,

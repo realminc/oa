@@ -79,9 +79,68 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 		replay: &'runtime ReplayBuffer,
 		config: DqnTrainerConfig,
 	) -> Result<Self> {
+		Self::build(runtime, online, target, optimizer, replay, config, 0, true)
+	}
+
+	/// Construct a resumed DQN trainer at `completed_updates` without overwriting
+	/// restored target-network weights.
+	///
+	/// Validates that `online` and `target` have matching schemas and belong to
+	/// `runtime`, ensures target parameters do not require gradients, and sets
+	/// the replay sampling and target-sync cadence to continue from
+	/// `completed_updates`.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `completed_updates > config.updates` or any
+	/// precondition checked by [`DqnTrainer::new`] fails.
+	pub fn new_resumed(
+		runtime: &'runtime Runtime,
+		online: &'runtime dyn Module,
+		target: &'runtime dyn Module,
+		optimizer: &'runtime mut dyn Optimizer,
+		replay: &'runtime ReplayBuffer,
+		config: DqnTrainerConfig,
+		completed_updates: u64,
+	) -> Result<Self> {
+		Self::build(
+			runtime,
+			online,
+			target,
+			optimizer,
+			replay,
+			config,
+			completed_updates,
+			false,
+		)
+	}
+
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "shared constructor keeps online/target/optimizer/replay and resume state explicit"
+	)]
+	fn build(
+		runtime: &'runtime Runtime,
+		online: &'runtime dyn Module,
+		target: &'runtime dyn Module,
+		optimizer: &'runtime mut dyn Optimizer,
+		replay: &'runtime ReplayBuffer,
+		config: DqnTrainerConfig,
+		completed_updates: u64,
+		sync_target_initially: bool,
+	) -> Result<Self> {
 		validate_config(replay, &config)?;
+		if completed_updates > config.updates {
+			return Err(Error::invalid_argument(
+				"DQN completed_updates exceeds configured update budget",
+			));
+		}
 		let observation_elements = observation_elements(&config.observation_shape)?;
-		target::sync_exact(runtime, &[(online, target)], "DQN")?;
+		if sync_target_initially {
+			target::sync_exact(runtime, &[(online, target)], "DQN")?;
+		} else {
+			target::validate_exact_schema(runtime, &[(online, target)], "DQN")?;
+		}
 		let batch_size = u64::try_from(config.batch_size)
 			.map_err(|_| Error::resource_exhausted("DQN batch size exceeds u64"))?;
 		let training = Training::new_eager(
@@ -89,6 +148,7 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 			optimizer,
 			TrainingConfig {
 				total_steps: config.updates,
+				initial_step: completed_updates,
 				batch_size,
 				timer_name: "dqn_update".into(),
 				..TrainingConfig::default()
@@ -102,9 +162,17 @@ impl<'runtime, 'hooks> DqnTrainer<'runtime, 'hooks> {
 			config,
 			observation_elements,
 			training,
-			metrics: DqnTrainerMetrics::default(),
+			metrics: DqnTrainerMetrics {
+				update: completed_updates,
+				..DqnTrainerMetrics::default()
+			},
 			last_mean_abs_td_error: 0.0,
 		})
+	}
+
+	/// Return the cumulative number of completed updates (including any resumed offset).
+	pub fn completed_updates(&self) -> u64 {
+		self.training.snapshot().step_count()
 	}
 
 	/// Register one borrowed metric on the composed training lifecycle.

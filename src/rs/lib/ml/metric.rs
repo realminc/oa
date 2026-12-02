@@ -2,6 +2,7 @@
 
 mod classification;
 mod confusion;
+mod curves;
 mod perplexity;
 mod regression;
 mod topk;
@@ -9,6 +10,7 @@ mod weighted;
 
 pub use classification::AccuracyCount;
 pub use confusion::ConfusionCounts;
+pub use curves::StreamingBinaryCurves;
 pub use perplexity::Perplexity;
 pub use regression::RegressionErrors;
 pub use topk::TopKAccuracy;
@@ -231,6 +233,77 @@ pub fn roc_auc(scores: &Matrix, labels: &Matrix) -> Result<f32> {
 	let negatives = (labels.len() - positives) as f64;
 	let positives = positives as f64;
 	Ok(((rank_sum_positive - positives * (positives + 1.0) / 2.0) / (positives * negatives)) as f32)
+}
+
+/// Exact binary PR-AUC (step-wise average precision) from positive-class `scores`
+/// against binary `labels`.
+///
+/// Scores and labels are read back and sorted descending on the host; tied scores
+/// collapse to one threshold step (`sum((recall_i - recall_{i-1}) * precision_i)`).
+/// This is an evaluation-side exact host metric; for bounded-memory streaming
+/// evaluation over partitioned batches, use [`StreamingBinaryCurves`].
+///
+/// # Errors
+///
+/// Returns an error when `scores` is not F32, shapes disagree, labels are not
+/// `0`/`1`, any score is non-finite, or no positive label is present.
+pub fn pr_auc(scores: &Matrix, labels: &Matrix) -> Result<f32> {
+	if scores.dtype() != DType::F32 {
+		return Err(Error::invalid_argument(format!(
+			"pr_auc requires F32 scores; found {}",
+			scores.dtype().token()
+		)));
+	}
+	let scores = scores.read_f32()?;
+	let labels = labels.read::<u32>()?;
+	if scores.len() != labels.len() {
+		return Err(Error::invalid_argument(format!(
+			"pr_auc has {} scores for {} labels",
+			scores.len(),
+			labels.len()
+		)));
+	}
+	if scores.is_empty()
+		|| scores.iter().any(|score| !score.is_finite())
+		|| labels.iter().any(|label| *label > 1)
+	{
+		return Err(Error::invalid_argument(
+			"pr_auc requires finite scores and a nonempty binary label set",
+		));
+	}
+	let total_positives = labels.iter().filter(|label| **label == 1).count();
+	if total_positives == 0 {
+		return Err(Error::invalid_argument(
+			"pr_auc requires at least one positive label",
+		));
+	}
+	let mut order: Vec<usize> = (0..scores.len()).collect();
+	order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+	let total_pos = total_positives as f64;
+	let mut tp = 0.0_f64;
+	let mut fp = 0.0_f64;
+	let mut prev_recall = 0.0_f64;
+	let mut ap = 0.0_f64;
+	let mut index = 0;
+	while index < order.len() {
+		let mut end = index + 1;
+		while end < order.len() && scores[order[end]] == scores[order[index]] {
+			end += 1;
+		}
+		for &sample in &order[index..end] {
+			if labels[sample] == 1 {
+				tp += 1.0;
+			} else {
+				fp += 1.0;
+			}
+		}
+		let recall = tp / total_pos;
+		let precision = tp / (tp + fp);
+		ap += (recall - prev_recall) * precision;
+		prev_recall = recall;
+		index = end;
+	}
+	Ok(ap as f32)
 }
 
 /// Corpus BLEU over token sequences with a brevity penalty, no smoothing.

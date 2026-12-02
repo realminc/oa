@@ -7,17 +7,22 @@
 //! Rust object of a native wrapper pyclass or box a `Py` adapter that
 //! re-enters Python when a lifecycle hook fires.
 
-use pyo3::{prelude::*, types::PyAnyMethods};
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyAnyMethods};
 
 use crate::{
-	data::PythonDataLoader, error::python_error, matrix::PythonMatrix, runtime::PythonRuntime,
+	data::{PythonDataLoader, PythonPrefetchDataLoader},
+	error::python_error,
+	matrix::PythonMatrix,
+	runtime::PythonRuntime,
 };
 
+use oa::ml::Module as _;
+
 use crate::ml::{
-	autograd::PythonParameter,
 	checkpoint::PythonCheckpointManager,
-	checkpoint_fns::ParamListModule,
-	optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd},
+	checkpoint_fns::{ParamListModule, build_module_bridge, collect_python_rng_states},
+	optim::{PythonAdam, PythonAdamW, PythonGradScaler, PythonMuon, PythonSgd},
+	precision::{PythonCaptureEligibility, PythonEffectivePrecision, PythonPrecisionPolicy},
 };
 
 use super::{
@@ -28,6 +33,10 @@ use super::{
 	},
 	metric::{PythonAccuracyMetric, PythonLossMetric, box_metric},
 	program::PythonExecutionPlanDiagnostics,
+	session::{
+		PythonTrainingSession, parse_parameter_class, parse_value_kind, py_to_training_value,
+		training_value_to_py,
+	},
 };
 
 /// Exact eager or captured training-step lifecycle.
@@ -244,6 +253,138 @@ impl PythonTraining {
 		Ok(())
 	}
 
+	/// Attach one thread-safe live-control `TrainingSession` before training starts.
+	///
+	/// Optional `checkpoint`, `evaluate`, and `rebuild` callables run on the
+	/// training loop thread at explicit safe points.
+	#[pyo3(signature = (session, *, checkpoint=None, evaluate=None, rebuild=None))]
+	pub fn attach_session(
+		&mut self,
+		session: &PythonTrainingSession,
+		checkpoint: Option<Py<PyAny>>,
+		evaluate: Option<Py<PyAny>>,
+		rebuild: Option<Py<PyAny>>,
+	) -> PyResult<()> {
+		let mut handlers = oa::ml::TrainingSessionHandlers::new();
+		if let Some(cb) = checkpoint {
+			handlers = handlers.checkpoint(move || {
+				Python::attach(|py| {
+					cb.bind(py)
+						.call0()
+						.map(|_| ())
+						.map_err(|e| oa::Error::callback(format!("session checkpoint handler raised: {e}")))
+				})
+			});
+		}
+		if let Some(cb) = evaluate {
+			handlers = handlers.evaluate(move || {
+				Python::attach(|py| {
+					cb.bind(py)
+						.call0()
+						.map(|_| ())
+						.map_err(|e| oa::Error::callback(format!("session evaluate handler raised: {e}")))
+				})
+			});
+		}
+		if let Some(cb) = rebuild {
+			handlers = handlers.rebuild(move |command| {
+				Python::attach(|py| {
+					let payload = training_value_to_py(py, &command.value).map_err(|e| {
+						oa::Error::callback(format!("session rebuild value conversion failed: {e}"))
+					})?;
+					cb.bind(py)
+						.call1((payload,))
+						.map(|_| ())
+						.map_err(|e| oa::Error::callback(format!("session rebuild handler raised: {e}")))
+				})
+			});
+		}
+		self
+			.training_mut()?
+			.attach_session(&session.inner, handlers)
+			.map_err(python_error)
+	}
+
+	/// Register an application-owned parameter on the attached control session.
+	///
+	/// `kind` is one of `'empty'`, `'bool'`, `'int'`, `'float'`, or `'str'`.
+	/// `parameter_class` defaults to `'hot'` when `setter` is given and
+	/// `'immutable'` otherwise; valid values are `'hot'`, `'recapture'`,
+	/// `'rebuild'`, and `'immutable'`.
+	#[pyo3(signature = (name, getter, *, setter=None, kind="float", parameter_class=None, minimum=None, maximum=None))]
+	#[allow(clippy::too_many_arguments)]
+	pub fn register_session_parameter(
+		&mut self,
+		name: &str,
+		getter: Py<PyAny>,
+		setter: Option<Py<PyAny>>,
+		kind: &str,
+		parameter_class: Option<&str>,
+		minimum: Option<f64>,
+		maximum: Option<f64>,
+	) -> PyResult<()> {
+		let value_kind = parse_value_kind(kind)?;
+		let cls = match parameter_class {
+			Some(raw) => parse_parameter_class(raw)?,
+			None => {
+				if setter.is_some() {
+					oa::ml::TrainingParameterClass::Hot
+				} else {
+					oa::ml::TrainingParameterClass::Immutable
+				}
+			}
+		};
+		let get = move || {
+			Python::attach(|py| {
+				getter
+					.bind(py)
+					.call0()
+					.and_then(|value| py_to_training_value(&value))
+					.unwrap_or(oa::ml::TrainingValue::Empty)
+			})
+		};
+		let mut desc = match (cls, setter) {
+			(oa::ml::TrainingParameterClass::Immutable, _) => {
+				oa::ml::TrainingParameterDesc::immutable(name, value_kind, get)
+			}
+			(mutable_class, Some(setter_fn)) => {
+				let set = move |value: &oa::ml::TrainingValue| -> oa::Result<()> {
+					Python::attach(|py| {
+						let py_value = training_value_to_py(py, value).map_err(|e| {
+							oa::Error::callback(format!("session parameter value conversion failed: {e}"))
+						})?;
+						setter_fn
+							.bind(py)
+							.call1((py_value,))
+							.map(|_| ())
+							.map_err(|e| oa::Error::callback(format!("session parameter setter raised: {e}")))
+					})
+				};
+				oa::ml::TrainingParameterDesc::mutable(name, mutable_class, value_kind, get, set)
+			}
+			(_, None) => {
+				return Err(PyValueError::new_err(
+					"mutable training session parameter requires a setter",
+				));
+			}
+		};
+		match (minimum, maximum) {
+			(Some(min), Some(max)) => {
+				desc = desc.numeric_range(min, max);
+			}
+			(None, None) => {}
+			_ => {
+				return Err(PyValueError::new_err(
+					"register_session_parameter requires both minimum and maximum when setting numeric_range",
+				));
+			}
+		}
+		self
+			.training_mut()?
+			.register_session_parameter(desc)
+			.map_err(python_error)
+	}
+
 	/// Run one automatic training step: `prepare` returns the step's inputs
 	/// (e.g. a `(input, target)` Matrix pair) and `record` maps them to the
 	/// scalar `Matrix` loss; backward runs inside `record`. Returns `False`
@@ -258,10 +399,37 @@ impl PythonTraining {
 			.map_err(python_error)
 	}
 
+	/// Begin one manual training step, firing lazy train/epoch begin hooks.
+	pub fn begin_step(&mut self) -> PyResult<bool> {
+		self.training_mut()?.begin_step().map_err(python_error)
+	}
+
+	/// Complete one manually authored eager step against an FP32 scalar loss.
+	pub fn complete_step(&mut self, loss: &PythonMatrix) -> PyResult<()> {
+		self
+			.training_mut()?
+			.complete_step(&loss.inner)
+			.map_err(python_error)
+	}
+
+	/// Complete one manually authored eager AMP step under `GradScaler`.
+	/// Returns whether the optimizer update applied (`False` on overflow skip).
+	pub fn complete_step_scaled(
+		&mut self,
+		loss: &PythonMatrix,
+		check: &PythonMatrix,
+		scaler: &mut PythonGradScaler,
+	) -> PyResult<bool> {
+		self
+			.training_mut()?
+			.complete_step_scaled(&loss.inner, &check.inner, &mut scaler.inner)
+			.map_err(python_error)
+	}
+
 	/// Fit supervised batches, optionally tracking accuracy and validating each epoch.
-	/// Use a native DataLoader or a sized sequence of (input, target) pairs.
+	/// Use a native DataLoader, PrefetchDataLoader, or a sized sequence of (input, target) pairs.
 	/// The optional validation callable returns a ValidationResult.
-	#[pyo3(signature = (model, batches, loss, *, epochs=1, categorical_accuracy=false, validation=None, checkpoint=None, resume=None))]
+	#[pyo3(signature = (model, batches, loss, *, epochs=1, categorical_accuracy=false, validation=None, checkpoint=None, resume=None, accumulation_steps=1, precision=None, scaler=None))]
 	#[allow(clippy::too_many_arguments)]
 	pub fn fit(
 		&mut self,
@@ -273,26 +441,46 @@ impl PythonTraining {
 		validation: Option<&Bound<'_, PyAny>>,
 		mut checkpoint: Option<PyRefMut<'_, PythonCheckpointManager>>,
 		resume: Option<&crate::ml::checkpoint::PythonRunState>,
+		accumulation_steps: u64,
+		precision: Option<&PythonPrecisionPolicy>,
+		mut scaler: Option<PyRefMut<'_, PythonGradScaler>>,
 	) -> PyResult<PythonTrainingHistory> {
+		let py = batches.py();
 		let forward = model.getattr("forward")?;
 		if model.hasattr("train")? {
 			model.call_method0("train")?;
 		}
-		let checkpoint_model = if checkpoint.is_some() {
-			let parameters = model.call_method0("all_parameters")?;
-			let parameters = parameters.extract::<Vec<PyRef<'_, PythonParameter>>>()?;
-			Some(
-				ParamListModule::from_params(
-					parameters
-						.iter()
-						.map(|parameter| parameter.inner.clone())
-						.collect(),
+		let needs_bridge = checkpoint.is_some() || scaler.is_some() || accumulation_steps > 1;
+		let module_bridge = if needs_bridge {
+			Some(build_module_bridge(model)?.ok_or_else(|| {
+				pyo3::exceptions::PyTypeError::new_err(
+					"checkpointed, accumulated, or scaled model must be a Module or expose all_parameters()",
 				)
-				.map_err(python_error)?,
+			})?)
+		} else {
+			None
+		};
+		let managed_parameters = if scaler.is_some() || accumulation_steps > 1 {
+			Some(
+				module_bridge
+					.as_ref()
+					.expect("module bridge required for scaled or accumulated fit")
+					.all_parameters()
+					.map_err(python_error)?,
 			)
 		} else {
 			None
 		};
+		if let Some(state) = resume {
+			if let Some(bridge) = module_bridge.as_ref() {
+				oa::ml::restore_rng_states(bridge, &state.inner.rng_states).map_err(python_error)?;
+			} else {
+				let rng_states = collect_python_rng_states(model)?;
+				let bridge = ParamListModule::from_params_and_rng_states(Vec::new(), rng_states)
+					.map_err(python_error)?;
+				oa::ml::restore_rng_states(&bridge, &state.inner.rng_states).map_err(python_error)?;
+			}
+		}
 		let mut evaluate = validation.map(|evaluate| {
 			move || {
 				let result = evaluate.call0().map_err(callback_error)?;
@@ -309,28 +497,59 @@ impl PythonTraining {
 				.map(|evaluate| evaluate as &mut dyn FnMut() -> _),
 			checkpoint: checkpoint
 				.as_mut()
-				.zip(checkpoint_model.as_ref())
+				.zip(module_bridge.as_ref())
 				.map(|(manager, model)| (&mut manager.inner, model as &dyn oa::ml::Module)),
-			resume: resume.map(|state| state.inner),
-			..oa::ml::TrainingFitOptions::new()
+			accumulation_steps,
+			resume: resume.map(|state| state.inner.clone()),
+			precision: precision.map(|policy| policy.inner),
+			scaler: scaler.as_deref_mut().map(|scaler| &mut scaler.inner),
 		};
 		// Keep the Python borrow checked while user-defined model, loss, and
 		// callback code can run. The Rust training owner already has the optimizer.
-		let _borrow = borrow_optimizer_mut(self._optimizer.bind(batches.py()))?;
+		let _borrow = borrow_optimizer_mut(self._optimizer.bind(py))?;
 		let inner = self
 			.inner
 			.take()
 			.ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("training already finished"))?;
 		let mut batch_source = PythonBatches::new(batches)?;
-		inner
-			.fit_supervised_batches(
+		if let Some(state) = resume {
+			match &mut batch_source {
+				PythonBatches::Loader(loader) => {
+					loader
+						.inner
+						.seek(state.inner.epoch, state.inner.loader_cursor)
+						.map_err(python_error)?;
+				}
+				PythonBatches::Prefetch(loader) => {
+					loader
+						.inner
+						.seek(state.inner.epoch, state.inner.loader_cursor)
+						.map_err(python_error)?;
+				}
+				PythonBatches::Sequence(_) => {}
+			}
+		}
+		let result = if let Some(parameters) = managed_parameters.as_deref() {
+			inner.fit_supervised_batches_with_parameters(
 				epochs,
 				batch_source.len()?,
-				|epoch, index| batch_source.get(epoch, index),
+				|epoch, index| batch_source.get(py, epoch, index),
+				|inputs| call_prediction(&forward, inputs),
+				|prediction, target| call_supervised_loss(loss, prediction, target),
+				parameters,
+				options,
+			)
+		} else {
+			inner.fit_supervised_batches(
+				epochs,
+				batch_source.len()?,
+				|epoch, index| batch_source.get(py, epoch, index),
 				|inputs| call_prediction(&forward, inputs),
 				|prediction, target| call_supervised_loss(loss, prediction, target),
 				options,
 			)
+		};
+		result
 			.map(|inner| PythonTrainingHistory { inner })
 			.map_err(python_error)
 	}
@@ -357,6 +576,7 @@ impl PythonTraining {
 		loss: &Bound<'_, PyAny>,
 		categorical_accuracy: bool,
 	) -> PyResult<PythonValidationResult> {
+		let py = batches.py();
 		let forward = |input: &oa::Matrix| call_prediction(predict, input);
 		let objective =
 			|prediction: &oa::Matrix, target: &oa::Matrix| call_supervised_loss(loss, prediction, target);
@@ -368,6 +588,17 @@ impl PythonTraining {
 				objective,
 				categorical_accuracy,
 			)
+		} else if batches.is_instance_of::<PythonPrefetchDataLoader>() {
+			let mut loader = batches
+				.cast::<PythonPrefetchDataLoader>()?
+				.try_borrow_mut()?;
+			loader.inner.reset_epoch(0).map_err(python_error)?;
+			let iter = std::iter::from_fn(|| match loader.next_native_batch(py) {
+				Ok(Some(batch)) => Some(Ok(batch)),
+				Ok(None) => None,
+				Err(error) => Some(Err(error)),
+			});
+			oa::ml::Training::evaluate_predictions(iter, forward, objective, categorical_accuracy)
 		} else {
 			let batches = batches.try_iter()?.map(|item| {
 				item
@@ -447,6 +678,13 @@ impl PythonTraining {
 			.unwrap_or_default()
 	}
 
+	/// Report whole-program capture eligibility for this training run.
+	pub fn capture_eligibility(&self) -> PyResult<PythonCaptureEligibility> {
+		Ok(PythonCaptureEligibility {
+			inner: self.training()?.capture_eligibility(),
+		})
+	}
+
 	/// Consume the trainer and report the terminal snapshot.
 	pub fn finish(&mut self) -> PyResult<PythonTrainingSnapshot> {
 		let inner = self
@@ -475,9 +713,10 @@ impl PythonTraining {
 		epochs: u64,
 		step: impl FnMut(&oa::data::Batch) -> oa::Result<oa::Matrix>,
 	) -> PyResult<PythonTrainingHistory> {
+		let py = batches.py();
 		// Keep the Python borrow checked while user-defined model, loss, and
 		// callback code can run. The Rust training owner already has the optimizer.
-		let _borrow = borrow_optimizer_mut(self._optimizer.bind(batches.py()))?;
+		let _borrow = borrow_optimizer_mut(self._optimizer.bind(py))?;
 		let mut batches = PythonBatches::new(batches)?;
 		let batches_per_epoch = batches.len()?;
 		let inner = self
@@ -488,7 +727,7 @@ impl PythonTraining {
 			.fit_with(
 				epochs,
 				batches_per_epoch,
-				|epoch, index| batches.get(epoch, index),
+				|epoch, index| batches.get(py, epoch, index),
 				step,
 			)
 			.map(|inner| PythonTrainingHistory { inner })
@@ -521,6 +760,7 @@ fn extract_batch(batch: &Bound<'_, PyAny>) -> PyResult<oa::data::Batch> {
 
 enum PythonBatches<'a, 'py> {
 	Loader(PyRefMut<'py, PythonDataLoader>),
+	Prefetch(PyRefMut<'py, PythonPrefetchDataLoader>),
 	Sequence(&'a Bound<'py, PyAny>),
 }
 
@@ -530,6 +770,10 @@ impl<'a, 'py> PythonBatches<'a, 'py> {
 			Ok(Self::Loader(
 				value.cast::<PythonDataLoader>()?.try_borrow_mut()?,
 			))
+		} else if value.is_instance_of::<PythonPrefetchDataLoader>() {
+			Ok(Self::Prefetch(
+				value.cast::<PythonPrefetchDataLoader>()?.try_borrow_mut()?,
+			))
 		} else {
 			Ok(Self::Sequence(value))
 		}
@@ -538,11 +782,12 @@ impl<'a, 'py> PythonBatches<'a, 'py> {
 	fn len(&self) -> PyResult<u64> {
 		match self {
 			Self::Loader(loader) => Ok(loader.inner.num_batches() as u64),
+			Self::Prefetch(loader) => Ok(loader.inner.num_batches() as u64),
 			Self::Sequence(sequence) => Ok(sequence.len()? as u64),
 		}
 	}
 
-	fn get(&mut self, epoch: u64, index: u64) -> oa::Result<oa::data::Batch> {
+	fn get(&mut self, py: Python<'_>, epoch: u64, index: u64) -> oa::Result<oa::data::Batch> {
 		match self {
 			Self::Loader(loader) => {
 				if index == 0 {
@@ -552,6 +797,14 @@ impl<'a, 'py> PythonBatches<'a, 'py> {
 					.inner
 					.next_batch()?
 					.ok_or_else(|| oa::Error::failed_precondition("training loader ran out of batches"))
+			}
+			Self::Prefetch(loader) => {
+				if index == 0 {
+					loader.inner.reset_epoch(epoch)?;
+				}
+				loader.next_native_batch(py)?.ok_or_else(|| {
+					oa::Error::failed_precondition("training prefetch loader ran out of batches")
+				})
 			}
 			Self::Sequence(sequence) => sequence
 				.get_item(index)
@@ -652,6 +905,20 @@ impl PythonTrainingHistory {
 	#[getter]
 	fn snapshot(&self) -> PythonTrainingSnapshot {
 		PythonTrainingSnapshot::from_inner(self.inner.snapshot)
+	}
+
+	#[getter]
+	fn precision(&self) -> PythonEffectivePrecision {
+		PythonEffectivePrecision {
+			inner: self.inner.precision,
+		}
+	}
+
+	#[getter]
+	fn capture_eligibility(&self) -> PythonCaptureEligibility {
+		PythonCaptureEligibility {
+			inner: self.inner.capture_eligibility.clone(),
+		}
 	}
 }
 
@@ -853,6 +1120,21 @@ impl PythonTrainingSnapshot {
 	#[getter]
 	pub fn epoch_mean_loss(&self) -> f64 {
 		self.inner.epoch_mean_loss()
+	}
+
+	#[getter]
+	pub fn attempted_updates(&self) -> u64 {
+		self.inner.attempted_updates()
+	}
+
+	#[getter]
+	pub fn applied_updates(&self) -> u64 {
+		self.inner.applied_updates()
+	}
+
+	#[getter]
+	pub fn skipped_updates(&self) -> u64 {
+		self.inner.skipped_updates()
 	}
 
 	pub fn wall_ms_per_step(&self) -> f64 {

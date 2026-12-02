@@ -1,6 +1,6 @@
 # NOTICE — Third-Party Software and Attributions
 
-OA is licensed under the Business Source License 1.1; see `LICENSE`. Third-party
+OA is licensed under the Apache License, Version 2.0; see `LICENSE`. Third-party
 works retain their own licenses. Listing a project or mark does not imply
 endorsement or affiliation.
 

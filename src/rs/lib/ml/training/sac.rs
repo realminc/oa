@@ -91,13 +91,97 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 		replay: &'runtime ReplayBuffer,
 		config: SacTrainerConfig,
 	) -> Result<Self> {
-		validate_config(replay, &config)?;
-		let observation_elements = shape_elements(&config.observation_shape, "observation")?;
-		target::sync_exact(
+		Self::build(
 			runtime,
-			&[(critic1, target_critic1), (critic2, target_critic2)],
-			"SAC critic",
-		)?;
+			actor,
+			critic1,
+			critic2,
+			target_critic1,
+			target_critic2,
+			actor_optimizer,
+			critic_optimizer,
+			replay,
+			config,
+			0,
+			true,
+		)
+	}
+
+	/// Construct a resumed SAC trainer at `completed_updates` without
+	/// overwriting restored target-critic weights.
+	///
+	/// Validates both target-critic schemas and runtime ownership, ensures
+	/// target parameters do not require gradients, and sets replay/policy seeds
+	/// and target-sync cadence to continue from `completed_updates`.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `completed_updates > config.updates` or any
+	/// precondition checked by [`SacTrainer::new`] fails.
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "the SAC owner contract keeps actor, twin critics, twin targets, optimizers, and resume state explicit"
+	)]
+	pub fn new_resumed(
+		runtime: &'runtime Runtime,
+		actor: &'runtime dyn Module,
+		critic1: &'runtime dyn Module,
+		critic2: &'runtime dyn Module,
+		target_critic1: &'runtime dyn Module,
+		target_critic2: &'runtime dyn Module,
+		actor_optimizer: &'runtime mut dyn Optimizer,
+		critic_optimizer: &'runtime mut dyn Optimizer,
+		replay: &'runtime ReplayBuffer,
+		config: SacTrainerConfig,
+		completed_updates: u64,
+	) -> Result<Self> {
+		Self::build(
+			runtime,
+			actor,
+			critic1,
+			critic2,
+			target_critic1,
+			target_critic2,
+			actor_optimizer,
+			critic_optimizer,
+			replay,
+			config,
+			completed_updates,
+			false,
+		)
+	}
+
+	#[allow(
+		clippy::too_many_arguments,
+		reason = "shared SAC constructor keeps all owners and resume parameters explicit"
+	)]
+	fn build(
+		runtime: &'runtime Runtime,
+		actor: &'runtime dyn Module,
+		critic1: &'runtime dyn Module,
+		critic2: &'runtime dyn Module,
+		target_critic1: &'runtime dyn Module,
+		target_critic2: &'runtime dyn Module,
+		actor_optimizer: &'runtime mut dyn Optimizer,
+		critic_optimizer: &'runtime mut dyn Optimizer,
+		replay: &'runtime ReplayBuffer,
+		config: SacTrainerConfig,
+		completed_updates: u64,
+		sync_targets_initially: bool,
+	) -> Result<Self> {
+		validate_config(replay, &config)?;
+		if completed_updates > config.updates {
+			return Err(Error::invalid_argument(
+				"SAC completed_updates exceeds configured update budget",
+			));
+		}
+		let observation_elements = shape_elements(&config.observation_shape, "observation")?;
+		let pairs = [(critic1, target_critic1), (critic2, target_critic2)];
+		if sync_targets_initially {
+			target::sync_exact(runtime, &pairs, "SAC critic")?;
+		} else {
+			target::validate_exact_schema(runtime, &pairs, "SAC critic")?;
+		}
 		let batch_size = u64::try_from(config.batch_size)
 			.map_err(|_| Error::resource_exhausted("SAC batch size exceeds u64"))?;
 		let critic_training = Training::new_eager(
@@ -105,6 +189,7 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 			critic_optimizer,
 			TrainingConfig {
 				total_steps: config.updates,
+				initial_step: completed_updates,
 				batch_size,
 				timer_name: "sac_critic_update".into(),
 				..TrainingConfig::default()
@@ -115,6 +200,7 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 			actor_optimizer,
 			TrainingConfig {
 				total_steps: config.updates,
+				initial_step: completed_updates,
 				batch_size,
 				timer_name: "sac_actor_update".into(),
 				..TrainingConfig::default()
@@ -134,10 +220,16 @@ impl<'runtime, 'hooks> SacTrainer<'runtime, 'hooks> {
 			critic_training,
 			actor_training,
 			metrics: SacTrainerMetrics {
+				update: completed_updates,
 				temperature,
 				..SacTrainerMetrics::default()
 			},
 		})
+	}
+
+	/// Return the cumulative number of completed update pairs (including any resumed offset).
+	pub fn completed_updates(&self) -> u64 {
+		self.critic_training.snapshot().step_count()
 	}
 
 	/// Complete one critic update followed by one actor update.

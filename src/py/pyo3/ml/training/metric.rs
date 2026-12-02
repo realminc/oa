@@ -248,10 +248,158 @@ impl PythonAccuracyObserver {
 	}
 }
 
+/// Device-reduced inclusive top-k accuracy counter.
+#[pyclass(name = "TopKAccuracy", unsendable)]
+pub(crate) struct PythonTopKAccuracy {
+	inner: oa::ml::metric::TopKAccuracy,
+}
+
+#[pymethods]
+impl PythonTopKAccuracy {
+	#[new]
+	pub fn new(k: usize) -> Self {
+		Self {
+			inner: oa::ml::metric::TopKAccuracy::new(k),
+		}
+	}
+
+	#[getter]
+	pub fn k(&self) -> usize {
+		self.inner.k()
+	}
+
+	pub fn update_device(
+		&mut self,
+		logits: &crate::matrix::PythonMatrix,
+		labels: &crate::matrix::PythonMatrix,
+	) -> PyResult<()> {
+		self
+			.inner
+			.update_device(&logits.inner, &labels.inner)
+			.map_err(python_error)
+	}
+
+	pub fn record_device(
+		&mut self,
+		logits: &crate::matrix::PythonMatrix,
+		labels: &crate::matrix::PythonMatrix,
+	) -> PyResult<()> {
+		self
+			.inner
+			.record_device(&logits.inner, &labels.inner)
+			.map_err(python_error)
+	}
+
+	pub fn resolve(&mut self) -> PyResult<()> {
+		self.inner.resolve().map_err(python_error)
+	}
+
+	pub fn has_pending(&self) -> bool {
+		self.inner.has_pending()
+	}
+
+	pub fn merge(&mut self, other: &mut PythonTopKAccuracy) -> PyResult<()> {
+		self.inner.merge(&mut other.inner).map_err(python_error)
+	}
+
+	pub fn result(&mut self) -> PyResult<f64> {
+		self.inner.result().map_err(python_error)
+	}
+
+	pub fn samples(&self) -> u64 {
+		self.inner.samples()
+	}
+
+	pub fn reset(&mut self) {
+		self.inner.reset();
+	}
+}
+
+/// Mergeable fixed-bin streaming approximation for binary ROC-AUC and PR-AUC.
+#[pyclass(name = "StreamingBinaryCurves", unsendable)]
+pub(crate) struct PythonStreamingBinaryCurves {
+	inner: oa::ml::metric::StreamingBinaryCurves,
+}
+
+#[pymethods]
+impl PythonStreamingBinaryCurves {
+	#[new]
+	#[pyo3(signature = (num_bins = 1024, min_score = 0.0, max_score = 1.0))]
+	pub fn new(num_bins: usize, min_score: f64, max_score: f64) -> PyResult<Self> {
+		oa::ml::metric::StreamingBinaryCurves::with_range(num_bins, min_score, max_score)
+			.map(|inner| Self { inner })
+			.map_err(python_error)
+	}
+
+	#[getter]
+	pub fn num_bins(&self) -> usize {
+		self.inner.num_bins()
+	}
+
+	#[getter]
+	pub fn min_score(&self) -> f64 {
+		self.inner.min_score()
+	}
+
+	#[getter]
+	pub fn max_score(&self) -> f64 {
+		self.inner.max_score()
+	}
+
+	pub fn thresholds(&self) -> Vec<f64> {
+		self.inner.thresholds()
+	}
+
+	pub fn positives(&self) -> u64 {
+		self.inner.positives()
+	}
+
+	pub fn negatives(&self) -> u64 {
+		self.inner.negatives()
+	}
+
+	pub fn samples(&self) -> u64 {
+		self.inner.samples()
+	}
+
+	pub fn update(&mut self, scores: Vec<f32>, labels: Vec<u32>) -> PyResult<()> {
+		self.inner.update(&scores, &labels).map_err(python_error)
+	}
+
+	pub fn update_device(
+		&mut self,
+		scores: &crate::matrix::PythonMatrix,
+		labels: &crate::matrix::PythonMatrix,
+	) -> PyResult<()> {
+		self
+			.inner
+			.update_device(&scores.inner, &labels.inner)
+			.map_err(python_error)
+	}
+
+	pub fn merge(&mut self, other: &PythonStreamingBinaryCurves) -> PyResult<()> {
+		self.inner.merge(&other.inner).map_err(python_error)
+	}
+
+	pub fn roc_auc(&self) -> f64 {
+		self.inner.roc_auc()
+	}
+
+	pub fn pr_auc(&self) -> f64 {
+		self.inner.pr_auc()
+	}
+
+	pub fn reset(&mut self) {
+		self.inner.reset();
+	}
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	module.add_class::<PythonLossAggregation>()?;
 	module.add_class::<PythonLossMetric>()?;
 	module.add_class::<PythonAccuracyMetric>()?;
 	module.add_class::<PythonAccuracyObserver>()?;
+	module.add_class::<PythonTopKAccuracy>()?;
+	module.add_class::<PythonStreamingBinaryCurves>()?;
 	Ok(())
 }

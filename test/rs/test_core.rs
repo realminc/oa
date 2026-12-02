@@ -36,6 +36,8 @@ mod memory;
 mod perf_stat;
 #[path = "core/test_time.rs"]
 mod time;
+#[path = "core/test_transform.rs"]
+mod transform;
 #[path = "core/test_validation.rs"]
 mod validation;
 #[path = "core/test_vlm.rs"]

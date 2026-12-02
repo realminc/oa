@@ -37,6 +37,9 @@
 // @operation neg
 	autograd::record_scale(input, &output, -1.0)?;
 
+// @operation pow
+	autograd::record_pow(input, &output, scalar)?;
+
 // @operation reciprocal
 	autograd::record_reciprocal(input, &output)?;
 

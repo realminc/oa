@@ -109,6 +109,29 @@ impl<'runtime> CheckpointManager<'runtime> {
 		self.best_metric
 	}
 
+	/// Restore historical best-metric selection state from an exact-resume
+	/// checkpoint companion.
+	///
+	/// Rejects NaN and an infinite sentinel whose sign disagrees with
+	/// `config.lower_is_better`.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `best_metric` is NaN or carries the opposite
+	/// infinity sentinel for this manager's improvement direction.
+	pub fn restore_best_metric(&mut self, best_metric: f64) -> Result<()> {
+		if best_metric.is_nan()
+			|| (self.config.lower_is_better && best_metric == f64::NEG_INFINITY)
+			|| (!self.config.lower_is_better && best_metric == f64::INFINITY)
+		{
+			return Err(Error::invalid_argument(
+				"restored checkpoint best metric is invalid for improvement direction",
+			));
+		}
+		self.best_metric = best_metric;
+		Ok(())
+	}
+
 	/// Return the configured metric name.
 	pub fn metric_name(&self) -> &str {
 		&self.config.metric_name

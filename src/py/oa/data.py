@@ -7,6 +7,7 @@ from ._native import (
 	MatrixDataset,
 	OhlcvDataset,
 	OhlcvWindows,
+	PrefetchDataLoader,
 	UnixTimeUnit,
 	shuffle,
 )
@@ -18,6 +19,7 @@ __all__ = [
 	"MatrixDataset",
 	"OhlcvDataset",
 	"OhlcvWindows",
+	"PrefetchDataLoader",
 	"UnixTimeUnit",
 	"shuffle",
 ]

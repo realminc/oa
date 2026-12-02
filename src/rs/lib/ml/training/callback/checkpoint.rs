@@ -5,12 +5,14 @@
 use std::time::Instant;
 
 use crate::{
-	Result,
-	ml::{CheckpointManager, Module},
+	Error, Result,
+	ml::{CheckpointCriteriaState, CheckpointManager, Module, RunState},
 };
 
-use super::super::{TrainingCallback, TrainingCallbackContext, TrainingControl};
+use super::super::{TrainingCallback, TrainingCallbackContext, TrainingControl, TrainingSnapshot};
 use super::{ValidationMetric, write_stdout};
+
+type RunStateProvider<'owner> = Box<dyn FnMut(TrainingSnapshot) -> Result<RunState> + 'owner>;
 
 /// Epoch, interval, best-model, and restore-best checkpoint policy.
 pub struct CheckpointCallback<'owner, 'runtime> {
@@ -19,6 +21,7 @@ pub struct CheckpointCallback<'owner, 'runtime> {
 	save_every: u64,
 	validation_metric: Option<ValidationMetric>,
 	committed_monitor: Option<(String, String)>,
+	run_state_provider: Option<RunStateProvider<'owner>>,
 	restore_best: bool,
 	verbose: bool,
 	have_best: bool,
@@ -35,6 +38,7 @@ impl<'owner, 'runtime> CheckpointCallback<'owner, 'runtime> {
 			save_every: 0,
 			validation_metric: None,
 			committed_monitor: None,
+			run_state_provider: None,
 			restore_best: true,
 			verbose: true,
 			have_best: false,
@@ -65,6 +69,19 @@ impl<'owner, 'runtime> CheckpointCallback<'owner, 'runtime> {
 		self.committed_monitor = Some((split.into(), name.into()));
 	}
 
+	/// Supply a `.runstate` provider committed atomically beside every
+	/// mid-epoch and epoch-boundary incremental checkpoint.
+	///
+	/// When the returned [`RunState`] leaves `checkpoint` as `None`, the
+	/// callback populates it with the post-comparison [`CheckpointCriteriaState`]
+	/// before writing the companion file.
+	pub fn set_run_state_provider(
+		&mut self,
+		provider: impl FnMut(TrainingSnapshot) -> Result<RunState> + 'owner,
+	) {
+		self.run_state_provider = Some(Box::new(provider));
+	}
+
 	/// Enable or disable restoring the best epoch at training end.
 	pub fn set_restore_best(&mut self, restore: bool) {
 		self.restore_best = restore;
@@ -78,6 +95,52 @@ impl<'owner, 'runtime> CheckpointCallback<'owner, 'runtime> {
 	/// Return the one-based best epoch observed by this callback.
 	pub const fn best_epoch(&self) -> u64 {
 		self.best_epoch
+	}
+
+	/// Capture best-metric and best-epoch criteria for `.runstate` persistence.
+	pub const fn capture_state(&self) -> CheckpointCriteriaState {
+		CheckpointCriteriaState {
+			best_metric: self.manager.best_metric(),
+			best_epoch: if self.have_best {
+				Some(self.best_epoch)
+			} else {
+				None
+			},
+		}
+	}
+
+	/// Restore best-metric and best-epoch criteria from a `.runstate` companion.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `best_epoch` is `Some(0)`, `best_epoch` is set
+	/// alongside a non-finite `best_metric`, or `best_metric` disagrees with
+	/// the manager's improvement direction.
+	pub fn restore_state(&mut self, state: CheckpointCriteriaState) -> Result<()> {
+		if let Some(best_epoch) = state.best_epoch {
+			if best_epoch == 0 {
+				return Err(Error::invalid_argument(
+					"restored checkpoint best epoch must be one-based",
+				));
+			}
+			if !state.best_metric.is_finite() {
+				return Err(Error::invalid_argument(
+					"restored checkpoint best epoch requires a finite best metric",
+				));
+			}
+		}
+		self.manager.restore_best_metric(state.best_metric)?;
+		match state.best_epoch {
+			Some(best_epoch) => {
+				self.have_best = true;
+				self.best_epoch = best_epoch;
+			}
+			None => {
+				self.have_best = false;
+				self.best_epoch = 0;
+			}
+		}
+		Ok(())
 	}
 
 	fn metric(&self, context: &TrainingCallbackContext<'_>) -> f64 {
@@ -121,13 +184,25 @@ impl TrainingCallback for CheckpointCallback<'_, '_> {
 				snapshot.step_count()
 			))?;
 		}
+		let criteria = self.capture_state();
+		let run_state = match self.run_state_provider.as_mut() {
+			Some(provider) => {
+				let mut state = provider(snapshot)?;
+				if state.checkpoint.is_none() {
+					state.checkpoint = Some(criteria);
+				}
+				Some(state)
+			}
+			None => None,
+		};
 		let start = Instant::now();
-		let result = self.manager.save_incremental(
+		let result = self.manager.save_incremental_with_run_state(
 			self.model,
 			context.checkpoint_optimizer()?,
 			snapshot.step_count(),
 			metric,
 			Some("loss"),
+			run_state.as_ref(),
 		);
 		context.exclude_wall_time(start.elapsed());
 		result?;
@@ -160,14 +235,43 @@ impl TrainingCallback for CheckpointCallback<'_, '_> {
 			write_stdout(&message)?;
 		}
 		self.last_epoch = snapshot.epoch();
+		let next_criteria = if improved {
+			CheckpointCriteriaState {
+				best_metric: metric,
+				best_epoch: Some(snapshot.epoch().max(1)),
+			}
+		} else {
+			self.capture_state()
+		};
+		let run_state = match self.run_state_provider.as_mut() {
+			Some(provider) => {
+				let mut state = provider(snapshot)?;
+				if state.checkpoint.is_none() {
+					state.checkpoint = Some(next_criteria);
+				}
+				Some(state)
+			}
+			None => None,
+		};
 		let start = Instant::now();
-		let result = self.manager.maybe_save(
-			self.model,
-			context.checkpoint_optimizer()?,
-			snapshot.step_count(),
-			metric,
-			true,
-		);
+		let result = if let Some(run_state) = run_state.as_ref() {
+			self.manager.maybe_save_with_run_state(
+				self.model,
+				context.checkpoint_optimizer()?,
+				snapshot.step_count(),
+				metric,
+				true,
+				run_state,
+			)
+		} else {
+			self.manager.maybe_save(
+				self.model,
+				context.checkpoint_optimizer()?,
+				snapshot.step_count(),
+				metric,
+				true,
+			)
+		};
 		context.exclude_wall_time(start.elapsed());
 		if result? {
 			self.have_best = true;
@@ -195,14 +299,44 @@ impl TrainingCallback for CheckpointCallback<'_, '_> {
 		if !self.restore_best {
 			if !snapshot.is_epoch_boundary() {
 				let metric = self.metric(context);
+				let improved = self.manager.is_better(metric);
+				let next_criteria = if improved {
+					CheckpointCriteriaState {
+						best_metric: metric,
+						best_epoch: Some(snapshot.epoch().max(1)),
+					}
+				} else {
+					self.capture_state()
+				};
+				let run_state = match self.run_state_provider.as_mut() {
+					Some(provider) => {
+						let mut state = provider(snapshot)?;
+						if state.checkpoint.is_none() {
+							state.checkpoint = Some(next_criteria);
+						}
+						Some(state)
+					}
+					None => None,
+				};
 				let start = Instant::now();
-				let result = self.manager.maybe_save(
-					self.model,
-					context.checkpoint_optimizer()?,
-					snapshot.step_count(),
-					metric,
-					true,
-				);
+				let result = if let Some(run_state) = run_state.as_ref() {
+					self.manager.maybe_save_with_run_state(
+						self.model,
+						context.checkpoint_optimizer()?,
+						snapshot.step_count(),
+						metric,
+						true,
+						run_state,
+					)
+				} else {
+					self.manager.maybe_save(
+						self.model,
+						context.checkpoint_optimizer()?,
+						snapshot.step_count(),
+						metric,
+						true,
+					)
+				};
 				context.exclude_wall_time(start.elapsed());
 				result?;
 			}

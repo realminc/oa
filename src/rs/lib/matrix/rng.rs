@@ -544,6 +544,53 @@ pub fn sample_logits(
 /// Returns an error unless `input` is FP32, `probability` is finite and in
 /// `[0, 1)`, or runtime allocation/recording fails.
 pub fn dropout(input: &Matrix, probability: f32, seed: u64) -> Result<Matrix> {
+	dropout_impl(input, probability, seed, None)
+}
+
+pub(crate) fn dropout_streamed(
+	input: &Matrix,
+	probability: f32,
+	seed: u64,
+	rng: &crate::ml::NamedRngState,
+) -> Result<Matrix> {
+	if input.dtype() != DType::F32 {
+		return Err(Error::invalid_argument(
+			"oa::FnMatrix::dropout requires an F32 input",
+		));
+	}
+	if !probability.is_finite() || !(0.0..1.0).contains(&probability) {
+		return Err(Error::invalid_argument(
+			"oa::FnMatrix::dropout probability must be finite and in [0, 1)",
+		));
+	}
+	if probability == 0.0 {
+		return Ok(input.clone());
+	}
+	if let Some(generation) = input.runtime().capture_generation() {
+		let (slot_index, forward_state, backward_state) =
+			rng.captured_slot(input.runtime(), generation)?;
+		let anchor_seed = if seed != 0 {
+			seed.wrapping_add(slot_index as u64)
+		} else {
+			0
+		};
+		return dropout_impl(
+			input,
+			probability,
+			anchor_seed,
+			Some((forward_state, backward_state)),
+		);
+	}
+	let draw = rng.next_eager_draw()?;
+	dropout_impl(input, probability, seed.wrapping_add(draw), None)
+}
+
+fn dropout_impl(
+	input: &Matrix,
+	probability: f32,
+	seed: u64,
+	captured_pair: Option<(Matrix, Matrix)>,
+) -> Result<Matrix> {
 	if input.dtype() != DType::F32 {
 		return Err(Error::invalid_argument(
 			"oa::FnMatrix::dropout requires an F32 input",
@@ -572,6 +619,7 @@ pub fn dropout(input: &Matrix, probability: f32, seed: u64) -> Result<Matrix> {
 		DType::F32,
 	)?;
 
+	let mut backward_replay_state = None;
 	if element_count != 0 {
 		let payload = [
 			PushConstant::U32(element_count),
@@ -593,7 +641,13 @@ pub fn dropout(input: &Matrix, probability: f32, seed: u64) -> Result<Matrix> {
 		let inputs = [input];
 		let outputs = [&output];
 		if runtime.capture_active() {
-			let state = Matrix::new_from_slice_handle(runtime, vec![1], &[0_u32])?;
+			let state = match captured_pair {
+				Some((forward_state, backward_state)) => {
+					backward_replay_state = Some(backward_state);
+					forward_state
+				}
+				None => Matrix::new_from_slice_handle(runtime, vec![1], &[0_u32])?,
+			};
 			let buffers = [
 				BufferBinding::read(input.storage()),
 				BufferBinding::write(output.storage()),
@@ -638,11 +692,22 @@ pub fn dropout(input: &Matrix, probability: f32, seed: u64) -> Result<Matrix> {
 		}
 	}
 
-	autograd::record_dropout(input, &output, probability, seed)?;
+	autograd::record_dropout(
+		input,
+		&output,
+		probability,
+		seed,
+		backward_replay_state.as_ref(),
+	)?;
 	Ok(output)
 }
 
-pub(crate) fn dropout_backward(gradient: &Matrix, probability: f32, seed: u64) -> Result<Matrix> {
+pub(crate) fn dropout_backward(
+	gradient: &Matrix,
+	probability: f32,
+	seed: u64,
+	replay_state: Option<&Matrix>,
+) -> Result<Matrix> {
 	let contract = crate::core::operation::matrix::DROPOUT_BACKWARD;
 	let eager_kernel = KernelId::MatrixDropoutBackwardF32;
 	let replay_kernel = KernelId::MatrixDropoutBackwardReplayF32;
@@ -679,7 +744,10 @@ pub(crate) fn dropout_backward(gradient: &Matrix, probability: f32, seed: u64) -
 	let inputs = [gradient];
 	let outputs = [&output];
 	if runtime.capture_active() {
-		let state = Matrix::new_from_slice_handle(runtime, vec![1], &[0_u32])?;
+		let state = match replay_state {
+			Some(state) => state.clone(),
+			None => Matrix::new_from_slice_handle(runtime, vec![1], &[0_u32])?,
+		};
 		let buffers = [
 			BufferBinding::read(gradient.storage()),
 			BufferBinding::write(output.storage()),

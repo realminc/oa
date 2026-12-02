@@ -2,6 +2,51 @@ use pyo3::prelude::*;
 
 use crate::{error::python_error, matrix::PythonMatrix, runtime::PythonRuntime};
 
+// ── LossReduction ─────────────────────────────────────────────────────────────
+
+/// Reduction mode for composable loss options (`Unreduced`, `Sum`, `Mean`).
+#[pyclass(name = "LossReduction", eq, eq_int)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PythonLossReduction {
+	Unreduced = 0,
+	Sum = 1,
+	Mean = 2,
+}
+
+impl From<PythonLossReduction> for oa::ml::loss::LossReduction {
+	fn from(value: PythonLossReduction) -> Self {
+		match value {
+			PythonLossReduction::Unreduced => oa::ml::loss::LossReduction::None,
+			PythonLossReduction::Sum => oa::ml::loss::LossReduction::Sum,
+			PythonLossReduction::Mean => oa::ml::loss::LossReduction::Mean,
+		}
+	}
+}
+
+fn extract_loss_reduction(
+	value: Option<&Bound<'_, PyAny>>,
+) -> PyResult<oa::ml::loss::LossReduction> {
+	let Some(value) = value else {
+		return Ok(oa::ml::loss::LossReduction::Mean);
+	};
+	if let Ok(mode) = value.extract::<PythonLossReduction>() {
+		return Ok(mode.into());
+	}
+	if let Ok(text) = value.extract::<String>() {
+		return match text.as_str() {
+			"none" | "unreduced" => Ok(oa::ml::loss::LossReduction::None),
+			"sum" => Ok(oa::ml::loss::LossReduction::Sum),
+			"mean" => Ok(oa::ml::loss::LossReduction::Mean),
+			other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+				"unknown loss reduction {other:?}; expected 'none', 'sum', 'mean', or LossReduction"
+			))),
+		};
+	}
+	Err(pyo3::exceptions::PyTypeError::new_err(
+		"reduction must be 'none', 'sum', 'mean', or a LossReduction enum value",
+	))
+}
+
 // ── FlowMatchBatch ────────────────────────────────────────────────────────────
 
 /// Interpolated state and constant path velocity from one linear-match step.
@@ -65,11 +110,159 @@ binary_matrix!(ml_loss_smooth_l1, oa::ml::loss::smooth_l1);
 binary_matrix!(ml_loss_mse, oa::ml::loss::mse);
 binary_matrix!(ml_loss_l1, oa::ml::loss::l1);
 binary_matrix!(ml_loss_bce, oa::ml::loss::bce);
+binary_matrix!(ml_loss_bce_with_logits, oa::ml::loss::bce_with_logits);
 binary_matrix!(ml_loss_cross_entropy, oa::ml::loss::cross_entropy);
 binary_matrix!(ml_loss_kl_div, oa::ml::loss::kl_div);
 binary_matrix!(ml_loss_nll, oa::ml::loss::nll);
 binary_matrix!(ml_loss_poisson_nll, oa::ml::loss::poisson_nll);
 binary_matrix!(ml_loss_soft_margin, oa::ml::loss::soft_margin);
+
+#[pyfunction]
+#[pyo3(signature = (per_item, sample_weight=None, reduction=None))]
+pub(crate) fn ml_loss_reduce(
+	per_item: &PythonMatrix,
+	sample_weight: Option<&PythonMatrix>,
+	reduction: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PythonMatrix> {
+	let reduction = extract_loss_reduction(reduction)?;
+	oa::ml::loss::reduce_loss(&per_item.inner, sample_weight.map(|w| &w.inner), reduction)
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (prediction, target, sample_weight=None, reduction=None))]
+pub(crate) fn ml_loss_mse_with_options(
+	prediction: &PythonMatrix,
+	target: &PythonMatrix,
+	sample_weight: Option<&PythonMatrix>,
+	reduction: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PythonMatrix> {
+	let reduction = extract_loss_reduction(reduction)?;
+	oa::ml::loss::mse_with_options(
+		&prediction.inner,
+		&target.inner,
+		sample_weight.map(|w| &w.inner),
+		reduction,
+	)
+	.map(PythonMatrix::wrap)
+	.map_err(python_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (prediction, target, sample_weight=None, reduction=None))]
+pub(crate) fn ml_loss_l1_with_options(
+	prediction: &PythonMatrix,
+	target: &PythonMatrix,
+	sample_weight: Option<&PythonMatrix>,
+	reduction: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PythonMatrix> {
+	let reduction = extract_loss_reduction(reduction)?;
+	oa::ml::loss::l1_with_options(
+		&prediction.inner,
+		&target.inner,
+		sample_weight.map(|w| &w.inner),
+		reduction,
+	)
+	.map(PythonMatrix::wrap)
+	.map_err(python_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (prediction, target, beta=1.0, sample_weight=None, reduction=None))]
+pub(crate) fn ml_loss_smooth_l1_with_options(
+	prediction: &PythonMatrix,
+	target: &PythonMatrix,
+	beta: f32,
+	sample_weight: Option<&PythonMatrix>,
+	reduction: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PythonMatrix> {
+	let reduction = extract_loss_reduction(reduction)?;
+	oa::ml::loss::smooth_l1_with_options(
+		&prediction.inner,
+		&target.inner,
+		beta,
+		sample_weight.map(|w| &w.inner),
+		reduction,
+	)
+	.map(PythonMatrix::wrap)
+	.map_err(python_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (prediction, target, sample_weight=None, reduction=None))]
+pub(crate) fn ml_loss_bce_with_options(
+	prediction: &PythonMatrix,
+	target: &PythonMatrix,
+	sample_weight: Option<&PythonMatrix>,
+	reduction: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PythonMatrix> {
+	let reduction = extract_loss_reduction(reduction)?;
+	oa::ml::loss::bce_with_options(
+		&prediction.inner,
+		&target.inner,
+		sample_weight.map(|w| &w.inner),
+		reduction,
+	)
+	.map(PythonMatrix::wrap)
+	.map_err(python_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (logits, target, sample_weight=None, pos_weight=None, reduction=None))]
+pub(crate) fn ml_loss_bce_with_logits_with_options(
+	logits: &PythonMatrix,
+	target: &PythonMatrix,
+	sample_weight: Option<&PythonMatrix>,
+	pos_weight: Option<&PythonMatrix>,
+	reduction: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PythonMatrix> {
+	let reduction = extract_loss_reduction(reduction)?;
+	oa::ml::loss::bce_with_logits_with_options(
+		&logits.inner,
+		&target.inner,
+		sample_weight.map(|w| &w.inner),
+		pos_weight.map(|w| &w.inner),
+		reduction,
+	)
+	.map(PythonMatrix::wrap)
+	.map_err(python_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (logits, targets, class_weight=None, sample_weight=None, ignore_index=None, reduction=None))]
+pub(crate) fn ml_loss_cross_entropy_with_options(
+	logits: &PythonMatrix,
+	targets: &PythonMatrix,
+	class_weight: Option<&PythonMatrix>,
+	sample_weight: Option<&PythonMatrix>,
+	ignore_index: Option<i32>,
+	reduction: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PythonMatrix> {
+	let reduction = extract_loss_reduction(reduction)?;
+	oa::ml::loss::cross_entropy_with_options(
+		&logits.inner,
+		&targets.inner,
+		class_weight.map(|w| &w.inner),
+		sample_weight.map(|w| &w.inner),
+		ignore_index,
+		reduction,
+	)
+	.map(PythonMatrix::wrap)
+	.map_err(python_error)
+}
+
+#[pyfunction]
+#[pyo3(signature = (terms, normalize=false))]
+pub(crate) fn ml_loss_combine_losses(
+	terms: Vec<(PyRef<'_, PythonMatrix>, f32)>,
+	normalize: bool,
+) -> PyResult<PythonMatrix> {
+	let refs: Vec<(&oa::Matrix, f32)> = terms.iter().map(|(m, w)| (&m.inner, *w)).collect();
+	oa::ml::loss::combine_losses(&refs, normalize)
+		.map(PythonMatrix::wrap)
+		.map_err(python_error)
+}
 
 #[pyfunction]
 pub(crate) fn ml_loss_gaussian_nll(
@@ -219,6 +412,16 @@ pub(crate) fn ml_metric_accuracy(logits: &PythonMatrix, labels: &PythonMatrix) -
 }
 
 #[pyfunction]
+pub(crate) fn ml_metric_roc_auc(scores: &PythonMatrix, labels: &PythonMatrix) -> PyResult<f32> {
+	oa::ml::metric::roc_auc(&scores.inner, &labels.inner).map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_metric_pr_auc(scores: &PythonMatrix, labels: &PythonMatrix) -> PyResult<f32> {
+	oa::ml::metric::pr_auc(&scores.inner, &labels.inner).map_err(python_error)
+}
+
+#[pyfunction]
 pub(crate) fn ml_byte_encode(
 	bytes: Vec<u8>,
 	runtime: Option<&PythonRuntime>,
@@ -306,6 +509,7 @@ pub(crate) fn ml_flow_masked_mse(
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+	module.add_class::<PythonLossReduction>()?;
 	module.add_class::<PythonFlowMatchBatch>()?;
 	macro_rules! add_functions {
 		($($function:ident),+ $(,)?) => { $(module.add_function(wrap_pyfunction!($function, module)?)?;)+ };
@@ -323,11 +527,20 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 		ml_swiglu,
 		ml_silu_mul,
 		ml_detach,
+		ml_loss_reduce,
 		ml_loss_smooth_l1,
+		ml_loss_smooth_l1_with_options,
 		ml_loss_mse,
+		ml_loss_mse_with_options,
 		ml_loss_l1,
+		ml_loss_l1_with_options,
 		ml_loss_bce,
+		ml_loss_bce_with_options,
+		ml_loss_bce_with_logits,
+		ml_loss_bce_with_logits_with_options,
 		ml_loss_cross_entropy,
+		ml_loss_cross_entropy_with_options,
+		ml_loss_combine_losses,
 		ml_loss_kl_div,
 		ml_loss_nll,
 		ml_loss_poisson_nll,
@@ -343,6 +556,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 		ml_training_accumulate,
 		ml_metric_scalar_loss,
 		ml_metric_accuracy,
+		ml_metric_roc_auc,
+		ml_metric_pr_auc,
 		ml_byte_encode,
 		ml_byte_encode_batched,
 		ml_byte_encode_text,

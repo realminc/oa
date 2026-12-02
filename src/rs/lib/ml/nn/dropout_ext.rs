@@ -3,19 +3,20 @@
 
 use crate::{Error, Matrix, Result, matrix};
 
-use super::super::{Module, ModuleRegistry};
+use super::super::{Module, ModuleRegistry, NamedRngState};
 
 /// Generate a broadcastable keep mask at channel granularity.
 ///
-/// `matrix::dropout` applies the keep mask scaled by `1/(1-p)`; multiplying
-/// the input by that scaled mask is the inverted-dropout contract. The mask
-/// is generated on a ones matrix at `[N, C]` granularity, then reshaped to
-/// broadcast over the trailing spatial axes.
+/// `matrix::dropout_streamed` applies the keep mask scaled by `1/(1-p)`;
+/// multiplying the input by that scaled mask is the inverted-dropout contract.
+/// The mask is generated on a ones matrix at `[N, C]` granularity, then
+/// reshaped to broadcast over the trailing spatial axes.
 fn channel_mask(
 	input: &Matrix,
 	spatial_rank: usize,
 	probability: f32,
 	seed: u64,
+	rng: &NamedRngState,
 ) -> Result<Matrix> {
 	let shape = input.shape();
 	let mask_shape = shape[..2].to_vec();
@@ -24,7 +25,7 @@ fn channel_mask(
 		mask_shape.clone(),
 		&vec![1.0_f32; mask_shape.iter().product()],
 	)?;
-	let mask = matrix::dropout(&ones, probability, seed)?;
+	let mask = matrix::dropout_streamed(&ones, probability, seed, rng)?;
 	mask.reshape(
 		[shape[0], shape[1]]
 			.into_iter()
@@ -50,7 +51,7 @@ macro_rules! channel_dropout {
 		pub struct $name {
 			probability: f32,
 			seed: u64,
-			draw: core::cell::Cell<u64>,
+			draw: NamedRngState,
 			registry: ModuleRegistry,
 		}
 
@@ -75,11 +76,13 @@ macro_rules! channel_dropout {
 						"dropout probability must be finite and in [0, 1)",
 					));
 				}
+				let mut registry = ModuleRegistry::new();
+				let draw = registry.register_rng_state("draw", 0)?;
 				Ok(Self {
 					probability,
 					seed,
-					draw: core::cell::Cell::new(0),
-					registry: ModuleRegistry::new(),
+					draw,
+					registry,
 				})
 			}
 
@@ -100,16 +103,7 @@ macro_rules! channel_dropout {
 					return Ok(input.clone());
 				}
 				validate_spatial(stringify!($name), input, $spatial)?;
-				// Per-forward streaming: fresh mask positions each training
-				// step, reproducible across runs from the construction seed.
-				let draw = self.draw.get();
-				self.draw.set(draw + 1);
-				let mask = channel_mask(
-					input,
-					$spatial,
-					self.probability,
-					self.seed.wrapping_add(draw),
-				)?;
+				let mask = channel_mask(input, $spatial, self.probability, self.seed, &self.draw)?;
 				matrix::mul(input, &mask)
 			}
 		}
@@ -163,15 +157,21 @@ fn alpha_dropout_apply(input: &Matrix, raw_mask: &Matrix, probability: f32) -> R
 	)
 }
 
-/// Recover the raw `{0, 1}` keep mask from `matrix::dropout`'s scaled mask.
-fn raw_mask(keep_shape: &[usize], input: &Matrix, probability: f32, seed: u64) -> Result<Matrix> {
+/// Recover the raw `{0, 1}` keep mask from `matrix::dropout_streamed`'s scaled mask.
+fn raw_mask(
+	keep_shape: &[usize],
+	input: &Matrix,
+	probability: f32,
+	seed: u64,
+	rng: &NamedRngState,
+) -> Result<Matrix> {
 	let ones = Matrix::new_from_slice_handle(
 		input.runtime(),
 		keep_shape.to_vec(),
 		&vec![1.0_f32; keep_shape.iter().product()],
 	)?;
 	matrix::scale(
-		&matrix::dropout(&ones, probability, seed)?,
+		&matrix::dropout_streamed(&ones, probability, seed, rng)?,
 		1.0 - probability,
 	)
 }
@@ -183,7 +183,7 @@ fn raw_mask(keep_shape: &[usize], input: &Matrix, probability: f32, seed: u64) -
 pub struct AlphaDropout {
 	probability: f32,
 	seed: u64,
-	draw: core::cell::Cell<u64>,
+	draw: NamedRngState,
 	registry: ModuleRegistry,
 }
 
@@ -208,11 +208,13 @@ impl AlphaDropout {
 				"alpha dropout probability must be finite and in [0, 1)",
 			));
 		}
+		let mut registry = ModuleRegistry::new();
+		let draw = registry.register_rng_state("draw", 0)?;
 		Ok(Self {
 			probability,
 			seed,
-			draw: core::cell::Cell::new(0),
-			registry: ModuleRegistry::new(),
+			draw,
+			registry,
 		})
 	}
 
@@ -231,13 +233,12 @@ impl AlphaDropout {
 		if !self.is_training() || self.probability == 0.0 {
 			return Ok(input.clone());
 		}
-		let draw = self.draw.get();
-		self.draw.set(draw + 1);
 		let mask = raw_mask(
 			input.shape(),
 			input,
 			self.probability,
-			self.seed.wrapping_add(draw),
+			self.seed,
+			&self.draw,
 		)?;
 		alpha_dropout_apply(input, &mask, self.probability)
 	}
@@ -260,7 +261,7 @@ impl Module for AlphaDropout {
 pub struct FeatureAlphaDropout {
 	probability: f32,
 	seed: u64,
-	draw: core::cell::Cell<u64>,
+	draw: NamedRngState,
 	registry: ModuleRegistry,
 }
 
@@ -285,11 +286,13 @@ impl FeatureAlphaDropout {
 				"feature alpha dropout probability must be finite and in [0, 1)",
 			));
 		}
+		let mut registry = ModuleRegistry::new();
+		let draw = registry.register_rng_state("draw", 0)?;
 		Ok(Self {
 			probability,
 			seed,
-			draw: core::cell::Cell::new(0),
-			registry: ModuleRegistry::new(),
+			draw,
+			registry,
 		})
 	}
 
@@ -314,15 +317,7 @@ impl FeatureAlphaDropout {
 				"FeatureAlphaDropout requires an input of rank at least two",
 			));
 		}
-		let draw = self.draw.get();
-		self.draw.set(draw + 1);
-		let mask = raw_mask(
-			&shape[..2],
-			input,
-			self.probability,
-			self.seed.wrapping_add(draw),
-		)?
-		.reshape(
+		let mask = raw_mask(&shape[..2], input, self.probability, self.seed, &self.draw)?.reshape(
 			[shape[0], shape[1]]
 				.into_iter()
 				.chain(vec![1; shape.len() - 2])

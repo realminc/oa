@@ -1,5 +1,12 @@
 //! Preallocated device-resident off-policy replay storage.
 
+use std::{
+	ffi::OsString,
+	fs,
+	io::Write,
+	path::{Path, PathBuf},
+};
+
 use crate::runtime::ComputeDispatch;
 use crate::runtime::SemanticDispatch;
 use crate::runtime::{BufferBinding, KernelId, PushConstant};
@@ -294,6 +301,523 @@ impl ReplayBuffer {
 	pub const fn config(&self) -> &ReplayConfig {
 		&self.config
 	}
+
+	/// Capture the complete active replay contents, size, and circular write
+	/// cursor into a host-owned snapshot.
+	///
+	/// This is an explicit host-observation boundary: pending GPU appends on
+	/// the owning runtime are flushed before reading the active `0..len()`
+	/// slots.
+	///
+	/// # Errors
+	///
+	/// Returns an error when any storage readback fails or element counts
+	/// overflow host indexing.
+	pub fn capture_state(&self) -> Result<ReplayBufferState> {
+		let size = self.size.get();
+		let cursor = self.cursor.get();
+		let obs_count = size
+			.checked_mul(self.observation_elements as usize)
+			.ok_or_else(|| {
+				Error::resource_exhausted("replay capture observation size overflows usize")
+			})?;
+		let act_count = size
+			.checked_mul(self.action_elements as usize)
+			.ok_or_else(|| Error::resource_exhausted("replay capture action size overflows usize"))?;
+		if size == 0 {
+			return Ok(ReplayBufferState {
+				config: self.config.clone(),
+				size: 0,
+				cursor: 0,
+				observation: Vec::new(),
+				action_bytes: Vec::new(),
+				next_observation: Vec::new(),
+				reward: Vec::new(),
+				terminated: Vec::new(),
+				truncated: Vec::new(),
+			});
+		}
+		let mut observation = self.storage.observation().read_f32()?;
+		observation.truncate(obs_count);
+		let action_bytes = match self.config.action_dtype {
+			DType::F32 => {
+				let values = self.storage.action().read_f32()?;
+				let mut bytes = Vec::with_capacity(act_count * 4);
+				for &value in &values[..act_count] {
+					bytes.extend_from_slice(&value.to_le_bytes());
+				}
+				bytes
+			}
+			DType::I32 => {
+				let values = self.storage.action().read::<i32>()?;
+				let mut bytes = Vec::with_capacity(act_count * 4);
+				for &value in &values[..act_count] {
+					bytes.extend_from_slice(&value.to_le_bytes());
+				}
+				bytes
+			}
+			other => {
+				return Err(Error::invalid_argument(format!(
+					"unsupported replay action dtype {}",
+					other.token()
+				)));
+			}
+		};
+		let mut next_observation = self.storage.next_observation().read_f32()?;
+		next_observation.truncate(obs_count);
+		let mut reward = self.storage.reward().read_f32()?;
+		reward.truncate(size);
+		let mut terminated = self.storage.terminated().read::<u8>()?;
+		terminated.truncate(size);
+		let mut truncated = self.storage.truncated().read::<u8>()?;
+		truncated.truncate(size);
+		Ok(ReplayBufferState {
+			config: self.config.clone(),
+			size,
+			cursor,
+			observation,
+			action_bytes,
+			next_observation,
+			reward,
+			terminated,
+			truncated,
+		})
+	}
+
+	/// Restore a captured replay snapshot into this buffer fail-closed.
+	///
+	/// Validates schema equality, circular-cursor invariants, and payload
+	/// lengths before uploading active transitions into physical slots `0..len`
+	/// and flushing the owning runtime.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `state` has a mismatched configuration or malformed
+	/// fields, or if device upload or synchronization fails.
+	pub fn restore_state(&self, state: &ReplayBufferState) -> Result<()> {
+		state.validate()?;
+		if state.config != self.config {
+			return Err(Error::invalid_argument(
+				"replay snapshot configuration does not match destination ReplayBuffer",
+			));
+		}
+		if state.size == 0 {
+			self.size.set(0);
+			self.cursor.set(0);
+			return Ok(());
+		}
+		let runtime = self.storage.observation().runtime();
+		let obs_shape = prefixed_shape(state.size, &self.config.observation_shape);
+		let act_shape = prefixed_shape(state.size, &self.config.action_shape);
+		let vec_shape = vec![state.size];
+		let observation =
+			Matrix::new_from_slice_handle(runtime, obs_shape.clone(), &state.observation)?;
+		let action = match self.config.action_dtype {
+			DType::F32 => {
+				let values: Vec<f32> = state
+					.action_bytes
+					.as_chunks::<4>()
+					.0
+					.iter()
+					.copied()
+					.map(f32::from_le_bytes)
+					.collect();
+				Matrix::new_from_slice_handle(runtime, act_shape, &values)?
+			}
+			DType::I32 => {
+				let values: Vec<i32> = state
+					.action_bytes
+					.as_chunks::<4>()
+					.0
+					.iter()
+					.copied()
+					.map(i32::from_le_bytes)
+					.collect();
+				Matrix::new_from_slice_handle(runtime, act_shape, &values)?
+			}
+			other => {
+				return Err(Error::invalid_argument(format!(
+					"unsupported replay action dtype {}",
+					other.token()
+				)));
+			}
+		};
+		let next_observation =
+			Matrix::new_from_slice_handle(runtime, obs_shape, &state.next_observation)?;
+		let reward = Matrix::new_from_slice_handle(runtime, vec_shape.clone(), &state.reward)?;
+		let terminated = Matrix::new_from_slice_handle(runtime, vec_shape.clone(), &state.terminated)?;
+		let truncated = Matrix::new_from_slice_handle(runtime, vec_shape, &state.truncated)?;
+		let transition = ReplayTransition::new(
+			observation,
+			action,
+			next_observation,
+			reward,
+			terminated,
+			truncated,
+		);
+		append_dispatch(
+			&transition,
+			&self.storage,
+			&self.config,
+			0,
+			self.observation_elements,
+			self.action_elements,
+		)?;
+		runtime.checkpoint(false)?.wait()?;
+		self.size.set(state.size);
+		self.cursor.set(state.cursor);
+		Ok(())
+	}
+
+	/// Atomically persist the active replay contents, size, and cursor to `path`.
+	///
+	/// # Errors
+	///
+	/// Returns an error when readback, encoding, temporary write, flush, or
+	/// rename fails.
+	pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+		self.capture_state()?.save(path)
+	}
+
+	/// Load a persisted replay file from `path` into this buffer fail-closed.
+	///
+	/// # Errors
+	///
+	/// Returns [`crate::ErrorKind::CheckpointCorrupt`] for malformed, truncated,
+	/// or checksum-invalid files, or another error on schema mismatch or device
+	/// restore failure.
+	pub fn load_into(&self, path: impl AsRef<Path>) -> Result<()> {
+		let state = ReplayBufferState::load(path)?;
+		self.restore_state(&state)
+	}
+}
+
+/// Host-owned snapshot of a [`ReplayBuffer`], including exact circular cursor
+/// position and active transition payloads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayBufferState {
+	config: ReplayConfig,
+	size: usize,
+	cursor: usize,
+	observation: Vec<f32>,
+	action_bytes: Vec<u8>,
+	next_observation: Vec<f32>,
+	reward: Vec<f32>,
+	terminated: Vec<u8>,
+	truncated: Vec<u8>,
+}
+
+const REPLAY_MAGIC: &[u8; 4] = b"OARP";
+const REPLAY_VERSION: u32 = 1;
+const REPLAY_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const REPLAY_FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+impl ReplayBufferState {
+	/// Return the replay schema recorded in this snapshot.
+	pub const fn config(&self) -> &ReplayConfig {
+		&self.config
+	}
+
+	/// Return the number of active transitions in this snapshot.
+	pub const fn len(&self) -> usize {
+		self.size
+	}
+
+	/// Return whether no transition is stored in this snapshot.
+	pub const fn is_empty(&self) -> bool {
+		self.size == 0
+	}
+
+	/// Return the circular physical write cursor recorded in this snapshot.
+	pub const fn cursor(&self) -> usize {
+		self.cursor
+	}
+
+	/// Serialize this snapshot into a self-describing, checksum-protected
+	/// binary payload.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the snapshot fails internal invariant validation.
+	pub fn encode(&self) -> Result<Vec<u8>> {
+		self.validate()?;
+		let mut bytes = Vec::new();
+		bytes.extend_from_slice(REPLAY_MAGIC);
+		bytes.extend_from_slice(&REPLAY_VERSION.to_le_bytes());
+		bytes.extend_from_slice(&(self.config.capacity as u64).to_le_bytes());
+		bytes.extend_from_slice(&(self.size as u64).to_le_bytes());
+		bytes.extend_from_slice(&(self.cursor as u64).to_le_bytes());
+		let dtype_tag: u8 = match self.config.action_dtype {
+			DType::F32 => 0,
+			DType::I32 => 1,
+			_ => {
+				return Err(Error::invalid_argument(
+					"replay snapshot only supports F32 or I32 actions",
+				));
+			}
+		};
+		bytes.push(dtype_tag);
+		bytes.extend_from_slice(&(self.config.observation_shape.len() as u32).to_le_bytes());
+		for &extent in &self.config.observation_shape {
+			bytes.extend_from_slice(&(extent as u64).to_le_bytes());
+		}
+		bytes.extend_from_slice(&(self.config.action_shape.len() as u32).to_le_bytes());
+		for &extent in &self.config.action_shape {
+			bytes.extend_from_slice(&(extent as u64).to_le_bytes());
+		}
+		for &value in &self.observation {
+			bytes.extend_from_slice(&value.to_le_bytes());
+		}
+		bytes.extend_from_slice(&self.action_bytes);
+		for &value in &self.next_observation {
+			bytes.extend_from_slice(&value.to_le_bytes());
+		}
+		for &value in &self.reward {
+			bytes.extend_from_slice(&value.to_le_bytes());
+		}
+		bytes.extend_from_slice(&self.terminated);
+		bytes.extend_from_slice(&self.truncated);
+		let checksum = replay_fnv64(&bytes);
+		bytes.extend_from_slice(&checksum.to_le_bytes());
+		Ok(bytes)
+	}
+
+	/// Decode and integrity-check a binary replay snapshot.
+	///
+	/// # Errors
+	///
+	/// Returns [`crate::ErrorKind::CheckpointCorrupt`] for bad magic, unknown
+	/// version, checksum mismatch, truncation, trailing bytes, or invariant
+	/// violations.
+	pub fn decode(bytes: &[u8]) -> Result<Self> {
+		if bytes.len() < 8 {
+			return Err(Error::checkpoint_corrupt("replay snapshot is truncated"));
+		}
+		let (body, tail) = bytes.split_at(bytes.len() - 8);
+		let expected_checksum = u64::from_le_bytes(tail.try_into().expect("8-byte tail"));
+		if replay_fnv64(body) != expected_checksum {
+			return Err(Error::checkpoint_corrupt(
+				"replay snapshot checksum verification failed",
+			));
+		}
+		let mut cursor_pos = 0_usize;
+		let magic = take_slice(body, &mut cursor_pos, 4)?;
+		if magic != REPLAY_MAGIC {
+			return Err(Error::checkpoint_corrupt(
+				"replay snapshot has invalid magic",
+			));
+		}
+		let version = take_u32(body, &mut cursor_pos)?;
+		if version != REPLAY_VERSION {
+			return Err(Error::checkpoint_corrupt(format!(
+				"unsupported replay snapshot version {version}"
+			)));
+		}
+		let capacity = usize::try_from(take_u64(body, &mut cursor_pos)?)
+			.map_err(|_| Error::checkpoint_corrupt("replay capacity exceeds usize"))?;
+		let size = usize::try_from(take_u64(body, &mut cursor_pos)?)
+			.map_err(|_| Error::checkpoint_corrupt("replay size exceeds usize"))?;
+		let write_cursor = usize::try_from(take_u64(body, &mut cursor_pos)?)
+			.map_err(|_| Error::checkpoint_corrupt("replay cursor exceeds usize"))?;
+		let dtype_tag = take_slice(body, &mut cursor_pos, 1)?[0];
+		let action_dtype = match dtype_tag {
+			0 => DType::F32,
+			1 => DType::I32,
+			_ => {
+				return Err(Error::checkpoint_corrupt(format!(
+					"unknown replay action dtype tag {dtype_tag}"
+				)));
+			}
+		};
+		let obs_rank = take_u32(body, &mut cursor_pos)? as usize;
+		if obs_rank == 0 || obs_rank > 7 {
+			return Err(Error::checkpoint_corrupt(
+				"replay observation rank out of range",
+			));
+		}
+		let mut observation_shape = Vec::with_capacity(obs_rank);
+		for _ in 0..obs_rank {
+			let extent = usize::try_from(take_u64(body, &mut cursor_pos)?)
+				.map_err(|_| Error::checkpoint_corrupt("replay observation extent exceeds usize"))?;
+			observation_shape.push(extent);
+		}
+		let act_rank = take_u32(body, &mut cursor_pos)? as usize;
+		if act_rank > 7 {
+			return Err(Error::checkpoint_corrupt("replay action rank out of range"));
+		}
+		let mut action_shape = Vec::with_capacity(act_rank);
+		for _ in 0..act_rank {
+			let extent = usize::try_from(take_u64(body, &mut cursor_pos)?)
+				.map_err(|_| Error::checkpoint_corrupt("replay action extent exceeds usize"))?;
+			action_shape.push(extent);
+		}
+		let config = ReplayConfig {
+			capacity,
+			observation_shape,
+			action_shape,
+			action_dtype,
+		};
+		let obs_elems = field_elements(&config.observation_shape, false)
+			.map_err(|_| Error::checkpoint_corrupt("invalid replay observation shape"))?;
+		let act_elems = field_elements(&config.action_shape, true)
+			.map_err(|_| Error::checkpoint_corrupt("invalid replay action shape"))?;
+		let obs_count = size
+			.checked_mul(obs_elems)
+			.ok_or_else(|| Error::checkpoint_corrupt("replay observation count overflow"))?;
+		let act_byte_count = size
+			.checked_mul(act_elems)
+			.and_then(|count| count.checked_mul(4))
+			.ok_or_else(|| Error::checkpoint_corrupt("replay action byte count overflow"))?;
+		let obs_bytes = obs_count
+			.checked_mul(4)
+			.ok_or_else(|| Error::checkpoint_corrupt("replay observation byte count overflow"))?;
+		let reward_bytes = size
+			.checked_mul(4)
+			.ok_or_else(|| Error::checkpoint_corrupt("replay reward byte count overflow"))?;
+		let observation = decode_f32_slice(take_slice(body, &mut cursor_pos, obs_bytes)?);
+		let action_bytes = take_slice(body, &mut cursor_pos, act_byte_count)?.to_vec();
+		let next_observation = decode_f32_slice(take_slice(body, &mut cursor_pos, obs_bytes)?);
+		let reward = decode_f32_slice(take_slice(body, &mut cursor_pos, reward_bytes)?);
+		let terminated = take_slice(body, &mut cursor_pos, size)?.to_vec();
+		let truncated = take_slice(body, &mut cursor_pos, size)?.to_vec();
+		if cursor_pos != body.len() {
+			return Err(Error::checkpoint_corrupt(
+				"replay snapshot has trailing bytes",
+			));
+		}
+		let state = Self {
+			config,
+			size,
+			cursor: write_cursor,
+			observation,
+			action_bytes,
+			next_observation,
+			reward,
+			terminated,
+			truncated,
+		};
+		state
+			.validate()
+			.map_err(|error| Error::checkpoint_corrupt(error.message()))?;
+		Ok(state)
+	}
+
+	/// Atomically write this replay snapshot to `path` (temp file + fsync + rename).
+	///
+	/// # Errors
+	///
+	/// Returns an error if encoding, file creation, writing, flushing, or rename fails.
+	pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+		let path = path.as_ref();
+		let bytes = self.encode()?;
+		let mut tmp_os = OsString::from(path.as_os_str());
+		tmp_os.push(".tmp");
+		let temporary = PathBuf::from(tmp_os);
+		{
+			let mut file = fs::File::create(&temporary)
+				.map_err(|error| Error::io("create replay temporary", error))?;
+			file
+				.write_all(&bytes)
+				.map_err(|error| Error::io("write replay temporary", error))?;
+			file
+				.sync_all()
+				.map_err(|error| Error::io("flush replay temporary", error))?;
+		}
+		fs::rename(&temporary, path).map_err(|error| Error::io("commit replay snapshot", error))
+	}
+
+	/// Read and integrity-check a persisted replay snapshot from `path`.
+	///
+	/// # Errors
+	///
+	/// Returns an I/O error if `path` cannot be read, or
+	/// [`crate::ErrorKind::CheckpointCorrupt`] if the file fails validation.
+	pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+		let path = path.as_ref();
+		let bytes = fs::read(path).map_err(|error| Error::io("read replay snapshot", error))?;
+		Self::decode(&bytes)
+	}
+
+	fn validate(&self) -> Result<()> {
+		if self.config.capacity == 0 || !matches!(self.config.action_dtype, DType::F32 | DType::I32) {
+			return Err(Error::invalid_argument(
+				"replay snapshot requires positive capacity and F32 or I32 actions",
+			));
+		}
+		let obs_elems = field_elements(&self.config.observation_shape, false)?;
+		let act_elems = field_elements(&self.config.action_shape, true)?;
+		if self.size > self.config.capacity || self.cursor >= self.config.capacity {
+			return Err(Error::invalid_argument(
+				"replay snapshot size or cursor exceeds configured capacity",
+			));
+		}
+		if self.size < self.config.capacity && self.cursor != self.size {
+			return Err(Error::invalid_argument(
+				"unwrapped replay snapshot cursor must equal size",
+			));
+		}
+		let expected_obs = self
+			.size
+			.checked_mul(obs_elems)
+			.ok_or_else(|| Error::resource_exhausted("replay snapshot observation count overflow"))?;
+		let expected_act_bytes = self
+			.size
+			.checked_mul(act_elems)
+			.and_then(|count| count.checked_mul(4))
+			.ok_or_else(|| Error::resource_exhausted("replay snapshot action byte count overflow"))?;
+		if self.observation.len() != expected_obs
+			|| self.next_observation.len() != expected_obs
+			|| self.action_bytes.len() != expected_act_bytes
+			|| self.reward.len() != self.size
+			|| self.terminated.len() != self.size
+			|| self.truncated.len() != self.size
+		{
+			return Err(Error::invalid_argument(
+				"replay snapshot payload lengths do not match schema and size",
+			));
+		}
+		Ok(())
+	}
+}
+
+fn replay_fnv64(bytes: &[u8]) -> u64 {
+	bytes.iter().fold(REPLAY_FNV_OFFSET, |hash, byte| {
+		(hash ^ u64::from(*byte)).wrapping_mul(REPLAY_FNV_PRIME)
+	})
+}
+
+fn take_slice<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
+	let end = pos
+		.checked_add(len)
+		.ok_or_else(|| Error::checkpoint_corrupt("replay snapshot offset overflow"))?;
+	if end > bytes.len() {
+		return Err(Error::checkpoint_corrupt("replay snapshot is truncated"));
+	}
+	let slice = &bytes[*pos..end];
+	*pos = end;
+	Ok(slice)
+}
+
+fn take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+	let slice = take_slice(bytes, pos, 4)?;
+	Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn take_u64(bytes: &[u8], pos: &mut usize) -> Result<u64> {
+	let slice = take_slice(bytes, pos, 8)?;
+	Ok(u64::from_le_bytes([
+		slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+	]))
+}
+
+fn decode_f32_slice(bytes: &[u8]) -> Vec<f32> {
+	bytes
+		.as_chunks::<4>()
+		.0
+		.iter()
+		.copied()
+		.map(f32::from_le_bytes)
+		.collect()
 }
 
 // ---------------------------------------------------------------------------

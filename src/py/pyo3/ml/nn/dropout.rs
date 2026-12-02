@@ -40,6 +40,11 @@ impl PythonDropout {
 		self.inner.is_training()
 	}
 
+	#[getter]
+	pub fn is_training(&self) -> bool {
+		self.inner.is_training()
+	}
+
 	pub fn train(&self) {
 		self.inner.train(true);
 	}

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.20.0
+
+- Relicense OA (`oarust` and `oapython`) from Business Source License 1.1 to
+  Apache-2.0.
+- Add runtime- and fit-scoped precision control via `PrecisionScope`
+  (`PrecisionPolicy::enter(runtime)`), fail-closed FP16 `GradScaler`
+  management in Rust and Python fits, and `CaptureEligibility` reporting.
+- Persist per-module Dropout RNG streams, callback/early-stop criteria,
+  scheduler state, and `GradScaler` state in `.runstate` v2; qualify grouped,
+  tied-weight, AMP, and off-policy DQN/SAC exact resume in Rust and Python.
+- Complete single-device Python ML facade parity (`PrefetchDataLoader`,
+  `TrainingSession` attachment, `Module`/`ScopedEval`, optimizer parameter
+  groups, composable loss options, `GradScaler`, `PrecisionScope`, and
+  `CaptureEligibility`).
+- Add device top-k metrics, streaming ROC-AUC / PR-AUC, update clocks,
+  bus-fed CSV/summary sinks, and in-graph compiled PPO `approx_kl` and
+  `clip_fraction` diagnostics.
+- Fix quaternion sign extraction in `quat_from_rotation_rows` with transform
+  unit tests and update Realm landing and developer documentation links.
+
 ## 0.19.0
 
 - Add managed Rust and Python training with weighted evaluation, metric

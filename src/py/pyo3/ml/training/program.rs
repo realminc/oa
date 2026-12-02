@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 
 use crate::{error::python_error, matrix::PythonMatrix, runtime::PythonRuntime};
 
-use crate::ml::optim::PythonAdamW;
+use crate::ml::optim::{PythonAdamW, PythonGradScaler};
 
 // ── TrainingCompilationStage ───────────────────────────────────────────────────
 
@@ -166,7 +166,8 @@ impl PythonTrainingCompilationStageRecord {
 
 /// Fixed-shape forward, backward, and AdamW program captured for Vulkan replay.
 ///
-/// Capture is triggered via `TrainingProgram.capture(runtime, optimizer, step_fn)`.
+/// Capture is triggered via `TrainingProgram.capture(optimizer, step_fn, runtime=None)`
+/// or `TrainingProgram.capture_scaled(optimizer, scaler, step_fn, runtime=None)`.
 /// `step_fn` must be a Python callable that builds and returns a scalar `Matrix`
 /// loss and records its backward pass itself, typically with
 /// `oa.ml.GradientTape` and `tape.backward(loss)`. The optimizer must be `AdamW`.
@@ -189,6 +190,7 @@ impl PythonTrainingProgram {
 	/// update after it returns; a loss-only callable fails the gradient
 	/// precondition. The optimizer must be `AdamW`.
 	#[staticmethod]
+	#[pyo3(signature = (optimizer, step_fn, runtime=None))]
 	pub fn capture(
 		py: Python<'_>,
 		optimizer: &mut PythonAdamW,
@@ -214,6 +216,53 @@ impl PythonTrainingProgram {
 		Ok(Self { inner })
 	}
 
+	/// Capture one complete scaled forward/backward/AdamW step under a `GradScaler`.
+	///
+	/// `step_fn(scaler)` receives the prepared `GradScaler` handle, scales the
+	/// loss with `scaler.scale_loss(loss)` before `tape.backward(scaled)`, and
+	/// returns the unscaled scalar `Matrix` loss. Unscaling, the finite gate,
+	/// device-side scale adaptation, and the gated AdamW update are captured
+	/// inside the same program with zero per-step host readbacks.
+	#[staticmethod]
+	#[pyo3(signature = (optimizer, scaler, step_fn, runtime=None))]
+	pub fn capture_scaled(
+		py: Python<'_>,
+		optimizer: &mut PythonAdamW,
+		scaler: &mut PythonGradScaler,
+		step_fn: Py<PyAny>,
+		runtime: Option<&PythonRuntime>,
+	) -> PyResult<Self> {
+		let runtime = PythonRuntime::resolve(runtime)?;
+		let runtime_ref: &oa::Runtime = &runtime;
+		let inner = oa::ml::TrainingProgram::capture_scaled(
+			runtime_ref,
+			&mut optimizer.inner,
+			&mut scaler.inner,
+			|prepared_scaler| {
+				Python::attach(|py2| {
+					let py_scaler = Py::new(
+						py2,
+						PythonGradScaler {
+							inner: prepared_scaler.clone(),
+						},
+					)
+					.map_err(|e| oa::Error::callback(format!("failed to wrap GradScaler: {e}")))?;
+					let result = step_fn
+						.bind(py2)
+						.call1((py_scaler,))
+						.map_err(|e| oa::Error::callback(format!("step_fn raised: {e}")))?;
+					let matrix = result
+						.extract::<PyRef<PythonMatrix>>()
+						.map_err(|e| oa::Error::callback(format!("step_fn must return a Matrix loss: {e}")))?;
+					Ok(matrix.inner.clone())
+				})
+			},
+		)
+		.map_err(python_error)?;
+		let _ = py;
+		Ok(Self { inner })
+	}
+
 	/// Upload a new host batch of `f32` values into a captured input slot.
 	pub fn upload_input_f32(&mut self, captured: &PythonMatrix, values: Vec<f32>) -> PyResult<()> {
 		self
@@ -231,6 +280,7 @@ impl PythonTrainingProgram {
 	}
 
 	/// Submit one replay without waiting. Returns an `Event`.
+	#[pyo3(signature = (optimizer, runtime=None))]
 	pub fn replay(
 		&mut self,
 		optimizer: &mut PythonAdamW,
@@ -245,6 +295,7 @@ impl PythonTrainingProgram {
 	}
 
 	/// Submit one timed replay without waiting. Returns an `Event`.
+	#[pyo3(signature = (optimizer, runtime=None))]
 	pub fn replay_timed(
 		&mut self,
 		optimizer: &mut PythonAdamW,
@@ -259,6 +310,7 @@ impl PythonTrainingProgram {
 	}
 
 	/// Submit one replay, wait for completion, and return the scalar loss.
+	#[pyo3(signature = (optimizer, runtime=None))]
 	pub fn replay_and_wait(
 		&mut self,
 		optimizer: &mut PythonAdamW,
@@ -272,6 +324,7 @@ impl PythonTrainingProgram {
 	}
 
 	/// Submit one timed replay, wait, and return `(loss, device_secs)`.
+	#[pyo3(signature = (optimizer, runtime=None))]
 	pub fn replay_timed_and_wait(
 		&mut self,
 		optimizer: &mut PythonAdamW,

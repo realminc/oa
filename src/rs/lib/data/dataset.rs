@@ -1103,6 +1103,7 @@ pub struct PrefetchDataLoader {
 	receiver: Option<mpsc::Receiver<Result<HostBatch>>>,
 	worker: Option<JoinHandle<()>>,
 	epoch: u64,
+	current_batch: i64,
 }
 
 impl PrefetchDataLoader {
@@ -1134,8 +1135,9 @@ impl PrefetchDataLoader {
 			receiver: None,
 			worker: None,
 			epoch: 0,
+			current_batch: 0,
 		};
-		loader.spawn_epoch(0)?;
+		loader.spawn_epoch_from(0, 0)?;
 		Ok(loader)
 	}
 
@@ -1153,7 +1155,10 @@ impl PrefetchDataLoader {
 			return Ok(None);
 		};
 		match receiver.recv() {
-			Ok(Ok(batch)) => Ok(Some(batch)),
+			Ok(Ok(batch)) => {
+				self.current_batch += 1;
+				Ok(Some(batch))
+			}
 			Ok(Err(error)) => {
 				self.receiver = None;
 				Err(error)
@@ -1186,7 +1191,7 @@ impl PrefetchDataLoader {
 	///
 	/// Returns the index-building errors described by [`Self::new`].
 	pub fn reset_epoch(&mut self, epoch: u64) -> Result<()> {
-		self.spawn_epoch(epoch)
+		self.spawn_epoch_from(epoch, 0)
 	}
 
 	/// Number of batches in the current epoch.
@@ -1196,19 +1201,47 @@ impl PrefetchDataLoader {
 		n / b + i64::from(!self.config.drop_last && n % b != 0)
 	}
 
-	fn spawn_epoch(&mut self, epoch: u64) -> Result<()> {
+	/// Index of the next batch that will be returned.
+	pub fn current_batch(&self) -> i64 {
+		self.current_batch
+	}
+
+	/// Restore a recorded loader position (`epoch`, `cursor`), matching
+	/// [`DataLoader::seek`].
+	///
+	/// # Errors
+	///
+	/// Returns index-building errors or an invalid-argument error when
+	/// `cursor` is outside `0..=num_batches()`. A failed seek leaves the
+	/// existing worker and cursor unchanged.
+	pub fn seek(&mut self, epoch: u64, cursor: i64) -> Result<()> {
+		self.spawn_epoch_from(epoch, cursor)
+	}
+
+	fn spawn_epoch_from(&mut self, epoch: u64, cursor: i64) -> Result<()> {
 		let mut indices = make_indices_host(self.dataset.len())?;
 		if self.config.shuffle {
 			shuffle(&mut indices, self.config.seed.wrapping_add(epoch))?;
+		}
+		let n = indices.len() as i64;
+		let b = i64::from(self.config.batch_size);
+		let num_batches = n / b + i64::from(!self.config.drop_last && n % b != 0);
+		if cursor < 0 || cursor > num_batches {
+			return Err(Error::invalid_argument(
+				"prefetch data loader seek cursor outside the epoch",
+			));
 		}
 		let (sender, receiver) = mpsc::sync_channel(self.prefetch_batches);
 		let dataset = Arc::clone(&self.dataset);
 		let batch_size = usize::try_from(self.config.batch_size)
 			.map_err(|_| Error::invalid_argument("batch size must fit usize"))?;
+		let start_index = (cursor as usize)
+			.checked_mul(batch_size)
+			.ok_or_else(|| Error::invalid_argument("prefetch data loader seek offset overflow"))?;
 		let drop_last = self.config.drop_last;
 		self.receiver = Some(receiver);
 		self.worker = Some(std::thread::spawn(move || {
-			let mut start = 0_usize;
+			let mut start = start_index;
 			while start < indices.len() {
 				let count = batch_size.min(indices.len() - start);
 				if drop_last && count < batch_size {
@@ -1227,6 +1260,7 @@ impl PrefetchDataLoader {
 			}
 		}));
 		self.epoch = epoch;
+		self.current_batch = cursor;
 		Ok(())
 	}
 }

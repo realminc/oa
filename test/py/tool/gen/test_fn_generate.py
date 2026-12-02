@@ -307,6 +307,7 @@ class MlSchemaTests(unittest.TestCase):
 				"conv_3d_transpose_parameter_backward",
 				"ctc",
 				"ctc_backward",
+				"topk_accuracy_count",
 			],
 		)
 		covered = {

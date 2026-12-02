@@ -24,25 +24,35 @@ mod validation;
 mod weights;
 
 pub use autograd::GradientTape;
-pub use checkpoint::run_state::{RunState, load_run_state, save_run_state};
-pub use checkpoint::{CheckpointManager, load_checkpoint, load_checkpoint_on, save_checkpoint};
+pub use checkpoint::run_state::{
+	CheckpointCriteriaState, EarlyStoppingState, RngStreamPosition, RunState, capture_rng_states,
+	load_run_state, restore_rng_states, save_run_state,
+};
+pub use checkpoint::{
+	CheckpointManager, load_checkpoint, load_checkpoint_on, load_weights, load_weights_on,
+	save_checkpoint, save_weights,
+};
 pub use checkpoint::{
 	DenseArtifactTensor, ModuleArtifact, ModuleArtifactMetadata, save_dense_artifact,
 	save_module_artifact,
 };
 pub use matrix::{QuantMatrix, Quantization, UpsampleMode};
 pub use mcp_training::{McpTraining, McpTrainingConfig};
-pub use module::{Module, ModuleRegistry, NamedBuffer, NamedParameter, NamedStateU32, ScopedEval};
+pub use module::{
+	Module, ModuleRegistry, NamedBuffer, NamedParameter, NamedRngState, NamedStateU32, ScopedEval,
+};
 pub use onnx::OnnxGraph;
 pub use optim::{Adam, AdamW, CheckpointOptimizer, Muon, NoOpOptimizer, Optimizer, Sgd};
 pub use parameter::Parameter;
-pub use precision::{EffectivePrecision, PrecisionPolicy, StoragePrecision};
+pub use precision::{EffectivePrecision, PrecisionPolicy, PrecisionScope, StoragePrecision};
 pub use rl::environment::{
 	CompiledEnvironment, EnvironmentSpace, EnvironmentSpaceKind, EnvironmentSpec,
 	EnvironmentTransition,
 };
 pub use rl::policy::{ContinuousPolicyResult, PolicyResult};
-pub use rl::replay::{ReplayBatch, ReplayBuffer, ReplayConfig, ReplayTransition};
+pub use rl::replay::{
+	ReplayBatch, ReplayBuffer, ReplayBufferState, ReplayConfig, ReplayTransition,
+};
 pub use rl::rollout::{RolloutBatch, RolloutBuffer, RolloutConfig, RolloutTransition};
 pub use rl::{
 	ActorCritic, ActorCriticOutput, CategoricalActorCritic, RolloutCollector, RolloutCollectorMetrics,
@@ -50,10 +60,10 @@ pub use rl::{
 pub use rl::{advantage, environment, evaluation, policy, replay, rollout};
 pub use tokenizer::{BpeMerge, BpeTokenizer};
 pub use training::{
-	AccuracyMetric, AccuracyObserver, CheckpointCallback, CommittedMetric, CompiledCollectionOptions,
-	CompiledRollout, CosineScheduler, CosineWarmRestartsScheduler, CsvLoggerCallback, CyclicMode,
-	CyclicScheduler, DqnTrainer, DqnTrainerConfig, DqnTrainerMetrics, EarlyStopMode,
-	EarlyStoppingCallback, EvaluationReport, ExponentialScheduler, GpuTimingStats,
+	AccuracyMetric, AccuracyObserver, CaptureEligibility, CheckpointCallback, CommittedMetric,
+	CompiledCollectionOptions, CompiledRollout, CosineScheduler, CosineWarmRestartsScheduler,
+	CsvLoggerCallback, CyclicMode, CyclicScheduler, DqnTrainer, DqnTrainerConfig, DqnTrainerMetrics,
+	EarlyStopMode, EarlyStoppingCallback, EvaluationReport, ExponentialScheduler, GpuTimingStats,
 	LearningRateCallback, LinearWarmupCosineScheduler, LossAggregation, LossMetric, LrScheduler,
 	MultiStepScheduler, OneCycleScheduler, PhaseCallback, PlateauMode, PpoTrainer, PpoTrainerConfig,
 	PpoTrainerMetrics, PpoUpdateProgram, ProgressBarCallback, ReduceOnPlateauScheduler,

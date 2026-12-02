@@ -1360,9 +1360,8 @@ test_vk!(
 			save_run_state(
 				&directory.join(format!("{stem}.runstate")),
 				&RunState {
-					epoch: 0,
-					loader_cursor: i64::from(optimizer.step_count()),
 					scaler: Some(scaler.capture_state()?),
+					..RunState::new(0, i64::from(optimizer.step_count()))
 				},
 			)
 		};
@@ -1393,9 +1392,8 @@ test_vk!(
 			let mut manager = CheckpointManager::new(&runtime, manager_config)?;
 			run(&model, &mut optimizer, &mut scaler, &prefix)?;
 			let state = RunState {
-				epoch: 0,
-				loader_cursor: 3,
 				scaler: Some(scaler.capture_state()?),
+				..RunState::new(0, 3)
 			};
 			let path =
 				manager.save_incremental_with_run_state(&model, &optimizer, 3, 1.0, None, Some(&state))?;
@@ -1436,6 +1434,251 @@ test_vk!(
 			load_run_state(&directory.join("reference.runstate"))?,
 		);
 		std::fs::remove_dir_all(&directory).expect("remove AMP checkpoints");
+		Ok(())
+	}
+);
+
+test_vk!(
+	captured_dropout_recapture_and_fresh_process_resume_match_uninterrupted,
+	runtime,
+	{
+		use std::rc::Rc;
+
+		use oa::Matrix;
+		use oa::ml::{
+			AdamW, CheckpointManager, CheckpointManagerConfig, Module, ModuleRegistry, RngStreamPosition,
+			RunState, TrainingProgram, capture_rng_states, load_run_state,
+			nn::{Dropout, Linear},
+			restore_rng_states, save_checkpoint, save_run_state,
+		};
+
+		struct DropoutMlp {
+			fc1: Rc<Linear>,
+			drop: Rc<Dropout>,
+			fc2: Rc<Linear>,
+			registry: ModuleRegistry,
+		}
+
+		impl DropoutMlp {
+			fn new(seed: u64) -> oa::Result<Self> {
+				let fc1 = Rc::new(Linear::new_with_seed(4, 8, seed)?);
+				let drop = Rc::new(Dropout::new_with_seed(0.5, 1337)?);
+				let fc2 = Rc::new(Linear::new_with_seed(8, 2, seed.wrapping_add(1))?);
+				let mut registry = ModuleRegistry::new();
+				registry.register_module("fc1", Rc::clone(&fc1) as Rc<dyn Module>)?;
+				registry.register_module("drop", Rc::clone(&drop) as Rc<dyn Module>)?;
+				registry.register_module("fc2", Rc::clone(&fc2) as Rc<dyn Module>)?;
+				Ok(Self {
+					fc1,
+					drop,
+					fc2,
+					registry,
+				})
+			}
+		}
+
+		impl Module for DropoutMlp {
+			fn forward(&self, input: &Matrix) -> oa::Result<Matrix> {
+				let hidden = self.fc1.forward(input)?;
+				let hidden = self.drop.forward(&hidden)?;
+				self.fc2.forward(&hidden)
+			}
+
+			fn registry(&self) -> &ModuleRegistry {
+				&self.registry
+			}
+		}
+
+		let child_directory = std::env::var_os("OA_DROPOUT_CAPTURED_CHILD_DIR");
+		let directory = child_directory
+			.as_ref()
+			.map(std::path::PathBuf::from)
+			.unwrap_or_else(|| {
+				std::env::temp_dir().join(format!("oa-captured-dropout-resume-{}", std::process::id()))
+			});
+		let manager_config = CheckpointManagerConfig {
+			directory: directory.clone(),
+			model_name: "captured_dropout".into(),
+			..CheckpointManagerConfig::new()
+		};
+		let batches: [[f32; 8]; 6] = [
+			[1.0, -0.5, 0.25, 0.75, -0.25, 0.5, -1.0, 0.125],
+			[0.5, 0.25, -0.75, 1.0, 0.75, -0.5, 0.25, -0.125],
+			[-0.5, 1.0, 0.5, -0.25, 0.125, -0.75, 0.5, 0.25],
+			[0.25, -1.0, 0.75, 0.5, -0.5, 0.25, 1.0, -0.75],
+			[-0.75, 0.5, -0.25, 0.125, 1.0, -0.25, -0.5, 0.75],
+			[0.125, 0.75, 1.0, -0.5, -0.75, 0.5, 0.25, -1.0],
+		];
+		let run = |model: &DropoutMlp, optimizer: &mut AdamW, slice: &[[f32; 8]]| -> oa::Result<()> {
+			let input = Matrix::new_from_f32([2, 4], &batches[0])?;
+			let target = Matrix::new_from_f32([2, 2], &[0.5, -0.5, 0.25, -0.25])?;
+			let mut program = TrainingProgram::capture(&runtime, optimizer, || {
+				let tape = oa::ml::GradientTape::new();
+				let prediction = model.forward(&input)?;
+				let loss = oa::ml::loss::mse(&prediction, &target)?;
+				tape.backward(&loss)?;
+				Ok(loss)
+			})?;
+			for batch in slice {
+				program.upload_input(&input, batch)?;
+				program.replay_and_wait(&runtime, optimizer)?;
+			}
+			Ok(())
+		};
+		let save_result = |stem: &str, model: &DropoutMlp, optimizer: &AdamW| -> oa::Result<()> {
+			save_checkpoint(directory.join(format!("{stem}.oam")), model, optimizer)?;
+			save_run_state(
+				&directory.join(format!("{stem}.runstate")),
+				&RunState {
+					rng_states: capture_rng_states(model)?,
+					..RunState::new(0, i64::from(optimizer.step_count()))
+				},
+			)
+		};
+
+		if child_directory.is_some() {
+			let model = DropoutMlp::new(0xffff)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.5)?;
+			let manager = CheckpointManager::new(&runtime, manager_config)?;
+			let run_state = manager.load_latest_run_state()?;
+			manager.load_latest_into(&model, &mut optimizer)?;
+			assert_eq!(optimizer.step_count(), 2);
+			assert_eq!(
+				run_state.rng_states,
+				vec![RngStreamPosition {
+					path: "drop.draw".to_owned(),
+					draw: 2,
+				}]
+			);
+			restore_rng_states(&model, &run_state.rng_states)?;
+			run(&model, &mut optimizer, &batches[2..])?;
+			save_result("resumed", &model, &optimizer)?;
+			return Ok(());
+		}
+
+		{
+			// 1) Uninterrupted 6-replay captured reference.
+			let reference_model = DropoutMlp::new(17)?;
+			let mut reference_optimizer = AdamW::new(reference_model.all_parameters()?, 0.01)?;
+			run(&reference_model, &mut reference_optimizer, &batches)?;
+			save_result("reference", &reference_model, &reference_optimizer)?;
+
+			// 2) In-process recapture after 2 replays must preserve the device RNG
+			// counter pair and match the uninterrupted 6-replay run bitwise.
+			let recaptured_model = DropoutMlp::new(17)?;
+			let mut recaptured_optimizer = AdamW::new(recaptured_model.all_parameters()?, 0.01)?;
+			run(&recaptured_model, &mut recaptured_optimizer, &batches[..2])?;
+			run(&recaptured_model, &mut recaptured_optimizer, &batches[2..])?;
+			save_result("recaptured", &recaptured_model, &recaptured_optimizer)?;
+			assert_eq!(
+				std::fs::read(directory.join("recaptured.oam")).expect("recaptured .oam"),
+				std::fs::read(directory.join("reference.oam")).expect("reference .oam"),
+			);
+			assert_eq!(
+				load_run_state(&directory.join("recaptured.runstate"))?,
+				load_run_state(&directory.join("reference.runstate"))?,
+			);
+
+			// 3) Interrupted 2-replay captured run committed for fresh-process resume.
+			let model = DropoutMlp::new(17)?;
+			let mut optimizer = AdamW::new(model.all_parameters()?, 0.01)?;
+			let mut manager = CheckpointManager::new(&runtime, manager_config)?;
+			run(&model, &mut optimizer, &batches[..2])?;
+			let state = RunState {
+				rng_states: capture_rng_states(&model)?,
+				..RunState::new(0, 2)
+			};
+			manager.save_incremental_with_run_state(&model, &optimizer, 2, 1.0, None, Some(&state))?;
+		}
+
+		let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+		command
+			.args([
+				"training::captured_dropout_recapture_and_fresh_process_resume_match_uninterrupted",
+				"--exact",
+				"--ignored",
+				"--nocapture",
+			])
+			.env("OA_DROPOUT_CAPTURED_CHILD_DIR", &directory);
+		if let Ok(index) = std::env::var("OA_TEST_DEVICE_INDEX") {
+			command.env("OA_TEST_DEVICE_INDEX", index);
+		}
+		let status = command
+			.status()
+			.expect("spawn captured dropout resume child");
+		assert!(status.success(), "captured dropout resume child failed");
+		assert_eq!(
+			std::fs::read(directory.join("resumed.oam")).expect("resumed .oam"),
+			std::fs::read(directory.join("reference.oam")).expect("reference .oam"),
+		);
+		assert_eq!(
+			load_run_state(&directory.join("resumed.runstate"))?,
+			load_run_state(&directory.join("reference.runstate"))?,
+		);
+		std::fs::remove_dir_all(&directory).expect("remove captured dropout resume directory");
+		Ok(())
+	}
+);
+
+test_vk!(
+	attention_and_dropout_variants_stream_and_restore_rng_state,
+	runtime,
+	{
+		use oa::Matrix;
+		use oa::ml::{
+			capture_rng_states,
+			nn::{AlphaDropout, Dropout2d, MultiHeadAttention},
+			restore_rng_states,
+		};
+
+		// Non-dropout MultiHeadAttention registers zero RNG streams.
+		let plain_attn = MultiHeadAttention::new_with_seed_and_options(8, 2, 4, 0.0, true, 11)?;
+		assert!(capture_rng_states(&plain_attn)?.is_empty());
+
+		// Dropout-bearing MultiHeadAttention streams and restores bitwise.
+		let attn_a = MultiHeadAttention::new_with_seed_and_options(8, 2, 4, 0.4, true, 11)?;
+		let attn_b = MultiHeadAttention::new_with_seed_and_options(8, 2, 4, 0.4, true, 11)?;
+		let seq = Matrix::new_from_f32(
+			[4, 8],
+			&(0..32).map(|i| (i as f32 - 16.0) * 0.1).collect::<Vec<_>>(),
+		)?;
+		let _ = attn_a.forward(&seq)?;
+		let _ = attn_a.forward(&seq)?;
+		let saved_attn_rng = capture_rng_states(&attn_a)?;
+		assert_eq!(saved_attn_rng.len(), 1);
+		assert_eq!(saved_attn_rng[0].path, "dropout_draw");
+		assert_eq!(saved_attn_rng[0].draw, 2);
+		restore_rng_states(&attn_b, &saved_attn_rng)?;
+		assert_eq!(
+			attn_a.forward(&seq)?.read_f32()?,
+			attn_b.forward(&seq)?.read_f32()?
+		);
+
+		// Dropout2d and AlphaDropout register and restore their RNG streams bitwise.
+		let d2_a = Dropout2d::new_with_seed(0.5, 77)?;
+		let d2_b = Dropout2d::new_with_seed(0.5, 77)?;
+		let img = Matrix::new_from_f32([2, 8, 2, 2], &vec![1.0_f32; 64])?;
+		let _ = d2_a.forward(&img)?;
+		let saved_d2 = capture_rng_states(&d2_a)?;
+		assert_eq!(saved_d2[0].draw, 1);
+		restore_rng_states(&d2_b, &saved_d2)?;
+		assert_eq!(
+			d2_a.forward(&img)?.read_f32()?,
+			d2_b.forward(&img)?.read_f32()?
+		);
+
+		let alpha_a = AlphaDropout::new_with_seed(0.5, 88)?;
+		let alpha_b = AlphaDropout::new_with_seed(0.5, 88)?;
+		let vec_in = Matrix::new_from_f32([4, 8], &[0.5_f32; 32])?;
+		let _ = alpha_a.forward(&vec_in)?;
+		let _ = alpha_a.forward(&vec_in)?;
+		let saved_alpha = capture_rng_states(&alpha_a)?;
+		assert_eq!(saved_alpha[0].draw, 2);
+		restore_rng_states(&alpha_b, &saved_alpha)?;
+		assert_eq!(
+			alpha_a.forward(&vec_in)?.read_f32()?,
+			alpha_b.forward(&vec_in)?.read_f32()?
+		);
 		Ok(())
 	}
 );

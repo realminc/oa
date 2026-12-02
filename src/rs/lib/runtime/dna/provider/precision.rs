@@ -21,14 +21,21 @@ use super::blas::{GemmKernel, GemmPrecision, MatmulPlan};
 /// runtime's device contract. Returns false — the caller's F32 route stays —
 /// when either condition fails.
 fn fp16s_admitted(runtime: &RuntimeHandle) -> bool {
-	if forced_precision() != GemmPrecision::F16 {
+	if forced_precision(runtime) != GemmPrecision::F16 {
 		return false;
 	}
 	runtime.matmul_device_contract().caps_mask & super::blas::CAP_F16_STORAGE != 0
 }
 
-/// `OA_FORCE_PRECISION` request, shared by all precision-provider lowerings.
-fn forced_precision() -> GemmPrecision {
+/// Runtime-scoped or `OA_FORCE_PRECISION` request, shared by all
+/// precision-provider lowerings.
+fn forced_precision(runtime: &RuntimeHandle) -> GemmPrecision {
+	if let Some(storage) = runtime.precision_override() {
+		return match storage {
+			crate::ml::StoragePrecision::F32 => GemmPrecision::F32,
+			crate::ml::StoragePrecision::F16 => GemmPrecision::F16,
+		};
+	}
 	match crate::core::env_flag::EnvFlag::get_string("OA_FORCE_PRECISION", "").as_str() {
 		"FP16" => GemmPrecision::F16,
 		"BF16" => GemmPrecision::Bf16,

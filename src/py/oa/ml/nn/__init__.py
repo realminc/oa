@@ -1,6 +1,7 @@
 """Neural network layer classes matching Rust :mod:`oa::ml::nn`.
 """
 
+from .module import Module, ScopedEval
 from ..._native import (
 	AdaptiveAvgPool2d,
 	AttentionBackend,
@@ -94,6 +95,7 @@ __all__ = [
 	"Mamba3Config",
 	"Mamba3State",
 	"MaxPool2d",
+	"Module",
 	"Moe",
 	"MoeRouteStats",
 	"MultiHeadAttention",
@@ -104,6 +106,7 @@ __all__ = [
 	"Rnn",
 	"RnnCell",
 	"Rope",
+	"ScopedEval",
 	"Sequential",
 	"Silu",
 	"Softmax",

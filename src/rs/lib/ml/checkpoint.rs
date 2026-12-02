@@ -213,6 +213,144 @@ pub fn save_dense_artifact(
 /// Returns an error for ambiguous module ownership, optimizer/model mismatch,
 /// unsupported Matrix metadata, readback failure, arithmetic overflow, or a
 /// filesystem failure.
+/// Save a module's parameters, persistent buffers, and scalar state in the
+/// native OA `.oam` format without optimizer state.
+///
+/// Suitable for target networks, deployable weights, and policy-only
+/// checkpoints. The completed file is durably written to a sibling temporary
+/// path and atomically renamed.
+///
+/// # Errors
+///
+/// Returns an error for ambiguous module ownership, unsupported Matrix
+/// metadata, readback failure, arithmetic overflow, or a filesystem failure.
+pub fn save_weights(path: impl AsRef<Path>, model: &dyn Module) -> Result<()> {
+	let named = model.all_named_parameters()?;
+	let buffers = model.all_named_buffers()?;
+	let state_u32 = model.all_named_state_u32()?;
+	let mut file = ModelFile::new();
+	for entry in named {
+		file
+			.weights
+			.push(matrix_tensor(entry.path(), &entry.parameter().data())?);
+	}
+	for buffer in buffers.into_iter().filter(|buffer| buffer.persistent()) {
+		file
+			.state
+			.push(matrix_tensor(buffer.path(), &buffer.data())?);
+	}
+	for state in state_u32 {
+		file.state.push(Tensor::dense(
+			state.path(),
+			DType::U32,
+			Vec::new(),
+			state.value().to_le_bytes().to_vec(),
+		)?);
+	}
+	file.save(path.as_ref())
+}
+
+/// Load module parameters, persistent buffers, and scalar state from a native
+/// OA `.oam` file on the active default runtime, ignoring any optimizer block.
+///
+/// Works for both weights-only files created by [`save_weights`] and full
+/// training checkpoints created by [`save_checkpoint`] (policy-only reload).
+///
+/// # Errors
+///
+/// Returns [`crate::ErrorKind::CheckpointCorrupt`] for malformed, truncated, or
+/// integrity-invalid `.oam` data, or another error when the destination module
+/// does not match the file or runtime ownership.
+pub fn load_weights(path: impl AsRef<Path>, model: &dyn Module) -> Result<()> {
+	load_weights_on(&Runtime::current()?, path, model)
+}
+
+/// Load module parameters, persistent buffers, and scalar state from a native
+/// OA `.oam` file onto `runtime`, ignoring any optimizer block.
+///
+/// All wire validation, schema checks, and GPU uploads complete before any live
+/// handle mutates (fail-closed).
+///
+/// # Errors
+///
+/// Returns [`crate::ErrorKind::CheckpointCorrupt`] for malformed, truncated, or
+/// integrity-invalid `.oam` data, or another error when the destination module
+/// does not match the file or `runtime` ownership.
+pub fn load_weights_on(
+	runtime: &Runtime,
+	path: impl AsRef<Path>,
+	model: &dyn Module,
+) -> Result<()> {
+	let file = ModelFile::load(path.as_ref())?;
+	let named = model.all_named_parameters()?;
+	let buffers = model
+		.all_named_buffers()?
+		.into_iter()
+		.filter(|buffer| buffer.persistent())
+		.collect::<Vec<_>>();
+	let state_u32 = model.all_named_state_u32()?;
+	let expected_state_count = buffers
+		.len()
+		.checked_add(state_u32.len())
+		.ok_or_else(|| Error::resource_exhausted("checkpoint state count overflows usize"))?;
+	if file.weights.len() != named.len() || file.state.len() != expected_state_count {
+		return Err(Error::invalid_argument(
+			".oam tensor count does not match the destination module",
+		));
+	}
+	let runtime_handle = runtime.handle();
+	if named
+		.iter()
+		.any(|entry| !entry.parameter().data().runtime().same_as(&runtime_handle))
+		|| buffers
+			.iter()
+			.any(|entry| !entry.data().runtime().same_as(&runtime_handle))
+	{
+		return Err(Error::invalid_argument(
+			"checkpoint runtime does not own the destination module",
+		));
+	}
+	let mut loaded_parameters = Vec::with_capacity(named.len());
+	for (expected, tensor) in named.iter().zip(&file.weights) {
+		let parameter = expected.parameter();
+		let data = parameter.data();
+		validate_tensor_contract(tensor, expected.path(), &data)?;
+		loaded_parameters.push((parameter, matrix_from_tensor(runtime, tensor)?));
+	}
+	let mut loaded_buffers = Vec::with_capacity(buffers.len());
+	for (expected, tensor) in buffers.iter().zip(file.state.iter().take(buffers.len())) {
+		let data = expected.data();
+		validate_tensor_contract(tensor, expected.path(), &data)?;
+		loaded_buffers.push((expected, matrix_from_tensor(runtime, tensor)?));
+	}
+	let mut loaded_state_u32 = Vec::with_capacity(state_u32.len());
+	for (expected, tensor) in state_u32.iter().zip(file.state.iter().skip(buffers.len())) {
+		validate_state_u32_contract(tensor, expected.path())?;
+		let value = u32::from_le_bytes(
+			tensor
+				.data
+				.as_slice()
+				.try_into()
+				.map_err(|_| Error::invalid_argument(".oam u32 state has invalid byte count"))?,
+		);
+		loaded_state_u32.push((expected, value));
+	}
+	for (parameter, _) in &loaded_parameters {
+		parameter.validate_can_update()?;
+	}
+	for (parameter, data) in loaded_parameters {
+		parameter.replace_data(data)?;
+		parameter.clear_gradient();
+	}
+	for (buffer, data) in loaded_buffers {
+		buffer.replace_data(data)?;
+	}
+	for (state, value) in loaded_state_u32 {
+		state.replace_value(value);
+	}
+	Ok(())
+}
+
 pub fn save_checkpoint(
 	path: impl AsRef<Path>,
 	model: &dyn Module,

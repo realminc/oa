@@ -474,9 +474,9 @@ test_vk!(
 
 /// Scripted vector environment with staggered lane termination/truncation.
 ///
-/// Lane counters increment one per step. Lane 0 terminates at scripted step 2
-/// and lane 1 truncates (time limit) at scripted step 3 over a six-step
-/// horizon. `reset_completed` zeroes only the lanes whose boundary fired at
+/// Lane counters increment one per step. Lane 0 terminates four steps from
+/// the end and lane 1 truncates on the following step.
+/// `reset_completed` zeroes only the lanes whose boundary fired at
 /// the step just recorded, and the step transition's next observation is
 /// always the pre-reset state — the contract truncation bootstrap relies on.
 struct ScriptedBoundaryEnvironment<'runtime> {
@@ -505,8 +505,8 @@ impl<'runtime> ScriptedBoundaryEnvironment<'runtime> {
 		let mut truncated = Vec::new();
 		let mut keep = Vec::new();
 		for time in 0..horizon {
-			let term = [u8::from(time == 2), 0];
-			let trunc = [0, u8::from(time == 3)];
+			let term = [u8::from(time == horizon - 4), 0];
+			let trunc = [0, u8::from(time == horizon - 3)];
 			terminated.push(oa::Matrix::new_from_slice([2], &term)?);
 			truncated.push(oa::Matrix::new_from_slice([2], &trunc)?);
 			keep.push(oa::Matrix::new_from_f32(
@@ -715,7 +715,7 @@ test_vk!(
 	evaluation_reports_termination_truncation_and_length_surfaces,
 	runtime,
 	{
-		let mut environment = ScriptedBoundaryEnvironment::new(&runtime, 6)?;
+		let mut environment = ScriptedBoundaryEnvironment::new(&runtime, 35)?;
 		let model = CategoricalActorCritic::new(CategoricalActorCriticConfig {
 			observation_size: 1,
 			action_count: 2,
@@ -726,19 +726,21 @@ test_vk!(
 			&mut environment,
 			&model,
 			PolicyEvaluationConfig {
-				horizon: 6,
+				horizon: 35,
 				seed: 5,
 			},
 		)?;
-		// The script: lane 0 terminates at t=2 (length 3, return 3), lane 1
-		// truncates at t=3 (length 4, return 4). Each lane completes exactly
-		// one episode inside the horizon.
+		// Lane 0 ends in the first recording and lane 1 crosses the
+		// submission boundary before truncating in the second recording.
+		assert_eq!(metrics.environment_steps, 35);
+		assert_eq!(metrics.transitions, 70);
+		assert_eq!(environment.execution().submission_count(), 2);
 		assert_eq!(metrics.completed_episodes, 2);
 		assert_eq!(metrics.terminated_episodes, 1);
 		assert_eq!(metrics.truncated_episodes, 1);
-		assert!((metrics.mean_completed_return - 3.5).abs() < 1.0e-6);
-		assert!((metrics.mean_completed_length - 3.5).abs() < 1.0e-6);
-		assert_eq!(metrics.maximum_completed_length, 4);
+		assert!((metrics.mean_completed_return - 32.5).abs() < 1.0e-6);
+		assert!((metrics.mean_completed_length - 32.5).abs() < 1.0e-6);
+		assert_eq!(metrics.maximum_completed_length, 33);
 		environment.close()?;
 		Ok(())
 	}

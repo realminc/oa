@@ -294,6 +294,20 @@ class EarlyStoppingCallbackTest(unittest.TestCase):
 				0, 0.0, oa.ml.EarlyStopMode.Min, validation.metric(),
 			)
 
+	def test_capture_and_restore_state_round_trip_and_reject_invalid(self) -> None:
+		es = oa.ml.EarlyStoppingCallback(patience=3, min_delta=0.05)
+		es.restore_state(1.25, 2)
+		self.assertEqual(es.capture_state(), (1.25, 2))
+		self.assertAlmostEqual(es.best, 1.25, places=6)
+		self.assertEqual(es.bad_epochs, 2)
+		self.assertFalse(es.should_stop)
+		es.restore_state(1.25, 3)
+		self.assertTrue(es.should_stop)
+		with self.assertRaises(Exception):
+			es.restore_state(float("nan"), 0)
+		with self.assertRaises(Exception):
+			es.restore_state(float("inf"), 1)
+
 
 class ValidationResultTest(unittest.TestCase):
 	def test_round_trips_fields(self) -> None:
@@ -760,6 +774,60 @@ class CheckpointManagerTest(unittest.TestCase):
 		cfg = oa.ml.CheckpointManagerConfig(model_name="../escape")
 		with self.assertRaises(Exception):
 			oa.ml.CheckpointManager( cfg, runtime=self.runtime)
+
+	def test_restore_best_metric_updates_threshold_and_rejects_nan(self) -> None:
+		cfg = oa.ml.CheckpointManagerConfig(
+			directory="/tmp/oa_test_ckpt",
+			model_name="TestModel",
+			metric_name="loss",
+			lower_is_better=True,
+		)
+		mgr = oa.ml.CheckpointManager(cfg, runtime=self.runtime)
+		mgr.restore_best_metric(1.5)
+		self.assertAlmostEqual(mgr.best_metric, 1.5, places=6)
+		self.assertFalse(mgr.is_better(2.0))
+		self.assertTrue(mgr.is_better(1.25))
+		with self.assertRaises(Exception):
+			mgr.restore_best_metric(float("nan"))
+
+
+class RunStateTest(unittest.TestCase):
+	def test_constructs_v1_and_v2_fields_and_rejects_partial_criteria(self) -> None:
+		plain = oa.ml.RunState(2, 0)
+		self.assertEqual((plain.epoch, plain.loader_cursor), (2, 0))
+		self.assertIsNone(plain.scale)
+		self.assertIsNone(plain.growth_tracker)
+		self.assertEqual(plain.rng_states, [])
+		self.assertIsNone(plain.best_metric)
+		self.assertIsNone(plain.best_epoch)
+		self.assertIsNone(plain.early_stopping_best)
+		self.assertIsNone(plain.early_stopping_bad_epochs)
+
+		full = oa.ml.RunState(
+			3,
+			4,
+			512.0,
+			9,
+			rng_states=[("drop.draw", 12), ("attn.dropout_draw", 6)],
+			best_metric=1.5,
+			best_epoch=1,
+			early_stopping_best=1.5,
+			early_stopping_bad_epochs=2,
+		)
+		self.assertEqual((full.epoch, full.loader_cursor), (3, 4))
+		self.assertAlmostEqual(full.scale, 512.0, places=5)
+		self.assertEqual(full.growth_tracker, 9)
+		self.assertEqual(full.rng_states, [("drop.draw", 12), ("attn.dropout_draw", 6)])
+		self.assertAlmostEqual(full.best_metric, 1.5, places=6)
+		self.assertEqual(full.best_epoch, 1)
+		self.assertAlmostEqual(full.early_stopping_best, 1.5, places=6)
+		self.assertEqual(full.early_stopping_bad_epochs, 2)
+		self.assertIn("RunState", repr(full))
+
+		with self.assertRaises(ValueError):
+			oa.ml.RunState(1, 0, best_epoch=1)
+		with self.assertRaises(ValueError):
+			oa.ml.RunState(1, 0, early_stopping_bad_epochs=1)
 
 
 class TrainingCompilationStageTest(unittest.TestCase):
@@ -2261,6 +2329,84 @@ class ManagedTrainingTest(unittest.TestCase):
 			self.assertEqual([epoch.epoch for epoch in history.epochs], [3, 4])
 			self.assertEqual(weights_of(model), reference)
 
+	def test_fit_exact_resume_preserves_best_criteria_across_non_improving_epochs(self) -> None:
+		index = os.environ.get("OA_TEST_DEVICE_INDEX")
+		if index is None and not HAS_GPU:
+			self.skipTest("requires an admitted Vulkan runtime")
+		runtime = oa.Runtime(device=int(index) if index is not None else None)
+		x = oa.Matrix.new_from_f32([8, 1], [-4, -3, -2, -1, 0, 1, 2, 3], runtime)
+		labels = [0, 0, 0, 0, 1, 1, 1, 1]
+		make_loader = lambda: oa.data.DataLoader.classification(
+			x, labels, batch_size=2, shuffle=True, seed=42, runtime=runtime
+		)
+		loss = oa.ml.loss.cross_entropy
+
+		def weights_of(model):
+			return [v for p in model.all_parameters() for v in p.data().read_f32()]
+
+		# Epoch-1 reference weights (best epoch).
+		ref_best = oa.ml.Linear(1, 2, seed=17, runtime=runtime)
+		ref_opt = oa.ml.AdamW(ref_best.all_parameters(), learning_rate=0.02)
+		oa.ml.Training(ref_opt, runtime=runtime).fit(ref_best, make_loader(), loss, epochs=1)
+		best_weights = weights_of(ref_best)
+
+		import glob
+		from tempfile import TemporaryDirectory
+
+		with TemporaryDirectory() as directory:
+			config = oa.ml.CheckpointManagerConfig(directory=directory, model_name="criteria_resume")
+			manager = oa.ml.CheckpointManager(config, runtime=runtime)
+			model = oa.ml.Linear(1, 2, seed=17, runtime=runtime)
+			optimizer = oa.ml.AdamW(model.all_parameters(), learning_rate=0.02)
+			first_losses = [1.5, 2.5]
+			first_idx = [0]
+
+			def validate_first():
+				report = oa.ml.Training.evaluate(model.forward, make_loader(), loss)
+				value = first_losses[first_idx[0]]
+				first_idx[0] += 1
+				return oa.ml.ValidationResult(value, report.batches, report.samples)
+
+			first = oa.ml.Training(optimizer, runtime=runtime).fit(
+				model, make_loader(), loss, epochs=2, validation=validate_first, checkpoint=manager
+			)
+			self.assertEqual(first.best_epoch, 1)
+
+			# Fresh manager/model/optimizer restored from epoch 2 incremental + .runstate.
+			manager2 = oa.ml.CheckpointManager(config, runtime=runtime)
+			model2 = oa.ml.Linear(1, 2, seed=0xFFFF, runtime=runtime)
+			optimizer2 = oa.ml.AdamW(model2.all_parameters(), learning_rate=0.5)
+			artifacts = glob.glob(os.path.join(directory, "criteria_resume", "checkpoint", "*.oam"))
+			latest = max(artifacts, key=lambda path: int(path.split("_step")[1].split("_")[0]))
+			oa.ml.load_checkpoint(latest, model2.all_parameters(), optimizer2, runtime=runtime)
+			state = manager2.load_latest_run_state()
+			self.assertEqual((state.epoch, state.loader_cursor), (2, 0))
+			self.assertAlmostEqual(state.best_metric, 1.5, places=6)
+			self.assertEqual(state.best_epoch, 1)
+
+			second_losses = [2.4, 2.6]
+			second_idx = [0]
+
+			def validate_second():
+				report = oa.ml.Training.evaluate(model2.forward, make_loader(), loss)
+				value = second_losses[second_idx[0]]
+				second_idx[0] += 1
+				return oa.ml.ValidationResult(value, report.batches, report.samples)
+
+			second = oa.ml.Training(optimizer2, runtime=runtime).fit(
+				model2,
+				make_loader(),
+				loss,
+				epochs=4,
+				validation=validate_second,
+				checkpoint=manager2,
+				resume=state,
+			)
+			self.assertEqual([epoch.epoch for epoch in second.epochs], [3, 4])
+			self.assertEqual(second.best_epoch, 1)
+			self.assertAlmostEqual(manager2.best_metric, 1.5, places=6)
+			self.assertEqual(weights_of(model2), best_weights)
+
 	def test_data_loader_seek_restores_exact_batch_sequence(self) -> None:
 		index = os.environ.get("OA_TEST_DEVICE_INDEX")
 		if index is None and not HAS_GPU:
@@ -2408,3 +2554,563 @@ class GradientTapeWatchTest(unittest.TestCase):
 		tape.backward(loss)
 		tape.close()
 		self.assertIsNone(parameter.gradient())
+
+
+@require_gpu
+class GradScalerAndCaptureScaledTest(unittest.TestCase):
+	"""GradScaler host/captured bindings and TrainingProgram.capture_scaled."""
+
+	def setUp(self) -> None:
+		self.runtime = oa.Runtime()
+
+	def test_host_scale_unscale_step_overflow_and_state_roundtrip(self) -> None:
+		x = oa.Matrix.new_from_f32([2, 2], [1.0, -0.5, -0.25, 0.75], runtime=self.runtime)
+		targets = oa.Matrix.new_from_u32([2], [1, 0], runtime=self.runtime)
+		model = oa.ml.Linear(2, 2, seed=21, runtime=self.runtime)
+		params = model.all_parameters()
+		opt = oa.ml.AdamW(params, learning_rate=0.05)
+		scaler = oa.ml.GradScaler(init_scale=8.0, growth_factor=2.0, backoff_factor=0.5, growth_interval=1)
+		self.assertEqual(scaler.scale, 8.0)
+		self.assertIn("GradScaler", repr(scaler))
+
+		opt.zero_grad()
+		with oa.ml.GradientTape() as tape:
+			loss = oa.ml.loss.cross_entropy(model(x), targets)
+			scaled = scaler.scale_loss(loss)
+			tape.backward(scaled)
+		check = scaler.unscale_gradients(params)
+		self.assertTrue(math.isfinite(check.read_f32()[0]))
+		self.assertTrue(scaler.step_optimizer(opt, check))
+		scaler.update()
+		self.assertEqual(opt.step_count, 1)
+		self.assertEqual(scaler.scale, 16.0)
+		self.assertEqual(scaler.capture_state(), (16.0, 0))
+
+		before_overflow = [p.data().read_f32() for p in params]
+		inf_check = oa.Matrix.new_from_f32([1], [float("inf")], runtime=self.runtime)
+		self.assertFalse(scaler.step_optimizer(opt, inf_check))
+		scaler.update()
+		self.assertEqual(opt.step_count, 1)
+		self.assertEqual(scaler.scale, 8.0)
+		self.assertEqual([p.data().read_f32() for p in params], before_overflow)
+
+		scaler.restore_state(32.0, 4)
+		self.assertEqual(scaler.capture_state(), (32.0, 4))
+
+	def test_capture_scaled_handles_growth_overflow_and_recovery(self) -> None:
+		x = oa.Matrix.new_from_f32([2, 2], [1.0, -0.5, -0.25, 0.75], runtime=self.runtime)
+		targets = oa.Matrix.new_from_u32([2], [1, 0], runtime=self.runtime)
+		model = oa.ml.Linear(2, 2, seed=31, runtime=self.runtime)
+		opt = oa.ml.AdamW(model.all_parameters(), learning_rate=0.05)
+		scaler = oa.ml.GradScaler(init_scale=8.0, growth_factor=2.0, backoff_factor=0.5, growth_interval=2)
+
+		def step_fn(active_scaler: "oa.ml.GradScaler") -> "oa.Matrix":
+			with oa.ml.GradientTape() as tape:
+				loss = oa.ml.loss.cross_entropy(model(x), targets)
+				scaled = active_scaler.scale_loss(loss)
+				tape.backward(scaled)
+			return loss
+
+		prog = oa.ml.TrainingProgram.capture_scaled(opt, scaler, step_fn, runtime=self.runtime)
+		# Two finite replays grow device scale from 8.0 -> 16.0.
+		loss1 = prog.replay_and_wait(opt, runtime=self.runtime)
+		loss2 = prog.replay_and_wait(opt, runtime=self.runtime)
+		self.assertTrue(math.isfinite(loss1) and math.isfinite(loss2))
+		self.assertEqual(scaler.device_scale(), 16.0)
+		self.assertEqual(scaler.capture_state(), (16.0, 0))
+
+		# Overflow replay freezes parameters bitwise and halves device scale.
+		before = [p.data().read_f32() for p in model.all_parameters()]
+		prog.upload_input_f32(x, [float("inf"), 0.0, 0.0, 1.0])
+		prog.replay_and_wait(opt, runtime=self.runtime)
+		self.assertEqual([p.data().read_f32() for p in model.all_parameters()], before)
+		self.assertEqual(scaler.device_scale(), 8.0)
+		self.assertEqual(scaler.capture_state(), (8.0, 0))
+
+		# Subsequent finite replay updates parameters again.
+		prog.upload_input_f32(x, [1.0, -0.5, -0.25, 0.75])
+		prog.replay_and_wait(opt, runtime=self.runtime)
+		self.assertNotEqual([p.data().read_f32() for p in model.all_parameters()], before)
+		self.assertEqual(scaler.capture_state(), (8.0, 1))
+
+
+@require_gpu
+class PythonRngStateAndStochasticFitResumeTest(unittest.TestCase):
+	"""Module-tree RNG capture/restore, Sequential propagation, and stochastic fit resume."""
+
+	def setUp(self) -> None:
+		self.runtime = oa.Runtime()
+
+	def test_sequential_propagates_train_eval_and_all_parameters(self) -> None:
+		l1 = oa.ml.Linear(2, 4, seed=1, runtime=self.runtime)
+		drop = oa.ml.Dropout(0.5, seed=7)
+		l2 = oa.ml.Linear(4, 2, seed=2, runtime=self.runtime)
+		seq = oa.ml.Sequential([l1, drop, l2])
+		self.assertEqual(len(seq.all_parameters()), 4)
+		seq.eval()
+		self.assertFalse(drop.training)
+		seq.train()
+		self.assertTrue(drop.training)
+
+	def test_capture_and_restore_rng_states_on_custom_and_sequential_models(self) -> None:
+		class CustomModel:
+			def __init__(self) -> None:
+				self.stem = oa.ml.Dropout(0.5, seed=101)
+				self.blocks = [oa.ml.Dropout(0.5, seed=202)]
+
+		model = CustomModel()
+		self.assertEqual(
+			oa.ml.capture_rng_states(model),
+			[("blocks.0.draw", 0), ("stem.draw", 0)],
+		)
+		x = oa.Matrix.new_from_f32([2, 8], [1.0] * 16, runtime=self.runtime)
+		_ = model.stem.forward(x)
+		_ = model.blocks[0].forward(x)
+		saved = oa.ml.capture_rng_states(model)
+		self.assertEqual(saved, [("blocks.0.draw", 1), ("stem.draw", 1)])
+		expected_stem = model.stem.forward(x).read_f32()
+		expected_block = model.blocks[0].forward(x).read_f32()
+		self.assertEqual(
+			oa.ml.capture_rng_states(model),
+			[("blocks.0.draw", 2), ("stem.draw", 2)],
+		)
+
+		# Mismatch must fail closed without mutating live streams.
+		with self.assertRaises(Exception):
+			oa.ml.restore_rng_states(model, [("wrong.draw", 0), ("stem.draw", 0)])
+		self.assertEqual(
+			oa.ml.capture_rng_states(model),
+			[("blocks.0.draw", 2), ("stem.draw", 2)],
+		)
+
+		oa.ml.restore_rng_states(model, saved)
+		self.assertEqual(model.stem.forward(x).read_f32(), expected_stem)
+		self.assertEqual(model.blocks[0].forward(x).read_f32(), expected_block)
+
+	def test_stochastic_sequential_fit_resumes_bitwise_identical(self) -> None:
+		x = oa.Matrix.new_from_f32(
+			[4, 2],
+			[-1.5, 0.5, -0.5, -1.0, 0.75, 1.25, 1.5, -0.25],
+			runtime=self.runtime,
+		)
+		labels = [0, 0, 1, 1]
+
+		def make_model() -> "oa.ml.Sequential":
+			return oa.ml.Sequential([
+				oa.ml.Linear(2, 4, seed=11, runtime=self.runtime),
+				oa.ml.Dropout(0.5, seed=77),
+				oa.ml.Linear(4, 2, seed=13, runtime=self.runtime),
+			])
+
+		# Uninterrupted 4-epoch reference.
+		ref_model = make_model()
+		ref_opt = oa.ml.AdamW(ref_model.all_parameters(), learning_rate=0.04)
+		ref_loader = oa.data.DataLoader.classification(
+			x, labels, batch_size=2, shuffle=True, seed=99, runtime=self.runtime,
+		)
+		oa.ml.Training(ref_opt, runtime=self.runtime).fit(
+			ref_model, ref_loader, oa.ml.loss.cross_entropy, epochs=4,
+		)
+		ref_weights = [p.data().read_f32() for p in ref_model.all_parameters()]
+
+		# Interrupted at epoch 2, restored into fresh model/optimizer/loader, fit 2 more epochs.
+		from tempfile import TemporaryDirectory
+		with TemporaryDirectory() as directory:
+			cfg = oa.ml.CheckpointManagerConfig(
+				directory=directory, model_name="stochastic", save_best=True,
+			)
+			part1_model = make_model()
+			part1_opt = oa.ml.AdamW(part1_model.all_parameters(), learning_rate=0.04)
+			part1_loader = oa.data.DataLoader.classification(
+				x, labels, batch_size=2, shuffle=True, seed=99, runtime=self.runtime,
+			)
+			val_step = [0]
+			def validate() -> "oa.ml.ValidationResult":
+				val_step[0] += 1
+				return oa.ml.ValidationResult(10.0 - val_step[0], 1, 4)
+			manager1 = oa.ml.CheckpointManager(cfg, runtime=self.runtime)
+			oa.ml.Training(part1_opt, runtime=self.runtime).fit(
+				part1_model,
+				part1_loader,
+				oa.ml.loss.cross_entropy,
+				epochs=2,
+				validation=validate,
+				checkpoint=manager1,
+			)
+			run_state = manager1.load_latest_run_state()
+			self.assertEqual((run_state.epoch, run_state.loader_cursor), (2, 0))
+			self.assertEqual(run_state.rng_states, [("1.draw", 4)])
+
+			part2_model = make_model()
+			part2_opt = oa.ml.AdamW(part2_model.all_parameters(), learning_rate=0.04)
+			manager2 = oa.ml.CheckpointManager(cfg, runtime=self.runtime)
+			manager2.load_latest_into(part2_model.all_parameters(), part2_opt)
+			part2_loader = oa.data.DataLoader.classification(
+				x, labels, batch_size=2, shuffle=True, seed=99, runtime=self.runtime,
+			)
+			oa.ml.Training(part2_opt, runtime=self.runtime).fit(
+				part2_model,
+				part2_loader,
+				oa.ml.loss.cross_entropy,
+				epochs=4,
+				validation=validate,
+				checkpoint=manager2,
+				resume=run_state,
+			)
+			resumed_weights = [p.data().read_f32() for p in part2_model.all_parameters()]
+			self.assertEqual(resumed_weights, ref_weights)
+
+
+@require_gpu
+class OffPolicyRlExactResumeTest(unittest.TestCase):
+	@classmethod
+	def setUpClass(cls) -> None:
+		cls.runtime = oa.Runtime()
+
+	def test_dqn_exact_resume_matches_uninterrupted_bitwise(self) -> None:
+		from pathlib import Path
+		from tempfile import TemporaryDirectory
+
+		replay_cfg = oa.ml.ReplayConfig(
+			capacity=6, observation_shape=[2], action_shape=[], action_dtype="i32",
+		)
+		trainer_cfg = oa.ml.DqnTrainerConfig(
+			updates=6, batch_size=4, observation_shape=[2], target_update_interval=4, seed=77,
+		)
+
+		def fill(buf: "oa.ml.ReplayBuffer") -> None:
+			buf.append(oa.ml.ReplayTransition(
+				oa.Matrix.new_from_f32([4, 2], [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0], runtime=self.runtime),
+				oa.Matrix.new_from_i32([4], [0, 1, 0, 1], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4, 2], [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4], [0.0, 1.0, 1.0, 0.0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 0, 1, 0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 0, 0, 1], runtime=self.runtime),
+			))
+			buf.append(oa.ml.ReplayTransition(
+				oa.Matrix.new_from_f32([4, 2], [0.5, -0.2, -0.4, 0.8, 0.3, 0.7, -0.9, 0.1], runtime=self.runtime),
+				oa.Matrix.new_from_i32([4], [1, 0, 1, 0], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4, 2], [-0.2, 0.5, 0.8, -0.4, 0.7, 0.3, 0.1, -0.9], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4], [0.5, -0.25, 1.25, 0.75], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 1, 0, 0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 0, 1, 0], runtime=self.runtime),
+			))
+
+		def make_mid() -> "oa.ml.ReplayTransition":
+			return oa.ml.ReplayTransition(
+				oa.Matrix.new_from_f32([2, 2], [0.9, -0.6, -0.1, 0.4], runtime=self.runtime),
+				oa.Matrix.new_from_i32([2], [0, 1], runtime=self.runtime),
+				oa.Matrix.new_from_f32([2, 2], [-0.6, 0.9, 0.4, -0.1], runtime=self.runtime),
+				oa.Matrix.new_from_f32([2], [2.0, -1.0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([2], [1, 0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([2], [0, 1], runtime=self.runtime),
+			)
+
+		# Uninterrupted reference.
+		rep_a = oa.ml.ReplayBuffer(replay_cfg, runtime=self.runtime)
+		fill(rep_a)
+		on_a = oa.ml.Linear(2, 2, seed=19, runtime=self.runtime)
+		tgt_a = oa.ml.Linear(2, 2, seed=99, runtime=self.runtime)
+		opt_a = oa.ml.AdamW(on_a.all_parameters(), learning_rate=5.0e-3)
+		tr_a = oa.ml.DqnTrainer(on_a, tgt_a, opt_a, rep_a, trainer_cfg, runtime=self.runtime)
+		for _ in range(3):
+			self.assertTrue(tr_a.update())
+		rep_a.append(make_mid())
+		for _ in range(3):
+			self.assertTrue(tr_a.update())
+		self.assertTrue(tr_a.is_done())
+		ref_on = [p.data().read_f32() for p in on_a.all_parameters()]
+		ref_tgt = [p.data().read_f32() for p in tgt_a.all_parameters()]
+
+		with TemporaryDirectory() as directory:
+			root = Path(directory)
+			rep_b1 = oa.ml.ReplayBuffer(replay_cfg, runtime=self.runtime)
+			fill(rep_b1)
+			on_b1 = oa.ml.Linear(2, 2, seed=19, runtime=self.runtime)
+			tgt_b1 = oa.ml.Linear(2, 2, seed=99, runtime=self.runtime)
+			opt_b1 = oa.ml.AdamW(on_b1.all_parameters(), learning_rate=5.0e-3)
+			tr_b1 = oa.ml.DqnTrainer(on_b1, tgt_b1, opt_b1, rep_b1, trainer_cfg, runtime=self.runtime)
+			for _ in range(3):
+				self.assertTrue(tr_b1.update())
+			completed = tr_b1.completed_updates()
+			self.assertEqual(completed, 3)
+			oa.ml.save_checkpoint(str(root / "online.oam"), on_b1.all_parameters(), opt_b1)
+			oa.ml.save_weights(str(root / "target.oam"), tgt_b1)
+			rep_b1.save(str(root / "buf.replay"))
+
+			rep_b2 = oa.ml.ReplayBuffer(replay_cfg, runtime=self.runtime)
+			rep_b2.load_into(str(root / "buf.replay"))
+			on_b2 = oa.ml.Linear(2, 2, seed=777, runtime=self.runtime)
+			tgt_b2 = oa.ml.Linear(2, 2, seed=888, runtime=self.runtime)
+			opt_b2 = oa.ml.AdamW(on_b2.all_parameters(), learning_rate=5.0e-3)
+			oa.ml.load_checkpoint(str(root / "online.oam"), on_b2.all_parameters(), opt_b2, runtime=self.runtime)
+			oa.ml.load_weights(str(root / "target.oam"), tgt_b2, runtime=self.runtime)
+			tr_b2 = oa.ml.DqnTrainer.new_resumed(
+				on_b2, tgt_b2, opt_b2, rep_b2, trainer_cfg, completed, runtime=self.runtime,
+			)
+			rep_b2.append(make_mid())
+			for _ in range(3):
+				self.assertTrue(tr_b2.update())
+			self.assertTrue(tr_b2.is_done())
+			self.assertEqual([p.data().read_f32() for p in on_b2.all_parameters()], ref_on)
+			self.assertEqual([p.data().read_f32() for p in tgt_b2.all_parameters()], ref_tgt)
+
+	def test_sac_exact_resume_matches_uninterrupted_bitwise(self) -> None:
+		from pathlib import Path
+		from tempfile import TemporaryDirectory
+
+		replay_cfg = oa.ml.ReplayConfig(
+			capacity=6, observation_shape=[2], action_shape=[1], action_dtype="f32",
+		)
+		trainer_cfg = oa.ml.SacTrainerConfig(
+			updates=6,
+			batch_size=4,
+			action_dimensions=1,
+			observation_shape=[2],
+			action_minimum=-1.0,
+			action_maximum=1.0,
+			target_update_interval=4,
+			seed=123,
+		)
+
+		def fill(buf: "oa.ml.ReplayBuffer") -> None:
+			buf.append(oa.ml.ReplayTransition(
+				oa.Matrix.new_from_f32([4, 2], [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4, 1], [-0.5, 0.25, 0.75, -0.25], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4, 2], [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4], [0.0, 1.0, 1.0, 0.0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 0, 1, 0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 0, 0, 1], runtime=self.runtime),
+			))
+			buf.append(oa.ml.ReplayTransition(
+				oa.Matrix.new_from_f32([4, 2], [0.4, -0.3, -0.6, 0.2, 0.8, 0.1, -0.5, -0.7], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4, 1], [0.15, -0.65, 0.45, -0.35], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4, 2], [-0.3, 0.4, 0.2, -0.6, 0.1, 0.8, -0.7, -0.5], runtime=self.runtime),
+				oa.Matrix.new_from_f32([4], [0.5, -0.4, 1.1, 0.2], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 1, 0, 0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([4], [0, 0, 1, 0], runtime=self.runtime),
+			))
+
+		def make_mid() -> "oa.ml.ReplayTransition":
+			return oa.ml.ReplayTransition(
+				oa.Matrix.new_from_f32([2, 2], [0.7, -0.8, -0.2, 0.6], runtime=self.runtime),
+				oa.Matrix.new_from_f32([2, 1], [0.8, -0.9], runtime=self.runtime),
+				oa.Matrix.new_from_f32([2, 2], [-0.8, 0.7, 0.6, -0.2], runtime=self.runtime),
+				oa.Matrix.new_from_f32([2], [1.5, -0.75], runtime=self.runtime),
+				oa.Matrix.new_from_u8([2], [1, 0], runtime=self.runtime),
+				oa.Matrix.new_from_u8([2], [0, 1], runtime=self.runtime),
+			)
+
+		# Uninterrupted reference.
+		rep_a = oa.ml.ReplayBuffer(replay_cfg, runtime=self.runtime)
+		fill(rep_a)
+		act_a = oa.ml.Linear(2, 2, seed=11, runtime=self.runtime)
+		c1_a = oa.ml.Linear(3, 1, seed=22, runtime=self.runtime)
+		c2_a = oa.ml.Linear(3, 1, seed=33, runtime=self.runtime)
+		t1_a = oa.ml.Linear(3, 1, seed=44, runtime=self.runtime)
+		t2_a = oa.ml.Linear(3, 1, seed=55, runtime=self.runtime)
+		aopt_a = oa.ml.AdamW(act_a.all_parameters(), learning_rate=3.0e-3)
+		copt_a = oa.ml.AdamW(c1_a.all_parameters() + c2_a.all_parameters(), learning_rate=3.0e-3)
+		tr_a = oa.ml.SacTrainer(act_a, c1_a, c2_a, t1_a, t2_a, aopt_a, copt_a, rep_a, trainer_cfg, runtime=self.runtime)
+		for _ in range(3):
+			self.assertTrue(tr_a.update())
+		rep_a.append(make_mid())
+		for _ in range(3):
+			self.assertTrue(tr_a.update())
+		self.assertTrue(tr_a.is_done())
+		ref_all = [
+			p.data().read_f32()
+			for m in (act_a, c1_a, c2_a, t1_a, t2_a)
+			for p in m.all_parameters()
+		]
+
+		with TemporaryDirectory() as directory:
+			root = Path(directory)
+			rep_b1 = oa.ml.ReplayBuffer(replay_cfg, runtime=self.runtime)
+			fill(rep_b1)
+			act_b1 = oa.ml.Linear(2, 2, seed=11, runtime=self.runtime)
+			c1_b1 = oa.ml.Linear(3, 1, seed=22, runtime=self.runtime)
+			c2_b1 = oa.ml.Linear(3, 1, seed=33, runtime=self.runtime)
+			t1_b1 = oa.ml.Linear(3, 1, seed=44, runtime=self.runtime)
+			t2_b1 = oa.ml.Linear(3, 1, seed=55, runtime=self.runtime)
+			aopt_b1 = oa.ml.AdamW(act_b1.all_parameters(), learning_rate=3.0e-3)
+			copt_b1 = oa.ml.AdamW(c1_b1.all_parameters() + c2_b1.all_parameters(), learning_rate=3.0e-3)
+			tr_b1 = oa.ml.SacTrainer(
+				act_b1, c1_b1, c2_b1, t1_b1, t2_b1, aopt_b1, copt_b1, rep_b1, trainer_cfg, runtime=self.runtime,
+			)
+			for _ in range(3):
+				self.assertTrue(tr_b1.update())
+			completed = tr_b1.completed_updates()
+			self.assertEqual(completed, 3)
+			oa.ml.save_checkpoint(str(root / "actor.oam"), act_b1.all_parameters(), aopt_b1)
+			oa.ml.save_checkpoint(str(root / "critics.oam"), c1_b1.all_parameters() + c2_b1.all_parameters(), copt_b1)
+			oa.ml.save_weights(str(root / "t1.oam"), t1_b1)
+			oa.ml.save_weights(str(root / "t2.oam"), t2_b1)
+			rep_b1.save(str(root / "sac.replay"))
+
+			rep_b2 = oa.ml.ReplayBuffer(replay_cfg, runtime=self.runtime)
+			rep_b2.load_into(str(root / "sac.replay"))
+			act_b2 = oa.ml.Linear(2, 2, seed=101, runtime=self.runtime)
+			c1_b2 = oa.ml.Linear(3, 1, seed=102, runtime=self.runtime)
+			c2_b2 = oa.ml.Linear(3, 1, seed=103, runtime=self.runtime)
+			t1_b2 = oa.ml.Linear(3, 1, seed=104, runtime=self.runtime)
+			t2_b2 = oa.ml.Linear(3, 1, seed=105, runtime=self.runtime)
+			aopt_b2 = oa.ml.AdamW(act_b2.all_parameters(), learning_rate=3.0e-3)
+			copt_b2 = oa.ml.AdamW(c1_b2.all_parameters() + c2_b2.all_parameters(), learning_rate=3.0e-3)
+			oa.ml.load_checkpoint(str(root / "actor.oam"), act_b2.all_parameters(), aopt_b2, runtime=self.runtime)
+			oa.ml.load_checkpoint(
+				str(root / "critics.oam"), c1_b2.all_parameters() + c2_b2.all_parameters(), copt_b2, runtime=self.runtime,
+			)
+			oa.ml.load_weights(str(root / "t1.oam"), t1_b2, runtime=self.runtime)
+			oa.ml.load_weights(str(root / "t2.oam"), t2_b2, runtime=self.runtime)
+			tr_b2 = oa.ml.SacTrainer.new_resumed(
+				act_b2, c1_b2, c2_b2, t1_b2, t2_b2, aopt_b2, copt_b2, rep_b2, trainer_cfg, completed, runtime=self.runtime,
+			)
+			rep_b2.append(make_mid())
+			for _ in range(3):
+				self.assertTrue(tr_b2.update())
+			self.assertTrue(tr_b2.is_done())
+			actual_all = [
+				p.data().read_f32()
+				for m in (act_b2, c1_b2, c2_b2, t1_b2, t2_b2)
+				for p in m.all_parameters()
+			]
+			self.assertEqual(actual_all, ref_all)
+
+
+class SliceCMetricsAndSinksTest(unittest.TestCase):
+	@classmethod
+	def setUpClass(cls) -> None:
+		cls.runtime = oa.Runtime()
+
+	def test_topk_accuracy_device_and_deferred_merge(self) -> None:
+		logits_a = oa.Matrix.new_from_f32(
+			[3, 4],
+			[
+				4.0, 4.0, 1.0, 0.0,  # label 0 -> tie at top (top-1 ok)
+				1.0, 3.0, 2.0, 0.0,  # label 2 -> 2nd (top-2 ok, top-1 miss)
+				0.0, 1.0, 2.0, 3.0,  # label 0 -> 4th
+			],
+			runtime=self.runtime,
+		)
+		labels_a = oa.Matrix.new_from_u32([3], [0, 2, 0], runtime=self.runtime)
+		logits_b = oa.Matrix.new_from_f32([1, 4], [0.0, 2.0, 5.0, 1.0], runtime=self.runtime)
+		labels_b = oa.Matrix.new_from_i32([1], [1], runtime=self.runtime)
+
+		top1 = oa.ml.TopKAccuracy(1)
+		top1.update_device(logits_a, labels_a)
+		self.assertAlmostEqual(top1.result(), 1.0 / 3.0, places=6)
+
+		top2_a = oa.ml.TopKAccuracy(2)
+		top2_a.record_device(logits_a, labels_a)
+		self.assertTrue(top2_a.has_pending())
+		top2_b = oa.ml.TopKAccuracy(2)
+		top2_b.record_device(logits_b, labels_b)
+		top2_a.merge(top2_b)
+		self.assertEqual(top2_a.samples(), 4)
+		self.assertAlmostEqual(top2_a.result(), 3.0 / 4.0, places=6)
+		self.assertFalse(top2_a.has_pending())
+
+		# Out-of-range label fails immediately on update_device.
+		bad_label = oa.Matrix.new_from_u32([1], [4], runtime=self.runtime)
+		with self.assertRaises(Exception):
+			oa.ml.TopKAccuracy(1).update_device(logits_b, bad_label)
+
+	def test_streaming_binary_curves_and_exact_roc_pr_auc(self) -> None:
+		scores = [0.95, 0.88, 0.80, 0.80, 0.62, 0.55, 0.42, 0.30, 0.18, 0.05]
+		labels = [1, 1, 1, 0, 1, 0, 0, 1, 0, 0]
+		scores_mat = oa.Matrix.new_from_f32([10], scores, runtime=self.runtime)
+		labels_mat = oa.Matrix.new_from_u32([10], labels, runtime=self.runtime)
+		exact_roc = oa.ml.metric.roc_auc(scores_mat, labels_mat)
+		exact_pr = oa.ml.metric.pr_auc(scores_mat, labels_mat)
+		self.assertGreater(exact_roc, 0.8)
+		self.assertGreater(exact_pr, 0.8)
+
+		whole = oa.ml.StreamingBinaryCurves(1024)
+		thresholds = whole.thresholds()
+		self.assertEqual(len(thresholds), 1025)
+		self.assertEqual(thresholds[0], 0.0)
+		self.assertEqual(thresholds[-1], 1.0)
+		whole.update(scores, labels)
+		self.assertEqual(whole.positives(), 5)
+		self.assertEqual(whole.negatives(), 5)
+		self.assertEqual(whole.samples(), 10)
+		self.assertAlmostEqual(whole.roc_auc(), exact_roc, delta=1e-2)
+		self.assertAlmostEqual(whole.pr_auc(), exact_pr, delta=1e-2)
+
+		part_a = oa.ml.StreamingBinaryCurves(1024)
+		part_b = oa.ml.StreamingBinaryCurves(1024)
+		part_a.update_device(
+			oa.Matrix.new_from_f32([4], scores[:4], runtime=self.runtime),
+			oa.Matrix.new_from_u8([4], labels[:4], runtime=self.runtime),
+		)
+		part_b.update_device(
+			oa.Matrix.new_from_f32([6], scores[4:], runtime=self.runtime),
+			oa.Matrix.new_from_i32([6], labels[4:], runtime=self.runtime),
+		)
+		part_a.merge(part_b)
+		self.assertEqual(part_a.roc_auc(), whole.roc_auc())
+		self.assertEqual(part_a.pr_auc(), whole.pr_auc())
+
+	def test_shared_history_bus_sinks_and_update_clocks(self) -> None:
+		from pathlib import Path
+		from tempfile import TemporaryDirectory
+
+		with TemporaryDirectory() as directory:
+			step_csv = Path(directory) / "steps.csv"
+			metrics_csv = Path(directory) / "metrics.csv"
+
+			model = oa.ml.Linear(2, 2, seed=0x5452, runtime=self.runtime)
+			params = model.all_parameters()
+			opt = oa.ml.AdamW(params, learning_rate=0.01)
+			scaler = oa.ml.GradScaler(init_scale=16.0, growth_factor=2.0, backoff_factor=0.5, growth_interval=2)
+
+			class ValCommit:
+				def on_epoch_end(self, snapshot: "oa.ml.TrainingSnapshot", ctx: "oa.ml.TrainingCallbackContext") -> None:
+					ctx.commit_metric("validation", "accuracy", 0.5 + 0.25 * snapshot.epoch)
+
+			csv_cb = oa.ml.CsvLoggerCallback(str(step_csv), metrics_path=str(metrics_csv))
+			self.assertEqual(csv_cb.metrics_path(), str(metrics_csv))
+			summary_cb = oa.ml.SummaryCallback()
+
+			cfg = oa.ml.TrainingConfig(total_steps=4, steps_per_epoch=2, batch_size=2)
+			training = oa.ml.Training(opt, cfg, runtime=self.runtime)
+			training.add_callback(ValCommit())
+			training.add_callback(csv_cb)
+			training.add_callback(summary_cb)
+
+			x = oa.Matrix.new_from_f32([2, 2], [1.0, 0.0, 0.0, 1.0], runtime=self.runtime)
+			y = oa.Matrix.new_from_u32([2], [0, 1], runtime=self.runtime)
+			stepped_flags = []
+			for step_idx in range(4):
+				self.assertTrue(training.begin_step())
+				opt.zero_grad()
+				with oa.ml.GradientTape() as tape:
+					logits = model.forward(x)
+					loss = oa.ml.loss.cross_entropy(logits, y)
+					scaled = scaler.scale_loss(loss)
+					if step_idx == 2:
+						scaled = oa.matrix.scale(scaled, 1.0e38)
+					tape.backward(scaled)
+				check = scaler.unscale_gradients(params)
+				stepped_flags.append(training.complete_step_scaled(loss, check, scaler))
+
+			self.assertEqual(stepped_flags, [True, True, False, True])
+			terminal = training.finish()
+			committed = training.committed_metrics()
+
+			self.assertEqual(terminal.step_count, 4)
+			self.assertEqual(terminal.attempted_updates, 4)
+			self.assertEqual(terminal.applied_updates, 3)
+			self.assertEqual(terminal.skipped_updates, 1)
+
+			metrics_lines = metrics_csv.read_text().splitlines()
+			self.assertEqual(metrics_lines[0], "epoch,step,split,name,value")
+			self.assertEqual(len(metrics_lines), len(committed) + 1)
+
+			summary_metrics = summary_cb.committed_metrics()
+			self.assertTrue(any(m.split == "validation" and m.name == "accuracy" for m in summary_metrics))
+			self.assertTrue(any(m.split == "train" and m.name == "skipped_updates" and m.value == 1.0 for m in summary_metrics))
+			report = summary_cb.render_report(terminal, cfg)
+			self.assertIn("3 applied / 1 skipped updates", report)
+			self.assertIn("Metrics:", report)

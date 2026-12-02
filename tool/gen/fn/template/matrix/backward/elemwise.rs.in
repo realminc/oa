@@ -113,6 +113,22 @@ let input_gradient = matrix::div(output_gradient, &matrix::scale(output, 2.0)?)?
 Ok(input_gradient)
 }
 
+// @operation pow
+// @fields input,output_id,exponent
+/// Compute the pow adjoint using the admitted device operations.
+///
+/// This numerical provider does not inspect or mutate a gradient tape.
+pub(crate) fn pow_backward(input: &Matrix, output_gradient: &Matrix, exponent: f32) -> Result<Matrix> {
+if exponent == 0.0 {
+	return matrix::scale(output_gradient, 0.0);
+}
+if exponent == 1.0 {
+	return Ok(output_gradient.clone());
+}
+let deriv = matrix::scale(&matrix::pow(input, exponent - 1.0)?, exponent)?;
+matrix::mul(output_gradient, &deriv)
+}
+
 // @operation clamp_max
 // @fields input,output_id,maximum
 /// Compute the clamp_max adjoint using the admitted device operations.

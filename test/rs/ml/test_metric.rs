@@ -560,3 +560,243 @@ test_vk!(
 		Ok(())
 	}
 );
+
+test_vk!(
+	topk_accuracy_record_device_and_captured_counter_match_exact_oracle,
+	runtime,
+	{
+		// Exact inclusive host oracle: a sample is top-k correct when fewer than k
+		// classes have a logit strictly greater than the target class logit.
+		let host_topk_correct = |logits: &[f32], labels: &[i64], classes: usize, k: usize| -> u64 {
+			let mut correct = 0_u64;
+			for (row, &label) in labels.iter().enumerate() {
+				let row_slice = &logits[row * classes..(row + 1) * classes];
+				let target = row_slice[label as usize];
+				let strictly_above = row_slice.iter().filter(|&&v| v > target).count();
+				if strictly_above < k {
+					correct += 1;
+				}
+			}
+			correct
+		};
+
+		// Two uneven odd-shape batches covering ties, negative logits, and all 3 label dtypes.
+		const CLASSES: usize = 7;
+		let logits_a: [f32; 5 * CLASSES] = [
+			1.0, 2.0, 2.0, -1.0, 0.5, -3.0, 0.0, // label 1 -> tie at top (strictly_above=0)
+			-5.0, -2.0, -1.0, -3.0, -4.0, -6.0, -7.0, // label 3 -> 3rd (-1,-2 strictly above => 2)
+			0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, // all tied (strictly_above=0)
+			9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, // label 6 -> 7th (strictly_above=6)
+			-0.1, 3.5, 3.4, 3.4, 1.0, 0.0, -2.0, // label 2 -> tie for 2nd (strictly_above=1)
+		];
+		let labels_a_i64: [i64; 5] = [1, 3, 4, 6, 2];
+		let logits_b: [f32; 3 * CLASSES] = [
+			4.0, 1.0, 4.0, 2.0, 0.0, -1.0, 3.0, // label 6 -> 3rd (4.0, 4.0 strictly above => 2)
+			0.0, 5.0, 1.0, 2.0, 3.0, 4.0, -1.0, // label 5 -> 2nd (5.0 strictly above => 1)
+			-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -0.5, // label 6 -> 1st (strictly_above=0)
+		];
+		let labels_b_i64: [i64; 3] = [6, 5, 6];
+
+		let mat_logits_a = oa::Matrix::new_from_f32([5, CLASSES], &logits_a)?;
+		let mat_logits_b = oa::Matrix::new_from_f32([3, CLASSES], &logits_b)?;
+		let mat_labels_a_u8 = oa::Matrix::new_from_slice([5], &[1_u8, 3, 4, 6, 2])?;
+		let mat_labels_b_u32 = oa::Matrix::new_from_slice([3], &[6_u32, 5, 6])?;
+		let mat_labels_b_i32 = oa::Matrix::new_from_slice([3], &[6_i32, 5, 6])?;
+
+		for k in [1_usize, 2, 3, 7] {
+			let expected_a = host_topk_correct(&logits_a, &labels_a_i64, CLASSES, k);
+			let expected_b = host_topk_correct(&logits_b, &labels_b_i64, CLASSES, k);
+			let expected_ratio = (expected_a + expected_b) as f64 / 8.0;
+
+			// Direct device counters across U8, U32, and I32 label dtypes.
+			let (c_a, inv_a) =
+				oa::ml::matrix::topk_accuracy_count_checked(&mat_logits_a, &mat_labels_a_u8, k)?;
+			assert_eq!(c_a.read::<u32>()?[0] as u64, expected_a);
+			assert_eq!(inv_a.read::<u32>()?[0], 0);
+			let c_b_u32 = oa::ml::matrix::topk_accuracy_count(&mat_logits_b, &mat_labels_b_u32, k)?;
+			let c_b_i32 = oa::ml::matrix::topk_accuracy_count(&mat_logits_b, &mat_labels_b_i32, k)?;
+			assert_eq!(c_b_u32.read::<u32>()?[0] as u64, expected_b);
+			assert_eq!(c_b_i32.read::<u32>()?[0] as u64, expected_b);
+
+			// Deferred grouped device recording + merge with zero per-batch readback.
+			let mut acc_a = oa::ml::metric::TopKAccuracy::new(k);
+			acc_a.record_device(&mat_logits_a, &mat_labels_a_u8)?;
+			assert!(acc_a.has_pending());
+			let mut acc_b = oa::ml::metric::TopKAccuracy::new(k);
+			acc_b.record_device(&mat_logits_b, &mat_labels_b_i32)?;
+			assert!(acc_b.has_pending());
+			acc_a.merge(&mut acc_b)?;
+			assert!(acc_a.has_pending());
+			assert_eq!(acc_a.samples(), 8);
+			let actual = acc_a.result()?;
+			assert!(!acc_a.has_pending());
+			assert!(
+				(actual - expected_ratio).abs() < 1.0e-12,
+				"top-{k}: actual {actual} != expected {expected_ratio}"
+			);
+		}
+
+		// Negative I32 and out-of-range labels fail on resolve() / result().
+		let negative_i32 = oa::Matrix::new_from_slice([3], &[0_i32, -1, 2])?;
+		let mut bad = oa::ml::metric::TopKAccuracy::new(2);
+		bad.record_device(&mat_logits_b, &negative_i32)?;
+		assert_eq!(
+			bad
+				.resolve()
+				.expect_err("negative I32 label must fail on resolve")
+				.kind(),
+			oa::ErrorKind::InvalidArgument
+		);
+
+		// Captured TrainingProgram composes topk_accuracy_count with training_accumulate
+		// across replays without per-step host readback.
+		let input = oa::Matrix::new_from_f32([2, 3], &[1.0, 0.0, -1.0, -1.0, 0.5, 1.0])?;
+		let target = oa::Matrix::new_from_slice([2], &[0_u32, 2])?;
+		let layer = oa::ml::nn::Linear::new_with_seed(3, 4, 0x7091)?;
+		let mut optimizer = oa::ml::AdamW::new(layer.parameters(), 0.01)?;
+		let mirror = oa::ml::nn::Linear::new_with_seed(3, 4, 0x7091)?;
+		let mut mirror_opt = oa::ml::AdamW::new(mirror.parameters(), 0.01)?;
+		let accumulator = oa::Matrix::new_from_f32([1], &[0.0])?;
+		let cursor = oa::Matrix::new_from_slice([2], &[0_u32, 0])?;
+		let mut program = oa::ml::TrainingProgram::capture(&runtime, &mut optimizer, || {
+			let tape = oa::ml::GradientTape::new();
+			let logits = layer.forward(&input)?;
+			let loss = oa::ml::loss::cross_entropy(&logits, &target)?;
+			tape.backward(&loss)?;
+			let count = oa::ml::matrix::topk_accuracy_count(&logits, &target, 2)?;
+			let count_f32 = oa::matrix::cast_i32_f32(&count)?;
+			oa::ml::matrix::training_accumulate(&accumulator, &count_f32, &cursor, 1.0)?;
+			Ok(loss)
+		})?;
+		let mut expected_total = 0_u64;
+		for _ in 0..3 {
+			program.replay_and_wait(&runtime, &mut optimizer)?;
+			mirror_opt.zero_grad();
+			let tape = oa::ml::GradientTape::new();
+			let logits = mirror.forward(&input)?;
+			let loss = oa::ml::loss::cross_entropy(&logits, &target)?;
+			expected_total +=
+				oa::ml::matrix::topk_accuracy_count(&logits, &target, 2)?.read::<u32>()?[0] as u64;
+			tape.backward(&loss)?;
+			drop(loss);
+			mirror_opt.step()?;
+		}
+		assert_eq!(accumulator.read_f32()?[0], expected_total as f32);
+		Ok(())
+	}
+);
+
+test_vk!(
+	streaming_binary_curves_matches_exact_host_roc_and_pr_auc_and_merges_identically,
+	runtime,
+	{
+		let _ = &runtime;
+		let scores: [f32; 20] = [
+			0.95, 0.90, 0.85, 0.85, 0.78, 0.72, 0.65, 0.60, 0.55, 0.55, 0.50, 0.44, 0.40, 0.35, 0.30,
+			0.25, 0.20, 0.15, 0.10, 0.05,
+		];
+		let labels: [u32; 20] = [1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0];
+
+		// Exact-host ROC-AUC and PR-AUC with ties.
+		let scores_mat = oa::Matrix::new_from_f32([20], &scores)?;
+		let labels_mat = oa::Matrix::new_from_slice([20], &labels)?;
+		let exact_roc = oa::ml::metric::roc_auc(&scores_mat, &labels_mat)? as f64;
+		let exact_pr = oa::ml::metric::pr_auc(&scores_mat, &labels_mat)? as f64;
+		// Independent tie-grouped step-wise average precision reference:
+		// sorted scores have 8 positives; distinct tie groups in descending score order.
+		let mut order: Vec<usize> = (0..scores.len()).collect();
+		order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+		let total_pos = labels.iter().filter(|&&l| l == 1).count() as f64;
+		let mut tp = 0.0_f64;
+		let mut fp = 0.0_f64;
+		let mut prev_recall = 0.0_f64;
+		let mut ref_pr = 0.0_f64;
+		let mut idx = 0;
+		while idx < order.len() {
+			let s = scores[order[idx]];
+			while idx < order.len() && scores[order[idx]] == s {
+				if labels[order[idx]] == 1 {
+					tp += 1.0;
+				} else {
+					fp += 1.0;
+				}
+				idx += 1;
+			}
+			let recall = tp / total_pos;
+			let precision = tp / (tp + fp);
+			ref_pr += (recall - prev_recall) * precision;
+			prev_recall = recall;
+		}
+		assert!(
+			(exact_pr - ref_pr).abs() < 1.0e-6,
+			"exact pr_auc {exact_pr} != reference {ref_pr}"
+		);
+
+		// Streaming approximate curves with explicit threshold reporting.
+		let mut whole = oa::ml::metric::StreamingBinaryCurves::new(1024)?;
+		let thresholds = whole.thresholds();
+		assert_eq!(thresholds.len(), 1025);
+		assert_eq!(thresholds[0], 0.0);
+		assert_eq!(thresholds[1024], 1.0);
+		assert!(thresholds.windows(2).all(|w| w[0] < w[1]));
+
+		whole.update(&scores, &labels)?;
+		assert_eq!(whole.positives(), 8);
+		assert_eq!(whole.negatives(), 12);
+		assert_eq!(whole.samples(), 20);
+		assert!(
+			(whole.roc_auc() - exact_roc).abs() < 1.0e-3,
+			"streaming roc {} vs exact {}",
+			whole.roc_auc(),
+			exact_roc
+		);
+		assert!(
+			(whole.pr_auc() - exact_pr).abs() < 1.0e-3,
+			"streaming pr {} vs exact {}",
+			whole.pr_auc(),
+			exact_pr
+		);
+
+		// Unevenly partitioned device updates (U8, U32, I32) merge bitwise identically.
+		let mut p0 = oa::ml::metric::StreamingBinaryCurves::new(1024)?;
+		let mut p1 = oa::ml::metric::StreamingBinaryCurves::new(1024)?;
+		let mut p2 = oa::ml::metric::StreamingBinaryCurves::new(1024)?;
+		p0.update_device(
+			&oa::Matrix::new_from_f32([7], &scores[..7])?,
+			&oa::Matrix::new_from_slice([7], &[1_u8, 1, 1, 0, 1, 0, 1])?,
+		)?;
+		p1.update_device(
+			&oa::Matrix::new_from_f32([6], &scores[7..13])?,
+			&oa::Matrix::new_from_slice([6], &labels[7..13])?,
+		)?;
+		p2.update_device(
+			&oa::Matrix::new_from_f32([7], &scores[13..])?,
+			&oa::Matrix::new_from_slice([7], &[0_i32, 1, 0, 0, 0, 0, 0])?,
+		)?;
+		p0.merge(&p1)?;
+		p0.merge(&p2)?;
+		assert_eq!(p0.roc_auc().to_bits(), whole.roc_auc().to_bits());
+		assert_eq!(p0.pr_auc().to_bits(), whole.pr_auc().to_bits());
+
+		// Custom range clamping, empty/single-class NaN, and invalid input rejections.
+		let mut ranged = oa::ml::metric::StreamingBinaryCurves::with_range(64, -2.0, 2.0)?;
+		ranged.update(&[-5.0, 5.0], &[0, 1])?;
+		assert_eq!(ranged.roc_auc(), 1.0);
+		assert_eq!(ranged.pr_auc(), 1.0);
+		ranged.reset();
+		assert!(ranged.roc_auc().is_nan());
+		assert!(ranged.pr_auc().is_nan());
+		ranged.update(&[0.5, 0.8], &[1, 1])?;
+		assert!(ranged.roc_auc().is_nan());
+		assert_eq!(ranged.pr_auc(), 1.0);
+
+		let other_bins = oa::ml::metric::StreamingBinaryCurves::new(32)?;
+		assert!(whole.merge(&other_bins).is_err());
+		assert!(whole.update(&[f32::NAN], &[1]).is_err());
+		assert!(whole.update(&[0.5], &[2]).is_err());
+		let two_scores = oa::Matrix::new_from_f32([2], &[0.5, 0.2])?;
+		let two_zeros = oa::Matrix::new_from_slice([2], &[0_u32, 0])?;
+		assert!(oa::ml::metric::pr_auc(&two_scores, &two_zeros).is_err());
+		Ok(())
+	}
+);

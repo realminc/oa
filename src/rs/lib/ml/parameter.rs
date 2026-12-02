@@ -72,7 +72,8 @@ impl Parameter {
 		self.inner.borrow().requires_grad
 	}
 
-	pub(crate) fn same_as(&self, other: &Self) -> bool {
+	/// Return whether both handles refer to the same live parameter cell.
+	pub fn same_as(&self, other: &Self) -> bool {
 		Rc::ptr_eq(&self.inner, &other.inner)
 	}
 
@@ -159,7 +160,8 @@ impl Parameter {
 		self.inner.borrow_mut().gradient = Some(gradient);
 	}
 
-	pub(crate) fn clear_gradient(&self) {
+	/// Clear any accumulated gradient without changing `requires_grad`.
+	pub fn clear_gradient(&self) {
 		self.inner.borrow_mut().gradient = None;
 	}
 }

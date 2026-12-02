@@ -1283,6 +1283,7 @@ struct RuntimeState {
 	device: Arc<Device>,
 	next_epoch: u64,
 	capture_active: bool,
+	capture_generation: u64,
 	/// Active deferred secret-lowering batch. While set, every recorded
 	/// submission defers into this ordered batch instead of queueing.
 	secret_scope: Option<SecretScopeState>,
@@ -1295,6 +1296,10 @@ struct RuntimeState {
 	/// codec. A failed-load snapshot must never replace another writer's
 	/// qualified observations, so persistence preserves that section verbatim.
 	matmul_route_section_corrupt: bool,
+	/// Active runtime-scoped precision override installed by
+	/// [`crate::ml::PrecisionScope`]. Stored inside `RuntimeState` to keep
+	/// `RuntimeHandle` a single pointer.
+	precision_override: std::cell::Cell<Option<crate::ml::StoragePrecision>>,
 }
 
 /// Classification metadata for one deferred node. The scope records whether a
@@ -1798,10 +1803,12 @@ impl Runtime {
 				device,
 				next_epoch: 0,
 				capture_active: false,
+				capture_generation: 0,
 				secret_scope: None,
 				compose_images: RefCell::new(Vec::new()),
 				matmul_route_cache,
 				matmul_route_section_corrupt,
+				precision_override: std::cell::Cell::new(None),
 			})),
 		};
 		Ok(Self {
@@ -2183,6 +2190,25 @@ impl RuntimeHandle {
 	/// device contract only — the caller decides how a request is resolved.
 	pub(crate) fn fp16_storage_capable(&self) -> bool {
 		self.matmul_device_contract().caps_mask & super::dna::provider::blas::CAP_F16_STORAGE != 0
+	}
+
+	/// Return the active runtime-scoped precision override, if a
+	/// [`crate::ml::PrecisionScope`] is entered on this runtime.
+	pub(crate) fn precision_override(&self) -> Option<crate::ml::StoragePrecision> {
+		self.state.borrow().precision_override.get()
+	}
+
+	/// Install or restore the runtime-scoped precision override and return the
+	/// previous value. Never submits or waits on Vulkan work.
+	pub(crate) fn replace_precision_override(
+		&self,
+		override_value: Option<crate::ml::StoragePrecision>,
+	) -> Option<crate::ml::StoragePrecision> {
+		self
+			.state
+			.borrow()
+			.precision_override
+			.replace(override_value)
 	}
 
 	/// Admits and lazily builds one kernel's pipeline against the live device
@@ -2844,6 +2870,11 @@ impl RuntimeHandle {
 
 	pub(crate) fn capture_active(&self) -> bool {
 		self.state.borrow().capture_active
+	}
+
+	pub(crate) fn capture_generation(&self) -> Option<u64> {
+		let state = self.state.borrow();
+		state.capture_active.then_some(state.capture_generation)
 	}
 
 	pub(crate) fn begin_semantic_lowering(&self) -> Result<SemanticLoweringScope> {
@@ -4147,6 +4178,7 @@ impl CaptureGuard {
 			}
 			state.session.begin_capture()?;
 			state.capture_active = true;
+			state.capture_generation = state.capture_generation.wrapping_add(1).max(1);
 		}
 		let descriptor_writes_before = runtime.descriptor_write_count();
 		Ok(Self {

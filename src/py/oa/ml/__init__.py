@@ -1,6 +1,7 @@
 """Machine-learning operations matching Rust :mod:`oa::ml`."""
 
 from . import byte, flow, loss, matrix, metric, nn, rl
+from .nn import Module, ScopedEval
 from .._native import (
 	CategoricalActorCritic,
 	CategoricalActorCriticConfig,
@@ -51,21 +52,35 @@ from .._native import (
 	CosineWarmRestartsScheduler,
 	CyclicMode,
 	CyclicScheduler,
+	EffectivePrecision,
+	GradScaler,
+	PrecisionPolicy,
+	PrecisionScope,
+	StoragePrecision,
 	LinearWarmupCosineScheduler,
+	LossReduction,
 	Muon,
 	OneCycleScheduler,
 	Parameter,
+	ParameterGroup,
 	PlateauMode,
 	ReduceOnPlateauScheduler,
 	Sgd,
+	TrainingCommandDisposition,
+	TrainingCommandResult,
 	TrainingSession,
 	TrainingSessionConfig,
 	TrainingSessionSnapshot,
 	TrainingState,
 	WarmupScheduler,
+	ml_capture_rng_states as capture_rng_states,
 	ml_clip_grad_norm as clip_grad_norm,
+	ml_clip_parameter_grad_norm as clip_parameter_grad_norm,
 	ml_load_checkpoint as load_checkpoint,
+	ml_load_weights as load_weights,
+	ml_restore_rng_states as restore_rng_states,
 	ml_save_checkpoint as save_checkpoint,
+	ml_save_weights as save_weights,
 )
 # ── Flow matching ─────────────────────────────────────────────────────────────
 from .._native import (
@@ -136,6 +151,7 @@ from .._native import (
 from .._native import (
 	AccuracyMetric,
 	AccuracyObserver,
+	CaptureEligibility,
 	CommittedMetric,
 	CsvLoggerCallback,
 	DqnTrainerConfig,
@@ -159,6 +175,8 @@ from .._native import (
 	SacTrainerConfig,
 	SacTrainerMetrics,
 	SequentialScheduler,
+	StreamingBinaryCurves,
+	TopKAccuracy,
 	TrainingPhase,
 	Training,
 	TrainingCallbackContext,
@@ -180,6 +198,7 @@ from .._native import (
 # ── Checkpoint manager ────────────────────────────────────────────────────────
 from .._native import (
 	CheckpointManager,
+	RunState,
 )
 # ── Training program ──────────────────────────────────────────────────────────
 from .._native import (
@@ -191,13 +210,23 @@ from .._native import (
 )
 
 __all__ = [
+	# Precision & capture eligibility
+	"CaptureEligibility",
+	"EffectivePrecision",
+	"PrecisionPolicy",
+	"PrecisionScope",
+	"StoragePrecision",
 	# Optimizers
 	"Adam",
 	"AdamW",
+	"GradScaler",
+	"LossReduction",
 	"Muon",
 	"Parameter",
+	"ParameterGroup",
 	"Sgd",
 	"clip_grad_norm",
+	"clip_parameter_grad_norm",
 	# LR schedulers
 	"CosineScheduler",
 	"CosineWarmRestartsScheduler",
@@ -210,6 +239,8 @@ __all__ = [
 	"SequentialScheduler",
 	"WarmupScheduler",
 	# Training loop / session
+	"TrainingCommandDisposition",
+	"TrainingCommandResult",
 	"TrainingSession",
 	"TrainingSessionConfig",
 	"TrainingSessionSnapshot",
@@ -222,8 +253,13 @@ __all__ = [
 	# Checkpoint
 	"CheckpointManager",
 	"CheckpointManagerConfig",
+	"RunState",
+	"capture_rng_states",
 	"load_checkpoint",
+	"load_weights",
+	"restore_rng_states",
 	"save_checkpoint",
+	"save_weights",
 	# Training data / callbacks / metrics
 	"CsvLoggerCallback",
 	"DqnTrainerConfig",
@@ -248,7 +284,9 @@ __all__ = [
 	"SacTrainerMetrics",
 	"TrainingPhase",
 	"TrainingSnapshot",
+	"StreamingBinaryCurves",
 	"SummaryCallback",
+	"TopKAccuracy",
 	"ValidationCallback",
 	"ValidationMetric",
 	"ValidationResult",
@@ -299,6 +337,7 @@ __all__ = [
 	"Mamba3Config",
 	"Mamba3State",
 	"MaxPool2d",
+	"Module",
 	"Moe",
 	"MoeRouteStats",
 	"MultiHeadAttention",
@@ -309,6 +348,7 @@ __all__ = [
 	"Rnn",
 	"RnnCell",
 	"Rope",
+	"ScopedEval",
 	"Sequential",
 	"Silu",
 	"Softmax",

@@ -243,6 +243,16 @@ impl PythonSummaryCallback {
 		}
 	}
 
+	/// Return the latest committed metrics observed from the shared bus.
+	pub fn committed_metrics(&self) -> Vec<PythonCommittedMetric> {
+		self
+			.inner
+			.committed_metrics()
+			.iter()
+			.map(PythonCommittedMetric::from_inner)
+			.collect()
+	}
+
 	/// Format the complete summary without writing it.
 	pub fn render_report(
 		&self,
@@ -344,6 +354,20 @@ impl PythonEarlyStoppingCallback {
 		self.inner.bad_epochs()
 	}
 
+	/// Capture `(best, bad_epochs)` criteria for `.runstate` persistence.
+	pub fn capture_state(&self) -> (f64, u64) {
+		let state = self.inner.capture_state();
+		(state.best, state.bad_epochs)
+	}
+
+	/// Restore `(best, bad_epochs)` criteria from a `.runstate` companion.
+	pub fn restore_state(&mut self, best: f64, bad_epochs: u64) -> PyResult<()> {
+		self
+			.inner
+			.restore_state(oa::ml::EarlyStoppingState { best, bad_epochs })
+			.map_err(python_error)
+	}
+
 	pub fn __repr__(&self) -> String {
 		format!(
 			"EarlyStoppingCallback(best={:.6}, bad_epochs={})",
@@ -366,17 +390,29 @@ pub(crate) struct PythonCsvLoggerCallback {
 
 #[pymethods]
 impl PythonCsvLoggerCallback {
-	/// Construct a logger that will write (and truncate) `path` on training begin.
+	/// Construct a logger that will write (and truncate) `path` on training begin,
+	/// optionally streaming committed epoch/bus metrics into `metrics_path`.
 	#[new]
-	pub fn new(path: &str) -> Self {
-		Self {
-			inner: oa::ml::CsvLoggerCallback::new(path),
+	#[pyo3(signature = (path, metrics_path = None))]
+	pub fn new(path: &str, metrics_path: Option<&str>) -> Self {
+		let mut inner = oa::ml::CsvLoggerCallback::new(path);
+		if let Some(mp) = metrics_path {
+			inner = inner.with_metrics_path(mp);
 		}
+		Self { inner }
 	}
 
 	/// Return the configured output path.
 	pub fn path(&self) -> String {
 		self.inner.path().to_string_lossy().into_owned()
+	}
+
+	/// Return the optional committed-metrics companion CSV path.
+	pub fn metrics_path(&self) -> Option<String> {
+		self
+			.inner
+			.metrics_path()
+			.map(|path| path.to_string_lossy().into_owned())
 	}
 
 	pub fn __repr__(&self) -> String {

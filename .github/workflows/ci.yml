@@ -271,7 +271,7 @@ jobs:
           cp README.md LICENSE NOTICE.md stage/oa-distro/usr/share/doc/oa/
 
           MAINT="Empyrealm <realminc.depravity737@passinbox.com>"
-          URL="https://github.com/realminc/oa"; LIC="BUSL-1.1"
+          URL="https://github.com/realminc/oa"; LIC="Apache-2.0"
           pkg() {  # pkg <target> <name> <root> <desc> <dep...>
             local tgt="$1" name="$2" root="$3" desc="$4"; shift 4
             local deps=(); local d; for d in "$@"; do deps+=(--depends "$d"); done

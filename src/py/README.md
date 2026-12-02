@@ -1,5 +1,7 @@
 # OA Python SDK
 
+[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/oa/)
+
 `oapython` is the native Python distribution for the Rust OA runtime. It
 installs the `oa` import package and mirrors Rust's public module structure:
 
@@ -31,7 +33,8 @@ observation through `read_f32()` or `to_list()` is the synchronization boundary.
 The canonical PyO3 implementation lives in `pyo3/`. Root
 `../pyproject.toml` and `../uv.lock` own packaging and environment
 metadata; this directory owns the importable `oa` package and the native
-extension crate. Python examples and tutorials live under `sdk/py/`.
+extension crate. Runnable examples and tutorials live in the standalone
+`oasdk` companion repository.
 
 Build from the repository root with:
 
@@ -66,7 +69,9 @@ values/codecs/transforms, Audio values/codecs/DSP/capture/playback,
 cryptography, vision metrics, and the current Video surface.
 
 Neural-network modules, optimizers, training sessions and programs, callbacks,
-reinforcement-learning trainers, flow matching, and SDK NLP recipes remain
+reinforcement-learning trainers, precision policies, and flow matching remain
 experimental. Python targets compute, ML, media, Plot, and Viewer preview;
 low-level Vulkan and UI construction remain Rust-only. Capability admission and
 hardware qualification are separate from binding availability.
+
+OA is licensed under the Apache License, Version 2.0. See `LICENSE`.

@@ -345,16 +345,24 @@ impl GradScaler {
 	///
 	/// Returns an error when runtime recording or allocation fails.
 	pub fn unscale_gradients(&self, parameters: &[Parameter]) -> Result<Matrix> {
-		let inverse_scale = match &self.device_state {
-			Some(state) => detach(&state.scale.reciprocal()?)?,
-			None => Matrix::new_from_slice(vec![], &[1.0 / self.scale])?,
+		let mut inverse_scale = match &self.device_state {
+			Some(state) => Some(detach(&state.scale.reciprocal()?)?),
+			None => None,
 		};
 		let mut check: Option<Matrix> = None;
 		for parameter in parameters {
 			let Some(gradient) = parameter.gradient() else {
 				continue;
 			};
-			let unscaled = detach(&gradient.mul(&inverse_scale)?)?;
+			let inverse_scale = match &inverse_scale {
+				Some(scale) => scale,
+				None => inverse_scale.insert(Matrix::new_from_slice_handle(
+					gradient.runtime(),
+					vec![],
+					&[1.0 / self.scale],
+				)?),
+			};
+			let unscaled = detach(&gradient.mul(inverse_scale)?)?;
 			let gradient_sum = detach(&unscaled.sum(-1)?)?;
 			parameter.set_gradient(unscaled);
 			check = Some(match check {

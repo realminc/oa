@@ -659,3 +659,50 @@ test_vk!(prefetch_loader_uploads_collated_batches, runtime, {
 	assert!(loader.next_batch_on(&runtime)?.is_none());
 	Ok(())
 });
+
+#[test]
+fn prefetch_loader_seek_restores_exact_batch_sequence() -> oa::Result<()> {
+	let dataset = std::sync::Arc::new(host_dataset(16));
+	let config = prefetch_config(4, true, false);
+	let drain = |loader: &mut oa::data::PrefetchDataLoader| -> oa::Result<Vec<i64>> {
+		let mut order = Vec::new();
+		while let Some(batch) = loader.next_batch()? {
+			order.extend(host_first_column(&batch).iter().map(|&v| v as i64));
+		}
+		Ok(order)
+	};
+	let mut original = oa::data::PrefetchDataLoader::new(dataset.clone(), config, 2)?;
+	assert_eq!(original.current_batch(), 0);
+	original.reset_epoch(1)?;
+	assert_eq!(original.current_batch(), 0);
+	assert!(original.next_batch()?.is_some());
+	assert_eq!(original.current_batch(), 1);
+	assert!(original.next_batch()?.is_some());
+	let cursor = original.current_batch();
+	assert_eq!(cursor, 2);
+
+	let mut restored = oa::data::PrefetchDataLoader::new(dataset.clone(), config, 2)?;
+	restored.seek(1, cursor)?;
+	assert_eq!(restored.current_batch(), cursor);
+	let continued = drain(&mut restored)?;
+	let remaining = drain(&mut original)?;
+	assert_eq!(continued, remaining);
+	assert_eq!(continued.len(), 8);
+	assert_eq!(restored.current_batch(), restored.num_batches());
+	assert!(restored.next_batch()?.is_none());
+	assert_eq!(restored.current_batch(), restored.num_batches());
+
+	// Out-of-range seeks must fail without corrupting the active cursor.
+	assert!(restored.seek(1, -1).is_err());
+	assert!(restored.seek(1, restored.num_batches() + 1).is_err());
+	assert_eq!(restored.current_batch(), restored.num_batches());
+
+	// Seeking to epoch 0 cursor 0 reproduces the initial epoch order exactly.
+	let mut base = oa::data::PrefetchDataLoader::new(dataset.clone(), config, 2)?;
+	let base_order = drain(&mut base)?;
+	let mut replayed = oa::data::PrefetchDataLoader::new(dataset, config, 2)?;
+	replayed.seek(0, 0)?;
+	assert_eq!(replayed.current_batch(), 0);
+	assert_eq!(drain(&mut replayed)?, base_order);
+	Ok(())
+}

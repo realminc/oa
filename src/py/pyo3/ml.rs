@@ -6,6 +6,7 @@ mod checkpoint_fns;
 mod nn;
 mod ops;
 mod optim;
+pub(crate) mod precision;
 pub(crate) mod rl;
 mod tokenizer;
 pub(crate) mod training;
@@ -17,6 +18,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	tokenizer::register(module)?;
 	autograd::register(module)?;
 	optim::register(module)?;
+	precision::register(module)?;
 	checkpoint::register(module)?;
 	checkpoint_fns::register(module)?;
 	training::register(module)?;

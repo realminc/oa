@@ -79,8 +79,11 @@ impl PixelShuffle {
 			}
 		}
 		let flat = input.reshape([batch, packed * height * width])?;
-		let index_matrix =
-			Matrix::new_from_slice([batch, channels * out_height * out_width], &indices)?;
+		let index_matrix = Matrix::new_from_slice_handle(
+			input.runtime(),
+			vec![batch, channels * out_height * out_width],
+			&indices,
+		)?;
 		let gathered = matrix::gather_last_dim(&flat, &index_matrix)?;
 		gathered.reshape([batch, channels, out_height, out_width])
 	}
@@ -172,8 +175,9 @@ impl PixelUnshuffle {
 			}
 		}
 		let flat = input.reshape([batch, channels * height * width])?;
-		let index_matrix = Matrix::new_from_slice(
-			[batch, channels * squared * out_height * out_width],
+		let index_matrix = Matrix::new_from_slice_handle(
+			input.runtime(),
+			vec![batch, channels * squared * out_height * out_width],
 			&indices,
 		)?;
 		let gathered = matrix::gather_last_dim(&flat, &index_matrix)?;

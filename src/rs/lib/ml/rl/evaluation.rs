@@ -48,9 +48,9 @@ pub struct PolicyEvaluationMetrics {
 
 /// Deterministically evaluate a categorical policy and return compact telemetry.
 ///
-/// The complete horizon is recorded and submitted once, followed by one exact
-/// wait and three compact rollout readbacks. Greedy action selection uses the
-/// donor temperature-zero route. The environment remains open and idle.
+/// Bounded recording batches share one rollout buffer and carry the lane state
+/// across submissions. Greedy action selection uses the donor temperature-zero
+/// route. The environment remains open and idle after the final readbacks.
 ///
 /// # Errors
 ///
@@ -91,20 +91,36 @@ pub fn evaluate_categorical(
 		},
 	)?;
 
-	if let Err(error) = record_categorical_evaluation(
-		environment,
-		model,
-		config,
-		environments,
-		observation_elements,
-		&mut rollout,
-	) {
-		let _ = environment.cancel();
-		rollout.abort_unsubmitted();
-		return Err(error);
+	// Bound the number of transient policy and append commands retained by
+	// a single recording while preserving the original episode sequence.
+	const RECORDING_STEPS: usize = 32;
+	for start in (0..config.horizon).step_by(RECORDING_STEPS) {
+		let steps = (config.horizon - start).min(RECORDING_STEPS);
+		let recorded = (|| {
+			if start == 0 {
+				environment.reset(config.seed)?;
+				rollout.reset()?;
+			} else {
+				environment.begin()?;
+			}
+			record_categorical_evaluation(
+				environment,
+				model,
+				steps,
+				config.seed,
+				environments,
+				observation_elements,
+				&mut rollout,
+			)
+		})();
+		if let Err(error) = recorded {
+			let _ = environment.cancel();
+			rollout.abort_unsubmitted();
+			return Err(error);
+		}
+		let event = environment.submit()?;
+		environment.wait(&event)?;
 	}
-	let event = environment.submit()?;
-	environment.wait(&event)?;
 	let reward = rollout.batch().reward().read_f32()?;
 	let terminated = rollout.batch().terminated().read::<u8>()?;
 	let truncated = rollout.batch().truncated().read::<u8>()?;
@@ -120,18 +136,17 @@ pub fn evaluate_categorical(
 fn record_categorical_evaluation(
 	environment: &mut dyn Environment,
 	model: &dyn ActorCritic,
-	config: PolicyEvaluationConfig,
+	steps: usize,
+	seed: u64,
 	environments: usize,
 	observation_elements: usize,
 	rollout: &mut RolloutBuffer,
 ) -> Result<()> {
-	environment.reset(config.seed)?;
-	rollout.reset()?;
-	for _ in 0..config.horizon {
+	for _ in 0..steps {
 		let observation = environment.observation().clone();
 		let flat = matrix::reshape(&observation, [environments, observation_elements])?;
 		let network = model.evaluate(&flat)?;
-		let action = matrix::sample_logits(&network.logits, 0.0, 0, 1.0, config.seed)?;
+		let action = matrix::sample_logits(&network.logits, 0.0, 0, 1.0, seed)?;
 		let selected = policy::evaluate_categorical(&network.logits, &action, &network.value)?;
 		let transition = environment.step(&action)?;
 		rollout.append(&RolloutTransition::new(

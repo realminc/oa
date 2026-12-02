@@ -34,7 +34,7 @@ mod training;
 mod upsample;
 mod vq;
 pub(in crate::ml) use training::sample_categorical_cursor;
-pub use training::training_accumulate;
+pub use training::{topk_accuracy_count, topk_accuracy_count_checked, training_accumulate};
 
 pub use super::types::{
 	BatchNorm2dResult, Mamba3PreprocessConfig, Mamba3PreprocessResult, MaxPool2dResult, SsmConfig,

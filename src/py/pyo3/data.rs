@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use oa::data::Dataset;
+use oa::data::{Dataset, HostDataset, HostSample, HostTensor, HostValues};
 use pyo3::{exceptions::PyValueError, prelude::*};
 
 use crate::{error::python_error, matrix::PythonMatrix, runtime::PythonRuntime};
@@ -436,6 +436,331 @@ impl PythonDataLoader {
 	}
 }
 
+// ── Async PrefetchDataLoader ──────────────────────────────────────────────────
+
+struct DenseHostDataset {
+	x: HostTensor,
+	y: Option<HostTensor>,
+}
+
+impl DenseHostDataset {
+	fn new(x: HostTensor, y: Option<HostTensor>) -> oa::Result<Self> {
+		if x.shape.is_empty() || x.shape[0] == 0 {
+			return Err(oa::Error::invalid_argument(
+				"prefetch dataset requires a nonempty [N, ...] feature tensor",
+			));
+		}
+		if let Some(target) = &y
+			&& (target.shape.is_empty() || target.shape[0] != x.shape[0])
+		{
+			return Err(oa::Error::invalid_argument(
+				"prefetch dataset targets must have leading dimension matching inputs",
+			));
+		}
+		Ok(Self { x, y })
+	}
+
+	fn slice_tensor(tensor: &HostTensor, index: usize) -> oa::Result<HostTensor> {
+		let stride: usize = tensor.shape[1..].iter().product();
+		let start = index
+			.checked_mul(stride)
+			.ok_or_else(|| oa::Error::invalid_argument("host dataset sample offset overflow"))?;
+		let values = match &tensor.values {
+			HostValues::F32(v) => HostValues::F32(v[start..start + stride].to_vec()),
+			HostValues::U32(v) => HostValues::U32(v[start..start + stride].to_vec()),
+			HostValues::I32(v) => HostValues::I32(v[start..start + stride].to_vec()),
+			HostValues::U8(v) => HostValues::U8(v[start..start + stride].to_vec()),
+		};
+		HostTensor::new(tensor.shape[1..].to_vec(), values)
+	}
+}
+
+impl HostDataset for DenseHostDataset {
+	fn len(&self) -> i64 {
+		i64::try_from(self.x.shape[0]).unwrap_or(i64::MAX)
+	}
+
+	fn get_host_sample(&self, index: i64) -> oa::Result<HostSample> {
+		let count = self.len();
+		if index < 0 || index >= count {
+			return Err(oa::Error::invalid_argument(
+				"prefetch dataset index out of range",
+			));
+		}
+		let index = usize::try_from(index)
+			.map_err(|_| oa::Error::invalid_argument("prefetch dataset index out of range"))?;
+		Ok(HostSample {
+			x: Self::slice_tensor(&self.x, index)?,
+			y: self
+				.y
+				.as_ref()
+				.map(|target| Self::slice_tensor(target, index))
+				.transpose()?,
+		})
+	}
+}
+
+fn matrix_to_host_tensor(matrix: &oa::Matrix) -> oa::Result<HostTensor> {
+	let shape = matrix.shape().to_vec();
+	let values = match matrix.dtype() {
+		oa::DType::F32 => HostValues::F32(matrix.read_f32()?),
+		oa::DType::U32 => HostValues::U32(matrix.read::<u32>()?),
+		oa::DType::I32 => HostValues::I32(matrix.read::<i32>()?),
+		oa::DType::U8 => HostValues::U8(matrix.read::<u8>()?),
+		_ => {
+			return Err(oa::Error::invalid_argument(
+				"prefetch data loader supports F32, U32, I32, and U8 matrices",
+			));
+		}
+	};
+	HostTensor::new(shape, values)
+}
+
+fn slice_leading_rows(tensor: HostTensor, start: usize, count: usize) -> oa::Result<HostTensor> {
+	let total = tensor.shape.first().copied().unwrap_or(0);
+	let end = start
+		.checked_add(count)
+		.ok_or_else(|| oa::Error::invalid_argument("prefetch subset range overflow"))?;
+	if count == 0 || end > total {
+		return Err(oa::Error::invalid_argument(
+			"prefetch subset range outside input rows",
+		));
+	}
+	let stride: usize = tensor.shape[1..].iter().product();
+	let elem_start = start * stride;
+	let elem_end = end * stride;
+	let mut shape = tensor.shape;
+	shape[0] = count;
+	let values = match tensor.values {
+		HostValues::F32(v) => HostValues::F32(v[elem_start..elem_end].to_vec()),
+		HostValues::U32(v) => HostValues::U32(v[elem_start..elem_end].to_vec()),
+		HostValues::I32(v) => HostValues::I32(v[elem_start..elem_end].to_vec()),
+		HostValues::U8(v) => HostValues::U8(v[elem_start..elem_end].to_vec()),
+	};
+	HostTensor::new(shape, values)
+}
+
+fn extract_host_values(values: &Bound<'_, PyAny>, dtype: Option<&str>) -> PyResult<HostValues> {
+	match dtype {
+		Some("f32") => Ok(HostValues::F32(values.extract::<Vec<f32>>()?)),
+		Some("u32") => Ok(HostValues::U32(values.extract::<Vec<u32>>()?)),
+		Some("i32") => Ok(HostValues::I32(values.extract::<Vec<i32>>()?)),
+		Some("u8") => Ok(HostValues::U8(values.extract::<Vec<u8>>()?)),
+		Some(other) => Err(PyValueError::new_err(format!(
+			"unsupported host dtype {other:?}; expected 'f32', 'u32', 'i32', or 'u8'"
+		))),
+		None => {
+			if let Ok(v) = values.extract::<Vec<u32>>() {
+				return Ok(HostValues::U32(v));
+			}
+			if let Ok(v) = values.extract::<Vec<i32>>() {
+				return Ok(HostValues::I32(v));
+			}
+			Ok(HostValues::F32(values.extract::<Vec<f32>>()?))
+		}
+	}
+}
+
+/// Asynchronous host-prefetching batch loader with native deterministic shuffle
+/// and bounded background queue depth.
+#[pyclass(name = "PrefetchDataLoader", unsendable)]
+pub(crate) struct PythonPrefetchDataLoader {
+	pub(crate) inner: oa::data::PrefetchDataLoader,
+	runtime: Py<PythonRuntime>,
+}
+
+impl PythonPrefetchDataLoader {
+	pub(crate) fn next_native_batch(
+		&mut self,
+		py: Python<'_>,
+	) -> oa::Result<Option<oa::data::Batch>> {
+		let host_batch = py.detach(|| self.inner.next_batch())?;
+		let Some(batch) = host_batch else {
+			return Ok(None);
+		};
+		let runtime = self.runtime.borrow(py);
+		batch.upload_on(&runtime.inner).map(Some)
+	}
+}
+
+#[pymethods]
+impl PythonPrefetchDataLoader {
+	/// Build an async prefetching classification loader yielding `(inputs, U32 class indices)`.
+	#[staticmethod]
+	#[pyo3(signature = (inputs, labels, *, batch_size=32, shuffle=false, seed=0, drop_last=false, prefetch_batches=2, start=None, runtime=None))]
+	#[allow(clippy::too_many_arguments)]
+	fn classification(
+		py: Python<'_>,
+		inputs: &PythonMatrix,
+		labels: Vec<u32>,
+		batch_size: i32,
+		shuffle: bool,
+		seed: u64,
+		drop_last: bool,
+		prefetch_batches: usize,
+		start: Option<usize>,
+		runtime: Option<Py<PythonRuntime>>,
+	) -> PyResult<Self> {
+		let runtime = PythonRuntime::resolve_owned(py, runtime)?;
+		if labels.is_empty() {
+			return Err(PyValueError::new_err(
+				"classification prefetch loader requires nonempty labels",
+			));
+		}
+		if inputs.inner.dtype() != oa::DType::F32 {
+			return Err(PyValueError::new_err(
+				"classification prefetch loader requires FP32 inputs",
+			));
+		}
+		let x_full = matrix_to_host_tensor(&inputs.inner).map_err(python_error)?;
+		let x = match start {
+			Some(offset) => slice_leading_rows(x_full, offset, labels.len()).map_err(python_error)?,
+			None => {
+				if x_full.shape.first() != Some(&labels.len()) {
+					return Err(PyValueError::new_err(
+						"classification inputs and labels must have the same sample count",
+					));
+				}
+				x_full
+			}
+		};
+		let y = HostTensor::new(vec![labels.len()], HostValues::U32(labels)).map_err(python_error)?;
+		let dataset = Arc::new(DenseHostDataset::new(x, Some(y)).map_err(python_error)?);
+		let config = oa::data::DataLoaderConfig {
+			batch_size,
+			shuffle,
+			seed,
+			drop_last,
+		};
+		let inner =
+			oa::data::PrefetchDataLoader::new(dataset, config, prefetch_batches).map_err(python_error)?;
+		Ok(Self { inner, runtime })
+	}
+
+	/// Build an async prefetching loader from device matrices (reads back once into host storage).
+	#[staticmethod]
+	#[pyo3(signature = (inputs, targets=None, *, batch_size=32, shuffle=false, seed=0, drop_last=false, prefetch_batches=2, runtime=None))]
+	#[allow(clippy::too_many_arguments)]
+	fn from_matrices(
+		py: Python<'_>,
+		inputs: &PythonMatrix,
+		targets: Option<&PythonMatrix>,
+		batch_size: i32,
+		shuffle: bool,
+		seed: u64,
+		drop_last: bool,
+		prefetch_batches: usize,
+		runtime: Option<Py<PythonRuntime>>,
+	) -> PyResult<Self> {
+		let runtime = PythonRuntime::resolve_owned(py, runtime)?;
+		let x = matrix_to_host_tensor(&inputs.inner).map_err(python_error)?;
+		let y = targets
+			.map(|target| matrix_to_host_tensor(&target.inner))
+			.transpose()
+			.map_err(python_error)?;
+		let dataset = Arc::new(DenseHostDataset::new(x, y).map_err(python_error)?);
+		let config = oa::data::DataLoaderConfig {
+			batch_size,
+			shuffle,
+			seed,
+			drop_last,
+		};
+		let inner =
+			oa::data::PrefetchDataLoader::new(dataset, config, prefetch_batches).map_err(python_error)?;
+		Ok(Self { inner, runtime })
+	}
+
+	/// Build an async prefetching loader directly from host Python sequences without staging through GPU memory.
+	#[staticmethod]
+	#[pyo3(signature = (x_shape, x_values, y_values=None, *, y_shape=None, x_dtype=None, y_dtype=None, batch_size=32, shuffle=false, seed=0, drop_last=false, prefetch_batches=2, runtime=None))]
+	#[allow(clippy::too_many_arguments)]
+	fn from_host(
+		py: Python<'_>,
+		x_shape: Vec<usize>,
+		x_values: &Bound<'_, PyAny>,
+		y_values: Option<&Bound<'_, PyAny>>,
+		y_shape: Option<Vec<usize>>,
+		x_dtype: Option<&str>,
+		y_dtype: Option<&str>,
+		batch_size: i32,
+		shuffle: bool,
+		seed: u64,
+		drop_last: bool,
+		prefetch_batches: usize,
+		runtime: Option<Py<PythonRuntime>>,
+	) -> PyResult<Self> {
+		let runtime = PythonRuntime::resolve_owned(py, runtime)?;
+		let x_vals = match x_dtype {
+			Some(dtype) => extract_host_values(x_values, Some(dtype))?,
+			None => HostValues::F32(x_values.extract::<Vec<f32>>()?),
+		};
+		let x = HostTensor::new(x_shape.clone(), x_vals).map_err(python_error)?;
+		let y = match y_values {
+			Some(raw_y) => {
+				let target_shape = match y_shape {
+					Some(shape) => shape,
+					None => {
+						let n = *x_shape
+							.first()
+							.ok_or_else(|| PyValueError::new_err("x_shape must be non-empty"))?;
+						vec![n]
+					}
+				};
+				let y_vals = extract_host_values(raw_y, y_dtype)?;
+				Some(HostTensor::new(target_shape, y_vals).map_err(python_error)?)
+			}
+			None => None,
+		};
+		let dataset = Arc::new(DenseHostDataset::new(x, y).map_err(python_error)?);
+		let config = oa::data::DataLoaderConfig {
+			batch_size,
+			shuffle,
+			seed,
+			drop_last,
+		};
+		let inner =
+			oa::data::PrefetchDataLoader::new(dataset, config, prefetch_batches).map_err(python_error)?;
+		Ok(Self { inner, runtime })
+	}
+
+	fn __len__(&self) -> usize {
+		self.inner.num_batches() as usize
+	}
+
+	#[pyo3(signature = (epoch=0))]
+	fn reset_epoch(&mut self, epoch: u64) -> PyResult<()> {
+		self.inner.reset_epoch(epoch).map_err(python_error)
+	}
+
+	fn current_batch(&self) -> i64 {
+		self.inner.current_batch()
+	}
+
+	fn seek(&mut self, epoch: u64, cursor: i64) -> PyResult<()> {
+		self.inner.seek(epoch, cursor).map_err(python_error)
+	}
+
+	fn next_batch(
+		&mut self,
+		py: Python<'_>,
+	) -> PyResult<Option<(PythonMatrix, Option<PythonMatrix>)>> {
+		self
+			.next_native_batch(py)
+			.map(|batch| {
+				batch.map(|batch| (PythonMatrix::wrap(batch.x), batch.y.map(PythonMatrix::wrap)))
+			})
+			.map_err(python_error)
+	}
+
+	fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+		slf
+	}
+
+	fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<(PythonMatrix, Option<PythonMatrix>)>> {
+		self.next_batch(py)
+	}
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	module.add_function(wrap_pyfunction!(shuffle, module)?)?;
 	module.add_class::<PythonDataFrame>()?;
@@ -445,5 +770,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	module.add_class::<PythonOhlcvDataset>()?;
 	module.add_class::<PythonMatrixDataset>()?;
 	module.add_class::<PythonDataLoader>()?;
+	module.add_class::<PythonPrefetchDataLoader>()?;
 	Ok(())
 }

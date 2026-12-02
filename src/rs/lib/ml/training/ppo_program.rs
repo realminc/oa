@@ -24,7 +24,7 @@ struct State {
 	inputs: [Matrix; 5],
 	normalize: ExecutionPlan,
 	cursor: Matrix,
-	metrics: [Matrix; 4],
+	metrics: [Matrix; 6],
 	batches: Vec<(usize, ExecutionPlan)>,
 	optimizer: TrainingProgram,
 	epochs: u64,
@@ -166,7 +166,7 @@ impl PpoUpdateProgram {
 			// event covers all preceding submissions; retain their owners here.
 			event.wait()?;
 		}
-		let mut metrics = [0.0; 4];
+		let mut metrics = [0.0; 6];
 		for (out, value) in metrics.iter_mut().zip(&s.metrics) {
 			*out = value.read_f32()?[0];
 			if !out.is_finite() {
@@ -188,13 +188,8 @@ impl PpoUpdateProgram {
 			policy_loss: metrics[1],
 			value_loss: metrics[2],
 			entropy: metrics[3],
-			// The compiled update route accumulates its metrics inside the
-			// captured programs; ratio-dependent signals are not yet composed
-			// in-graph (clip fraction needs comparison reduction the operation
-			// catalog does not expose). NaN marks the absent signal honestly
-			// rather than publishing a zero that reads as real data.
-			approx_kl: f32::NAN,
-			clip_fraction: f32::NAN,
+			approx_kl: metrics[4],
+			clip_fraction: metrics[5],
 		})
 	}
 }
@@ -215,9 +210,9 @@ impl State {
 				Matrix::new_from_f32_on(runtime, d.shape().to_vec(), &vec![0.; d.num_elements()])
 			})
 			.collect::<Result<Vec<_>>>()?;
-		let metrics: [Result<Matrix>; 4] =
+		let metrics: [Result<Matrix>; 6] =
 			std::array::from_fn(|_| Matrix::new_from_f32_on(runtime, [], &[0.]));
-		let metrics: [Matrix; 4] = metrics
+		let metrics: [Matrix; 6] = metrics
 			.into_iter()
 			.collect::<Result<Vec<_>>>()?
 			.try_into()
@@ -284,11 +279,25 @@ impl State {
 						.ok_or_else(|| Error::failed_precondition("compiled PPO missing gradient"))?;
 					crate::ml::matrix::training_accumulate(target, &g, &cursor, 1.)?;
 				}
-				for (target, value) in
-					metrics
-						.iter()
-						.zip([&total, &l.policy_loss, &l.value_loss, &l.entropy])
-				{
+				// Algorithm signals compose in-graph after the tape is consumed:
+				// K3 KL matches eager PPO (`mean(exp(r) - 1 - r)`), and strict-`>`
+				// clip fraction subtracts `== eps` from `>= eps` over `|ratio - 1|`.
+				let log_ratio = p.log_probability.sub(&logs)?;
+				let ratio = log_ratio.exp()?;
+				let approx_kl = matrix::reshape(&ratio.sub_scalar(1.0)?.sub(&log_ratio)?.mean(-1)?, [])?;
+				let deviation = ratio.sub_scalar(1.0)?.abs()?;
+				let eps = config.loss.clip_epsilon;
+				let clip_mask =
+					matrix::greater_equal(&deviation, eps)?.sub(&matrix::equal(&deviation, eps)?)?;
+				let clip_fraction = matrix::reshape(&clip_mask.mean(-1)?, [])?;
+				for (target, value) in metrics.iter().zip([
+					&total,
+					&l.policy_loss,
+					&l.value_loss,
+					&l.entropy,
+					&approx_kl,
+					&clip_fraction,
+				]) {
 					crate::ml::matrix::training_accumulate(target, value, &cursor, weight)?;
 				}
 				Ok(())

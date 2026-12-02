@@ -1,14 +1,14 @@
 //! Exact target-network synchronization shared by off-policy trainers.
 
-use crate::{Error, Result, Runtime, matrix};
+use crate::{Error, Matrix, Result, Runtime, matrix};
 
-use crate::ml::Module;
+use crate::ml::{Module, Parameter};
 
-pub(super) fn sync_exact(
+fn collect_routes(
 	runtime: &Runtime,
 	pairs: &[(&dyn Module, &dyn Module)],
 	algorithm: &'static str,
-) -> Result<()> {
+) -> Result<Vec<(Matrix, Parameter)>> {
 	let mut routes = Vec::new();
 	for (source_module, destination_module) in pairs {
 		let source = source_module.all_named_parameters()?;
@@ -38,6 +38,27 @@ pub(super) fn sync_exact(
 			routes.push((source_data, destination_parameter));
 		}
 	}
+	Ok(routes)
+}
+
+pub(super) fn validate_exact_schema(
+	runtime: &Runtime,
+	pairs: &[(&dyn Module, &dyn Module)],
+	algorithm: &'static str,
+) -> Result<()> {
+	let routes = collect_routes(runtime, pairs, algorithm)?;
+	for (_, destination) in routes {
+		destination.set_requires_grad(false);
+	}
+	Ok(())
+}
+
+pub(super) fn sync_exact(
+	runtime: &Runtime,
+	pairs: &[(&dyn Module, &dyn Module)],
+	algorithm: &'static str,
+) -> Result<()> {
+	let routes = collect_routes(runtime, pairs, algorithm)?;
 	let copies = routes
 		.iter()
 		.map(|(source, _)| matrix::copy(source))

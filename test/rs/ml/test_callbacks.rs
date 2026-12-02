@@ -360,3 +360,294 @@ test_vk!(
 		Ok(())
 	}
 );
+
+#[test]
+fn early_stopping_capture_and_restore_preserves_wait_counter_and_rejects_invalid_state()
+-> oa::Result<()> {
+	let mut min_cb = oa::ml::EarlyStoppingCallback::new(3, 0.01, oa::ml::EarlyStopMode::Min)?;
+	assert_eq!(
+		min_cb.capture_state(),
+		oa::ml::EarlyStoppingState {
+			best: f64::INFINITY,
+			bad_epochs: 0,
+		}
+	);
+	// Reject NaN and wrong-sign infinity for Min mode.
+	assert!(
+		min_cb
+			.restore_state(oa::ml::EarlyStoppingState {
+				best: f64::NAN,
+				bad_epochs: 0,
+			})
+			.is_err()
+	);
+	assert!(
+		min_cb
+			.restore_state(oa::ml::EarlyStoppingState {
+				best: f64::NEG_INFINITY,
+				bad_epochs: 0,
+			})
+			.is_err()
+	);
+	// Valid restore preserves best, wait counter, and stop flag.
+	min_cb.restore_state(oa::ml::EarlyStoppingState {
+		best: 1.25,
+		bad_epochs: 2,
+	})?;
+	assert_eq!(min_cb.best(), 1.25);
+	assert_eq!(min_cb.bad_epochs(), 2);
+	assert!(!min_cb.should_stop());
+	min_cb.restore_state(oa::ml::EarlyStoppingState {
+		best: 1.25,
+		bad_epochs: 3,
+	})?;
+	assert!(min_cb.should_stop());
+
+	let mut max_cb = oa::ml::EarlyStoppingCallback::new(2, 0.0, oa::ml::EarlyStopMode::Max)?;
+	assert!(
+		max_cb
+			.restore_state(oa::ml::EarlyStoppingState {
+				best: f64::INFINITY,
+				bad_epochs: 0,
+			})
+			.is_err()
+	);
+	max_cb.restore_state(oa::ml::EarlyStoppingState {
+		best: 0.9,
+		bad_epochs: 1,
+	})?;
+	assert_eq!(
+		max_cb.capture_state(),
+		oa::ml::EarlyStoppingState {
+			best: 0.9,
+			bad_epochs: 1,
+		}
+	);
+	assert!(!max_cb.should_stop());
+	Ok(())
+}
+
+test_vk!(
+	checkpoint_callback_mid_epoch_run_state_and_criteria_resume,
+	runtime,
+	{
+		let directory = std::env::temp_dir().join(format!(
+			"oars-callback-criteria-resume-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.expect("system clock predates Unix epoch")
+				.as_nanos()
+		));
+		let manager_config = oa::ml::CheckpointManagerConfig {
+			directory: directory.clone(),
+			model_name: "Linear".to_owned(),
+			max_keep: 4,
+			metric_name: "val_loss".to_owned(),
+			..oa::ml::CheckpointManagerConfig::default()
+		};
+		let input = oa::Matrix::new_from_f32([2, 2], &[1.0, 0.0, 0.0, 1.0])?;
+		let targets = oa::Matrix::new_from_slice([2], &[0_u32, 1])?;
+
+		// Phase 1: run epoch 1 (2 steps, val_loss = 2.0 -> best) and step 1 of epoch 2
+		// with mid-epoch save_every = 1 and a .runstate provider, then stop mid-epoch.
+		let epoch1_weight = {
+			let weight = oa::Matrix::new_from_f32([2, 2], &[0.2, -0.1, -0.3, 0.4])?;
+			let bias = oa::Matrix::new_from_f32([2], &[0.0, 0.0])?;
+			let layer = oa::ml::nn::Linear::new_from_matrices(weight, bias)?;
+			let mut optimizer = oa::ml::AdamW::new(layer.parameters(), 0.01)?;
+			let mut validation = oa::ml::ValidationCallback::new(
+				|_| {
+					Ok(oa::ml::ValidationResult {
+						loss: 2.0,
+						batches: 1,
+						samples: 2,
+					})
+				},
+				"val_loss",
+				0,
+			)?;
+			let metric = validation.metric();
+			let mut early_stop = oa::ml::EarlyStoppingCallback::new_with_validation_metric(
+				2,
+				0.0,
+				oa::ml::EarlyStopMode::Min,
+				metric.clone(),
+			)?;
+			let mut manager = oa::ml::CheckpointManager::new(&runtime, manager_config.clone())?;
+			let mut checkpoint = oa::ml::CheckpointCallback::new(&mut manager, &layer);
+			checkpoint.set_validation_metric(metric);
+			checkpoint.set_save_every(1);
+			checkpoint.set_restore_best(false);
+			checkpoint.set_verbose(false);
+			let es_state = Rc::new(Cell::new(oa::ml::EarlyStoppingState {
+				best: f64::INFINITY,
+				bad_epochs: 0,
+			}));
+			let es_state_for_provider = Rc::clone(&es_state);
+			checkpoint.set_run_state_provider(move |snapshot| {
+				let (epoch, cursor) = if snapshot.is_epoch_boundary() {
+					(snapshot.epoch(), 0)
+				} else {
+					(
+						snapshot.epoch().saturating_sub(1),
+						snapshot.step_in_epoch() as i64,
+					)
+				};
+				Ok(oa::ml::RunState {
+					epoch,
+					loader_cursor: cursor,
+					scaler: None,
+					rng_states: Vec::new(),
+					checkpoint: None,
+					early_stopping: Some(es_state_for_provider.get()),
+				})
+			});
+
+			let mut epoch1_weight = None;
+			let mut training = oa::ml::Training::new(
+				&runtime,
+				&mut optimizer,
+				oa::ml::TrainingConfig {
+					epoch_steps: vec![2, 2],
+					batch_size: 2,
+					..oa::ml::TrainingConfig::default()
+				},
+			)?;
+			training.add_callback(&mut validation);
+			training.add_callback(&mut early_stop);
+			training.add_callback(&mut checkpoint);
+			let mut step_index = 0_u64;
+			while training.begin_step()? {
+				training.seal_replay_inputs()?;
+				training.zero_grad();
+				let tape = oa::ml::GradientTape::new();
+				let logits = layer.forward(&input)?;
+				let loss = oa::ml::loss::cross_entropy(&logits, &targets)?;
+				tape.backward(&loss)?;
+				training.complete_step(&loss)?;
+				step_index += 1;
+				if step_index == 2 {
+					epoch1_weight = Some(layer.weight().data().read_f32()?);
+					es_state.set(oa::ml::EarlyStoppingState {
+						best: 2.0,
+						bad_epochs: 0,
+					});
+				}
+				if step_index == 3 {
+					// Mid-epoch interrupt after step 1 of epoch 2.
+					training.request_stop();
+				}
+			}
+			training.finish()?;
+			epoch1_weight.expect("captured epoch-1 best weight")
+		};
+
+		// Phase 2: fresh owners load the mid-epoch checkpoint + .runstate, restore
+		// CheckpointCallback and EarlyStoppingCallback criteria, and run two
+		// non-improving epochs (2.5, 2.6). Early stopping must fire after the
+		// second non-improving epoch (patience=2) and CheckpointCallback must
+		// restore epoch 1's master weights.
+		let weight = oa::Matrix::new_from_f32([2, 2], &[9.0, 9.0, 9.0, 9.0])?;
+		let bias = oa::Matrix::new_from_f32([2], &[9.0, 9.0])?;
+		let layer = oa::ml::nn::Linear::new_from_matrices(weight, bias)?;
+		let mut optimizer = oa::ml::AdamW::new(layer.parameters(), 0.5)?;
+		let mut manager = oa::ml::CheckpointManager::new(&runtime, manager_config)?;
+		let restored_step = manager.load_latest_into(&layer, &mut optimizer)?;
+		let run_state = manager.load_latest_run_state()?;
+		assert_eq!(restored_step, 3);
+		assert_eq!(run_state.epoch, 1);
+		assert_eq!(run_state.loader_cursor, 1);
+		assert_eq!(
+			run_state.checkpoint,
+			Some(oa::ml::CheckpointCriteriaState {
+				best_metric: 2.0,
+				best_epoch: Some(1),
+			})
+		);
+		assert_eq!(
+			run_state.early_stopping,
+			Some(oa::ml::EarlyStoppingState {
+				best: 2.0,
+				bad_epochs: 0,
+			})
+		);
+
+		let losses = [2.5, 2.6, 2.7];
+		let eval_index = Rc::new(Cell::new(0_usize));
+		let eval_counter = Rc::clone(&eval_index);
+		let mut validation = oa::ml::ValidationCallback::new(
+			move |_| {
+				let idx = eval_counter.get();
+				eval_counter.set(idx + 1);
+				Ok(oa::ml::ValidationResult {
+					loss: losses[idx],
+					batches: 1,
+					samples: 2,
+				})
+			},
+			"val_loss",
+			0,
+		)?;
+		let metric = validation.metric();
+		let mut early_stop = oa::ml::EarlyStoppingCallback::new_with_validation_metric(
+			2,
+			0.0,
+			oa::ml::EarlyStopMode::Min,
+			metric.clone(),
+		)?;
+		early_stop.restore_state(run_state.early_stopping.expect("early stopping state"))?;
+
+		let mut checkpoint = oa::ml::CheckpointCallback::new(&mut manager, &layer);
+		checkpoint.set_validation_metric(metric);
+		checkpoint.set_verbose(false);
+		// Reject invalid best_epoch = 0 before restoring valid criteria.
+		assert!(
+			checkpoint
+				.restore_state(oa::ml::CheckpointCriteriaState {
+					best_metric: 2.0,
+					best_epoch: Some(0),
+				})
+				.is_err()
+		);
+		checkpoint.restore_state(run_state.checkpoint.expect("checkpoint criteria"))?;
+
+		let final_snapshot = {
+			let mut training = oa::ml::Training::new(
+				&runtime,
+				&mut optimizer,
+				oa::ml::TrainingConfig {
+					initial_step: restored_step,
+					epoch_steps: vec![2, 2, 2, 2],
+					batch_size: 2,
+					..oa::ml::TrainingConfig::default()
+				},
+			)?;
+			training.add_callback(&mut validation);
+			training.add_callback(&mut early_stop);
+			training.add_callback(&mut checkpoint);
+			while training.begin_step()? {
+				training.seal_replay_inputs()?;
+				training.zero_grad();
+				let tape = oa::ml::GradientTape::new();
+				let logits = layer.forward(&input)?;
+				let loss = oa::ml::loss::cross_entropy(&logits, &targets)?;
+				tape.backward(&loss)?;
+				training.complete_step(&loss)?;
+			}
+			training.finish()?
+		};
+
+		assert!(early_stop.should_stop());
+		assert_eq!(early_stop.best(), 2.0);
+		assert_eq!(early_stop.bad_epochs(), 2);
+		assert_eq!(eval_index.get(), 2);
+		assert_eq!(final_snapshot.step_count(), 6);
+		assert_eq!(checkpoint.best_epoch(), 1);
+		drop(checkpoint);
+		assert_eq!(manager.best_metric(), 2.0);
+		assert_eq!(layer.weight().data().read_f32()?, epoch1_weight);
+		std::fs::remove_dir_all(&directory).expect("remove callback criteria resume directory");
+		Ok(())
+	}
+);

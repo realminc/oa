@@ -28,9 +28,9 @@ pub use program::{
 	TrainingProgram,
 };
 pub use training::{
-	CommittedMetric, EvaluationReport, GpuTimingStats, Training, TrainingCallbackContext,
-	TrainingConfig, TrainingControl, TrainingEpoch, TrainingFitOptions, TrainingHistory,
-	TrainingSnapshot,
+	CaptureEligibility, CommittedMetric, EvaluationReport, GpuTimingStats, Training,
+	TrainingCallbackContext, TrainingConfig, TrainingControl, TrainingEpoch, TrainingFitOptions,
+	TrainingHistory, TrainingSnapshot,
 };
 
 pub use callback::{

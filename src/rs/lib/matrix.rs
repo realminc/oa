@@ -30,8 +30,8 @@ pub use elemwise::{
 };
 pub(crate) use elemwise::{
 	abs_backward, add_backward, clamp_max_backward, clamp_min_backward, copy_backward, div_backward,
-	exp_backward, log_backward, mul_backward, reciprocal_backward, scale_backward, sqrt_backward,
-	sub_backward,
+	exp_backward, log_backward, mul_backward, pow_backward, reciprocal_backward, scale_backward,
+	sqrt_backward, sub_backward,
 };
 pub use index::{
 	CompactRowsResult, MoeExpertPlan, PadMode, TopKResult, cast_f32_i32, cast_i32_f32, causal_mask,
@@ -51,7 +51,7 @@ pub use reduce::{
 pub(crate) use reduce::{
 	log_softmax_backward, max_backward, mean_backward, softmax_backward, sum_backward,
 };
-pub(crate) use rng::dropout_backward;
 pub use rng::{dropout, philox_normal, philox_uniform, sample_logits, set_rng_seed};
+pub(crate) use rng::{dropout_backward, dropout_streamed};
 pub use view::reshape;
 pub(crate) use view::{reshape_backward, reshape_semantic_output};

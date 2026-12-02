@@ -13,24 +13,73 @@ pub(crate) struct PythonRunState {
 #[pymethods]
 impl PythonRunState {
 	#[new]
-	#[pyo3(signature = (epoch, loader_cursor, scale=None, growth_tracker=None))]
+	#[pyo3(signature = (
+		epoch,
+		loader_cursor,
+		scale = None,
+		growth_tracker = None,
+		*,
+		rng_states = None,
+		best_metric = None,
+		best_epoch = None,
+		early_stopping_best = None,
+		early_stopping_bad_epochs = None
+	))]
+	#[allow(clippy::too_many_arguments)]
 	pub fn new(
 		epoch: u64,
 		loader_cursor: i64,
 		scale: Option<f32>,
 		growth_tracker: Option<u64>,
-	) -> Self {
+		rng_states: Option<Vec<(String, u64)>>,
+		best_metric: Option<f64>,
+		best_epoch: Option<u64>,
+		early_stopping_best: Option<f64>,
+		early_stopping_bad_epochs: Option<u64>,
+	) -> PyResult<Self> {
 		let scaler = scale.map(|scale| oa::ml::optim::GradScalerState {
 			scale,
 			growth_tracker: growth_tracker.unwrap_or(0),
 		});
-		Self {
+		let checkpoint = match (best_metric, best_epoch) {
+			(Some(best_metric), best_epoch) => Some(oa::ml::CheckpointCriteriaState {
+				best_metric,
+				best_epoch,
+			}),
+			(None, Some(_)) => {
+				return Err(pyo3::exceptions::PyValueError::new_err(
+					"best_epoch requires best_metric",
+				));
+			}
+			(None, None) => None,
+		};
+		let early_stopping = match (early_stopping_best, early_stopping_bad_epochs) {
+			(Some(best), bad_epochs) => Some(oa::ml::EarlyStoppingState {
+				best,
+				bad_epochs: bad_epochs.unwrap_or(0),
+			}),
+			(None, Some(_)) => {
+				return Err(pyo3::exceptions::PyValueError::new_err(
+					"early_stopping_bad_epochs requires early_stopping_best",
+				));
+			}
+			(None, None) => None,
+		};
+		let rng_states = rng_states
+			.unwrap_or_default()
+			.into_iter()
+			.map(|(path, draw)| oa::ml::RngStreamPosition { path, draw })
+			.collect();
+		Ok(Self {
 			inner: oa::ml::RunState {
 				epoch,
 				loader_cursor,
 				scaler,
+				rng_states,
+				checkpoint,
+				early_stopping,
 			},
-		}
+		})
 	}
 
 	#[getter]
@@ -53,10 +102,48 @@ impl PythonRunState {
 		self.inner.scaler.map(|scaler| scaler.growth_tracker)
 	}
 
+	#[getter]
+	pub fn rng_states(&self) -> Vec<(String, u64)> {
+		self
+			.inner
+			.rng_states
+			.iter()
+			.map(|entry| (entry.path.clone(), entry.draw))
+			.collect()
+	}
+
+	#[getter]
+	pub fn best_metric(&self) -> Option<f64> {
+		self.inner.checkpoint.map(|criteria| criteria.best_metric)
+	}
+
+	#[getter]
+	pub fn best_epoch(&self) -> Option<u64> {
+		self
+			.inner
+			.checkpoint
+			.and_then(|criteria| criteria.best_epoch)
+	}
+
+	#[getter]
+	pub fn early_stopping_best(&self) -> Option<f64> {
+		self.inner.early_stopping.map(|state| state.best)
+	}
+
+	#[getter]
+	pub fn early_stopping_bad_epochs(&self) -> Option<u64> {
+		self.inner.early_stopping.map(|state| state.bad_epochs)
+	}
+
 	pub fn __repr__(&self) -> String {
 		format!(
-			"RunState(epoch={}, cursor={}, scaler={:?})",
-			self.inner.epoch, self.inner.loader_cursor, self.inner.scaler
+			"RunState(epoch={}, cursor={}, scaler={:?}, rng_streams={}, checkpoint={:?}, early_stopping={:?})",
+			self.inner.epoch,
+			self.inner.loader_cursor,
+			self.inner.scaler,
+			self.inner.rng_states.len(),
+			self.inner.checkpoint,
+			self.inner.early_stopping,
 		)
 	}
 }
@@ -217,6 +304,14 @@ impl PythonCheckpointManager {
 		self.inner.best_metric()
 	}
 
+	/// Restore historical best-metric selection state from a `.runstate` companion.
+	pub fn restore_best_metric(&mut self, best_metric: f64) -> PyResult<()> {
+		self
+			.inner
+			.restore_best_metric(best_metric)
+			.map_err(python_error)
+	}
+
 	/// Return the configured metric name.
 	#[getter]
 	pub fn metric_name(&self) -> &str {
@@ -319,52 +414,74 @@ impl PythonCheckpointManager {
 
 // ── Combined module + shared-optimizer dispatch ───────────────────────────────
 
+fn dispatch_shared_opt<R>(
+	m_ref: &dyn oa::ml::Module,
+	optimizer: &Bound<'_, PyAny>,
+	f: impl FnOnce(&dyn oa::ml::Module, &dyn oa::ml::CheckpointOptimizer) -> oa::Result<R>,
+) -> PyResult<R> {
+	use super::optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd};
+	if let Ok(o) = optimizer.extract::<PyRef<PythonAdamW>>() {
+		return f(m_ref, &o.inner).map_err(python_error);
+	}
+	if let Ok(o) = optimizer.extract::<PyRef<PythonAdam>>() {
+		return f(m_ref, &o.inner).map_err(python_error);
+	}
+	if let Ok(o) = optimizer.extract::<PyRef<PythonSgd>>() {
+		return f(m_ref, &o.inner).map_err(python_error);
+	}
+	if let Ok(o) = optimizer.extract::<PyRef<PythonMuon>>() {
+		return f(m_ref, &o.inner).map_err(python_error);
+	}
+	Err(pyo3::exceptions::PyTypeError::new_err(
+		"optimizer must be one of Sgd, Adam, AdamW, or Muon",
+	))
+}
+
+fn dispatch_mut_opt<R>(
+	m_ref: &dyn oa::ml::Module,
+	optimizer: &Bound<'_, PyAny>,
+	f: impl FnOnce(&dyn oa::ml::Module, &mut dyn oa::ml::CheckpointOptimizer) -> oa::Result<R>,
+) -> PyResult<R> {
+	use super::optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd};
+	if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonAdamW>>() {
+		return f(m_ref, &mut o.inner).map_err(python_error);
+	}
+	if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonAdam>>() {
+		return f(m_ref, &mut o.inner).map_err(python_error);
+	}
+	if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonSgd>>() {
+		return f(m_ref, &mut o.inner).map_err(python_error);
+	}
+	if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonMuon>>() {
+		return f(m_ref, &mut o.inner).map_err(python_error);
+	}
+	Err(pyo3::exceptions::PyTypeError::new_err(
+		"optimizer must be one of Sgd, Adam, AdamW, or Muon",
+	))
+}
+
 fn with_module_shared_opt<R>(
 	model: &Bound<'_, PyAny>,
 	optimizer: &Bound<'_, PyAny>,
 	py: Python<'_>,
 	f: impl FnOnce(&dyn oa::ml::Module, &dyn oa::ml::CheckpointOptimizer) -> oa::Result<R>,
 ) -> PyResult<R> {
-	use super::optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd};
-	use super::rl::actor_critic::PythonCategoricalActorCritic;
-
-	macro_rules! dispatch_model_shared {
-		([$($mty:ty),+ $(,)?]) => {
-			$(if let Ok(m) = model.extract::<PyRef<$mty>>() {
-				let m_ref: &dyn oa::ml::Module = &m.inner;
-				if let Ok(o) = optimizer.extract::<PyRef<PythonAdamW>>() {
-					return f(m_ref, &o.inner).map_err(python_error);
-				}
-				if let Ok(o) = optimizer.extract::<PyRef<PythonAdam>>() {
-					return f(m_ref, &o.inner).map_err(python_error);
-				}
-				if let Ok(o) = optimizer.extract::<PyRef<PythonSgd>>() {
-					return f(m_ref, &o.inner).map_err(python_error);
-				}
-				if let Ok(o) = optimizer.extract::<PyRef<PythonMuon>>() {
-					return f(m_ref, &o.inner).map_err(python_error);
-				}
-				return Err(pyo3::exceptions::PyTypeError::new_err(
-					"optimizer must be one of Sgd, Adam, AdamW, or Muon",
-				));
-			})+
-		};
-	}
-
+	use super::{
+		checkpoint_fns::build_module_bridge, rl::actor_critic::PythonCategoricalActorCritic,
+	};
 	let _ = py;
-	dispatch_model_shared!([PythonCategoricalActorCritic,]);
+	if let Ok(m) = model.extract::<PyRef<PythonCategoricalActorCritic>>() {
+		return dispatch_shared_opt(&m.inner, optimizer, f);
+	}
+	if let Some(bridge) = build_module_bridge(model)? {
+		return dispatch_shared_opt(&bridge, optimizer, f);
+	}
 	Err(pyo3::exceptions::PyTypeError::new_err(
-		"model must be a recognized Module type",
+		"model must be a recognized Module, an object with all_parameters(), or a list of Parameters",
 	))
 }
 
 // ── Combined module + mut-optimizer dispatch ─────────────────────────────────
-//
-// `with_module` requires `f: FnOnce(&dyn Module) -> oa::Result<R>`.  When the
-// model and optimizer must *both* be dispatched and the Rust API takes
-// `(&dyn Module, &mut dyn CheckpointOptimizer)` we cannot nest the two
-// helpers (their closure types differ).  This helper does the two extractions
-// sequentially and composes them cleanly.
 
 fn with_module_mut_opt<R>(
 	model: &Bound<'_, PyAny>,
@@ -372,37 +489,19 @@ fn with_module_mut_opt<R>(
 	py: Python<'_>,
 	f: impl FnOnce(&dyn oa::ml::Module, &mut dyn oa::ml::CheckpointOptimizer) -> oa::Result<R>,
 ) -> PyResult<R> {
-	use super::optim::{PythonAdam, PythonAdamW, PythonMuon, PythonSgd};
-	use super::rl::actor_critic::PythonCategoricalActorCritic;
-
-	macro_rules! dispatch_model {
-		([$($mty:ty),+ $(,)?]) => {
-			$(if let Ok(m) = model.extract::<PyRef<$mty>>() {
-				let m_ref: &dyn oa::ml::Module = &m.inner;
-				// Dispatch optimizer separately.
-				if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonAdamW>>() {
-					return f(m_ref, &mut o.inner).map_err(python_error);
-				}
-				if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonAdam>>() {
-					return f(m_ref, &mut o.inner).map_err(python_error);
-				}
-				if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonSgd>>() {
-					return f(m_ref, &mut o.inner).map_err(python_error);
-				}
-				if let Ok(mut o) = optimizer.extract::<PyRefMut<PythonMuon>>() {
-					return f(m_ref, &mut o.inner).map_err(python_error);
-				}
-				return Err(pyo3::exceptions::PyTypeError::new_err(
-					"optimizer must be one of Sgd, Adam, AdamW, or Muon",
-				));
-			})+
-		};
+	use super::{
+		checkpoint_fns::build_module_bridge, rl::actor_critic::PythonCategoricalActorCritic,
+	};
+	if let Ok(m) = model.extract::<PyRef<PythonCategoricalActorCritic>>() {
+		return dispatch_mut_opt(&m.inner, optimizer, f);
 	}
-
-	let _ = py;
-	dispatch_model!([PythonCategoricalActorCritic,]);
+	if let Some(bridge) = build_module_bridge(model)? {
+		let result = dispatch_mut_opt(&bridge, optimizer, f)?;
+		bridge.sync_loaded_buffers(py)?;
+		return Ok(result);
+	}
 	Err(pyo3::exceptions::PyTypeError::new_err(
-		"model must be a recognized Module type",
+		"model must be a recognized Module, an object with all_parameters(), or a list of Parameters",
 	))
 }
 

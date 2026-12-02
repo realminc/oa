@@ -26,6 +26,27 @@ mod upsample;
 mod utility;
 mod vq;
 
+pub(crate) use attention::PythonMultiHeadAttention;
+pub(crate) use batch_norm::PythonBatchNorm2d;
+pub(crate) use byte_model::{PythonByteEmbedding, PythonByteHead};
+pub(crate) use conv::{PythonConv1d, PythonConv2d, PythonConvTranspose1d, PythonConvTranspose2d};
+pub(crate) use dropout::PythonDropout;
+pub(crate) use embedding::PythonEmbedding;
+pub(crate) use empyrealm::PythonEmpyrealm;
+pub(crate) use ffn::PythonFfn;
+pub(crate) use flow::{PythonFlowDenoiser, PythonFlowTimeEmbedding, PythonFlowTransformer};
+pub(crate) use gru::{PythonGru, PythonGruCell};
+pub(crate) use layer_norm::PythonLayerNorm;
+pub(crate) use linear::PythonLinear;
+pub(crate) use mamba3::PythonMamba3;
+pub(crate) use moe::PythonMoe;
+pub(crate) use rms_norm::PythonRmsNorm;
+pub(crate) use rnn::{PythonRnn, PythonRnnCell};
+pub(crate) use sequential::PythonSequential;
+pub(crate) use swiglu::PythonSwiglu;
+pub(crate) use transformer::{PythonTransformer, PythonTransformerBlock};
+pub(crate) use vq::{PythonResidualVectorQuantizer, PythonVectorQuantizer};
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	linear::register(module)?;
 	embedding::register(module)?;

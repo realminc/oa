@@ -15,7 +15,12 @@ pub struct SdlWindow {
 impl SdlWindow {
 	/// Create a resizable Vulkan-capable SDL3 window.
 	pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
-		Self::with_client_frame(title, width, height, false)
+		Self::create(title, width, height, false, false)
+	}
+
+	/// Create a hidden Vulkan-capable window for presentation setup.
+	pub fn new_hidden(title: &str, width: u32, height: u32) -> Result<Self> {
+		Self::create(title, width, height, false, true)
 	}
 
 	pub(crate) fn with_client_frame(
@@ -24,6 +29,10 @@ impl SdlWindow {
 		height: u32,
 		requested: bool,
 	) -> Result<Self> {
+		Self::create(title, width, height, requested, false)
+	}
+
+	fn create(title: &str, width: u32, height: u32, requested: bool, hidden: bool) -> Result<Self> {
 		if width == 0 || height == 0 {
 			return Err(Error::invalid_argument(
 				"runtime::SdlWindow requires non-zero extent",
@@ -31,6 +40,8 @@ impl SdlWindow {
 		}
 		let sdl =
 			sdl3::init().map_err(|source| Error::backend_failure("SDL3", "initialization", source))?;
+		#[cfg(target_os = "linux")]
+		ignore_empty_sdl_locales();
 		let video = sdl
 			.video()
 			.map_err(|source| Error::backend_failure("SDL3", "video initialization", source))?;
@@ -41,6 +52,9 @@ impl SdlWindow {
 				if requested { height.max(240) } else { height },
 			);
 			builder.vulkan().resizable().high_pixel_density();
+			if hidden {
+				builder.hidden();
+			}
 			if borderless {
 				builder.borderless();
 			}
@@ -247,5 +261,28 @@ unsafe extern "C" fn client_frame_hit_test(
 			flags.0 & SDL_WINDOW_MAXIMIZED.0 != 0,
 		)
 		.to_ll()
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn ignore_empty_sdl_locales() {
+	use sdl3::sys::stdinc::{
+		SDL_GetEnvironment, SDL_GetEnvironmentVariable, SDL_UnsetEnvironmentVariable,
+	};
+
+	// SDL Wayland skips absent locale variables but passes empty ones to XKB.
+	// SAFETY: SDL owns the environment and these calls are thread-safe. Each
+	// getter result is dereferenced only when non-null, before any mutation.
+	unsafe {
+		let env = SDL_GetEnvironment();
+		if env.is_null() {
+			return;
+		}
+		for name in [c"LC_ALL", c"LC_CTYPE", c"LANG"] {
+			let value = SDL_GetEnvironmentVariable(env, name.as_ptr());
+			if !value.is_null() && *value == 0 {
+				SDL_UnsetEnvironmentVariable(env, name.as_ptr());
+			}
+		}
 	}
 }

@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "oa-python"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "oarust",
  "pyo3",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "oarust"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -2022,9 +2022,9 @@ checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
 
 [[package]]
 name = "vkrust"
-version = "0.13.5+1.4.365"
+version = "0.13.6+1.4.365"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d70d196949e979e9bc8c6ce9e4f4448bf8146e75359218da5acde60cbe97d4ac"
+checksum = "1270b7f1c067e10c47718ec5d092b5331a4a8921dbc4d79d77b573e9692d1cde"
 dependencies = [
  "libloading",
 ]
