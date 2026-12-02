@@ -40,6 +40,8 @@ const CRYPTOGRAPHY_PQC_SHAKE: &str = "src/slang/crypto/pqc/common/shake.slang";
 const CRYPTOGRAPHY_PQC_VERIFICATION: &str = "src/slang/crypto/pqc/mldsa/mldsa_verification.slang";
 const CRYPTOGRAPHY_PQC_VERIFICATION_PAR: &str =
 	"src/slang/crypto/pqc/mldsa/mldsa_verification_par.slang";
+const CRYPTOGRAPHY_PQC_MLDSA_MU: &str = "src/slang/crypto/pqc/mldsa/mldsa_mu.slang";
+const CRYPTOGRAPHY_PQC_MLDSA_VERIFY_MU: &str = "src/slang/crypto/pqc/mldsa/mldsa_verify_mu.slang";
 const CRYPTOGRAPHY_PQC_MLDSA_KEYGEN_PAR: &str = "src/slang/crypto/pqc/mldsa/mldsa_keygen_par.slang";
 const CRYPTOGRAPHY_PQC_MLDSA_SIGN_PAR: &str = "src/slang/crypto/pqc/mldsa/mldsa_sign_par.slang";
 const CRYPTOGRAPHY_PQC_SHA3: &str = "src/slang/crypto/pqc/common/sha3.slang";
@@ -203,6 +205,8 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		CRYPTOGRAPHY_PQC_SHAKE,
 		CRYPTOGRAPHY_PQC_VERIFICATION,
 		CRYPTOGRAPHY_PQC_VERIFICATION_PAR,
+		CRYPTOGRAPHY_PQC_MLDSA_MU,
+		CRYPTOGRAPHY_PQC_MLDSA_VERIFY_MU,
 		CRYPTOGRAPHY_PQC_MLDSA_KEYGEN_PAR,
 		CRYPTOGRAPHY_PQC_MLDSA_SIGN_PAR,
 		RENDER_VERT,

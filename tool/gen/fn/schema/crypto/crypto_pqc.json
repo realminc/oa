@@ -788,7 +788,7 @@
 			"kernel_id": "CryptographyMlDsaMuBatchU8",
 			"source": "src/slang/crypto/pqc/mldsa/mldsa_mu_batch_dispatch.slang",
 			"workgroup_size": [
-				128,
+				64,
 				1,
 				1
 			],
@@ -871,7 +871,7 @@
 					{
 						"binding": 5,
 						"domain": "rows",
-						"partition": "exclusive_per_workgroup",
+						"partition": "exclusive_per_invocation",
 						"extent": "row_width",
 						"collision": "exclusive",
 						"tail": "bounds_checked"
@@ -970,7 +970,7 @@
 			"kernel_id": "CryptographyMlDsaVerifyMuU8",
 			"source": "src/slang/crypto/pqc/mldsa/mldsa_verify_mu_dispatch.slang",
 			"workgroup_size": [
-				128,
+				64,
 				1,
 				1
 			],

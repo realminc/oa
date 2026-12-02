@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.20.1
+
+- Optimize canonical Vulkan ML-DSA batch verification (`mldsa_mu.slang`,
+  `mldsa_verify_mu.slang`) with a `15,720 B` (`<= 16 KiB`) workgroup layout at
+  `[64, 1, 1]`, single-wave register-local `ExpandA` fused with column-major
+  `A * z_mont`, shift/mask batched forward/inverse NTTs, and parallel `UseHint`
+  / `w1` packing (up to 14.9× faster ML-DSA-65 batch verification on Intel Iris
+  Xe; restores admission on 32 KiB Vulkan devices such as `llvmpipe`).
+- Scalarize `keccak_f1600_u32` in `keccak.slang` into 25 SSA `uint2` registers
+  with branchless rotations and switch-indexed round constants, and move
+  `wg_keccak` in ML-DSA keygen/sign/prehash and ML-KEM kernels to registers.
+
 ## 0.20.0
 
 - Relicense OA (`oarust` and `oapython`) from Business Source License 1.1 to

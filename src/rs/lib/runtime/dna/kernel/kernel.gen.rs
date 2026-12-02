@@ -9978,13 +9978,13 @@ static CRYPTOGRAPHY_ML_DSA_MU_BATCH_U8: ShaderArtifact = ShaderArtifact {
 		"/cryptography_ml_dsa_mu_batch_u8.spv"
 	)),
 	content_id: content_ids::CRYPTOGRAPHY_ML_DSA_MU_BATCH_U8,
-	workgroup_size: [128, 1, 1],
-	dispatch_tile_size: [128, 1, 1],
+	workgroup_size: [64, 1, 1],
+	dispatch_tile_size: [64, 1, 1],
 	physical_write: Some(PhysicalWriteContract {
 		writes: &[PhysicalWrite {
 			binding: 5,
 			domain: LogicalWriteDomain::Rows,
-			partition: WritePartition::ExclusivePerWorkgroup,
+			partition: WritePartition::ExclusivePerInvocation,
 			extent: WriteExtent::RowWidth,
 			collision: CollisionPolicy::Exclusive,
 			tail: TailPolicy::BoundsChecked,
@@ -10022,8 +10022,8 @@ static CRYPTOGRAPHY_ML_DSA_VERIFY_MU_U8: ShaderArtifact = ShaderArtifact {
 		"/cryptography_ml_dsa_verify_mu_u8.spv"
 	)),
 	content_id: content_ids::CRYPTOGRAPHY_ML_DSA_VERIFY_MU_U8,
-	workgroup_size: [128, 1, 1],
-	dispatch_tile_size: [128, 1, 1],
+	workgroup_size: [64, 1, 1],
+	dispatch_tile_size: [64, 1, 1],
 	physical_write: Some(PhysicalWriteContract {
 		writes: &[PhysicalWrite {
 			binding: 3,

@@ -50,34 +50,10 @@ void wg_sync() {
 // ---------------------------------------------------------------------------
 
 void wg_keccak(uint slot) {
-	for (uint round = 0u; round < 24u; ++round) {
-		uint2 columns[5];
-		for (uint i = 0u; i < 5u; ++i) {
-			columns[i] = g_state[slot][i] ^ g_state[slot][5 + i] ^ g_state[slot][10 + i]
-				^ g_state[slot][15 + i] ^ g_state[slot][20 + i];
-		}
-		uint2 differences[5];
-		for (uint i = 0u; i < 5u; ++i) {
-			differences[i] = columns[(i + 4u) % 5u] ^ rotl64(columns[(i + 1u) % 5u], 1u);
-		}
-		for (uint i = 0u; i < 25u; ++i) g_state[slot][i] ^= differences[i % 5u];
-
-		uint2 rotated[25];
-		for (uint i = 0u; i < 25u; ++i) {
-			uint x = i % 5u;
-			uint y = i / 5u;
-			rotated[5u * ((2u * x + 3u * y) % 5u) + y] = rotl64(g_state[slot][i], ROT[i]);
-		}
-		for (uint y = 0u; y < 5u; ++y) {
-			uint base = y * 5u;
-			g_state[slot][base] = rotated[base] ^ (~rotated[base + 1u] & rotated[base + 2u]);
-			g_state[slot][base + 1u] = rotated[base + 1u] ^ (~rotated[base + 2u] & rotated[base + 3u]);
-			g_state[slot][base + 2u] = rotated[base + 2u] ^ (~rotated[base + 3u] & rotated[base + 4u]);
-			g_state[slot][base + 3u] = rotated[base + 3u] ^ (~rotated[base + 4u] & rotated[base]);
-			g_state[slot][base + 4u] = rotated[base + 4u] ^ (~rotated[base] & rotated[base + 1u]);
-		}
-		g_state[slot][0] ^= uint2(RC_LO[round], RC_HI[round]);
-	}
+	uint2 st[25];
+	[unroll] for (uint i = 0u; i < 25u; ++i) st[i] = g_state[slot][i];
+	keccak_f1600_u32(st);
+	[unroll] for (uint i = 0u; i < 25u; ++i) g_state[slot][i] = st[i];
 }
 
 uint wg_xof_byte(uint slot, uint pos) {

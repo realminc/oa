@@ -108,7 +108,7 @@
 			kernel: mu_kernel,
 			buffers: &mu_buffers,
 			push_constants: &mu_push,
-			workgroups: [batch_u32, 1, 1],
+			workgroups: [batch_u32.div_ceil(64), 1, 1],
 			indirect: None,
 		},
 		ComputeDispatch {
@@ -267,7 +267,7 @@
 			kernel: mu_kernel,
 			buffers: &mu_buffers,
 			push_constants: &mu_push,
-			workgroups: [batch_u32, 1, 1],
+			workgroups: [batch_u32.div_ceil(64), 1, 1],
 			indirect: None,
 		},
 		ComputeDispatch {
