@@ -1,5 +1,6 @@
 //! Foundational OA values, metadata, and failure contracts.
 
+pub(crate) mod augmentation;
 pub mod callback;
 pub mod cli;
 mod color;

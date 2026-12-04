@@ -1063,3 +1063,58 @@ test_vk!(batch_ops_reject_mismatched_inputs, runtime, {
 	assert!(oa::audio::length_mask(&clip, &[5]).is_err());
 	Ok(())
 });
+
+test_vk!(
+	ordered_audio_augmentation_preserves_layout_and_keys,
+	runtime,
+	{
+		use oa::audio::{AudioChannelLayout, NoiseDistribution};
+		use oa::audio::{AugmentationPipeline, AugmentationSample, AugmentationTransform as Transform};
+
+		let input = oa::Audio::new_from_planar_f32(
+			&runtime,
+			&[0.2; 384],
+			3,
+			16_000,
+			AudioChannelLayout::Stereo21,
+		)?;
+		let recipe = AugmentationPipeline::new([
+			Transform::Gain { db: -6. },
+			Transform::RandomNoise {
+				distribution: NoiseDistribution::Gaussian,
+				min_snr_db: 12.,
+				max_snr_db: 12.,
+			},
+		])?;
+		let key = AugmentationSample {
+			seed: 42,
+			epoch: 0,
+			id: 8,
+		};
+		let clean = recipe.prepare(&input, None)?.as_matrix().read_f32()?;
+		let augmented = recipe.prepare(&input, Some(key))?;
+		assert_eq!(augmented.layout(), AudioChannelLayout::Stereo21);
+		assert_eq!(augmented.sample_rate(), 16_000);
+		assert_eq!(augmented.samples(), 128);
+		let values = augmented.as_matrix().read_f32()?;
+		assert_eq!(
+			values,
+			recipe.prepare(&input, Some(key))?.as_matrix().read_f32()?
+		);
+		assert_ne!(
+			values,
+			recipe
+				.prepare(&input, Some(AugmentationSample { epoch: 1, ..key }))?
+				.as_matrix()
+				.read_f32()?
+		);
+		let signal_power: f64 = clean.iter().map(|&x| f64::from(x).powi(2)).sum();
+		let noise_power: f64 = clean
+			.iter()
+			.zip(values)
+			.map(|(&a, b)| f64::from(a - b).powi(2))
+			.sum();
+		assert!((10. * (signal_power / noise_power).log10() - 12.).abs() < 0.02);
+		Ok(())
+	}
+);

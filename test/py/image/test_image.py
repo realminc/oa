@@ -971,6 +971,21 @@ class ImageStatisticsTest(unittest.TestCase):
 		words = descriptors.read_u32()
 		self.assertTrue(any(w != 0 for w in words[:8]))
 
-if __name__ == "__main__":
 
+class ImageSequentialTest(unittest.TestCase):
+	def test_batch_keys_and_evaluation(self):
+		image = oa.Image.new_from_matrix(
+			oa.Matrix.new_from_f32([2, 1, 1, 3], [1., 2., 3., 4., 5., 6.], oa.Runtime.current()), "nchw", "gray"
+		)
+		recipe = oa.image.Sequential([oa.image.Resize(3, 1), oa.image.RandomFlip(1.0, 0.0)])
+		self.assertEqual(recipe(image).as_matrix().read_f32(), [1., 2., 3., 4., 5., 6.])
+		self.assertEqual(
+			recipe(image, keys=[(42, 0, 1), (42, 0, 2)]).as_matrix().read_f32(),
+			[3., 2., 1., 6., 5., 4.],
+		)
+		with self.assertRaises(ValueError):
+			recipe(image, keys=[(42, 0, 1)])
+
+
+if __name__ == "__main__":
 	unittest.main()

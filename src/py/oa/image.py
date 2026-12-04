@@ -3,6 +3,8 @@
 from ._gen.image import *
 from ._gen.image import __all__ as _GEN_ALL
 from ._native import (
+	AugmentationPipeline,
+	AugmentationTransform,
 	Image,
 	image_can_decode as can_decode,
 	image_noise_like as noise_like,
@@ -21,8 +23,23 @@ from ._native import (
 	image_estimate_affine_2d as estimate_affine_2d,
 )
 
+Sequential = AugmentationPipeline
+Resize = AugmentationTransform.resize
+Normalize = AugmentationTransform.normalize
+RandomFlip = AugmentationTransform.random_flip
+RandomCrop = AugmentationTransform.random_crop
+RandomRotation = AugmentationTransform.random_rotation
+
 __all__ = _GEN_ALL + [
 	"Image",
+	"AugmentationPipeline",
+	"AugmentationTransform",
+	"Sequential",
+	"Resize",
+	"Normalize",
+	"RandomFlip",
+	"RandomCrop",
+	"RandomRotation",
 	"can_decode",
 	"noise_like",
 	"random_crop",

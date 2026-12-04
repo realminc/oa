@@ -4,7 +4,7 @@ import attributes;
 struct PushConstants {
 	uint input_index, transform_index, output_index;
 	uint batch_size, channels, input_height, input_width, output_height, output_width;
-	uint interpolation, border_mode;
+	uint interpolation, border_mode, transform_stride;
 	float border_value;
 };
 [[vk::push_constant]] PushConstants push;
@@ -52,12 +52,13 @@ void main(uint3 thread_id : SV_DispatchThreadID) {
 	uint x = thread_id.x, y = thread_id.y, plane = thread_id.z;
 	if (x >= push.output_width || y >= push.output_height ||
 		plane >= push.batch_size * push.channels) return;
-	float m0 = load_f32(storage_buffers[push.transform_index], 0u);
-	float m1 = load_f32(storage_buffers[push.transform_index], 1u);
-	float m2 = load_f32(storage_buffers[push.transform_index], 2u);
-	float m3 = load_f32(storage_buffers[push.transform_index], 3u);
-	float m4 = load_f32(storage_buffers[push.transform_index], 4u);
-	float m5 = load_f32(storage_buffers[push.transform_index], 5u);
+	uint transform_base = (plane / push.channels) * push.transform_stride;
+	float m0 = load_f32(storage_buffers[push.transform_index], transform_base + 0u);
+	float m1 = load_f32(storage_buffers[push.transform_index], transform_base + 1u);
+	float m2 = load_f32(storage_buffers[push.transform_index], transform_base + 2u);
+	float m3 = load_f32(storage_buffers[push.transform_index], transform_base + 3u);
+	float m4 = load_f32(storage_buffers[push.transform_index], transform_base + 4u);
+	float m5 = load_f32(storage_buffers[push.transform_index], transform_base + 5u);
 	float source_x = m0 * float(x) + m1 * float(y) + m2;
 	float source_y = m3 * float(x) + m4 * float(y) + m5;
 	uint target = (plane * push.output_height + y) * push.output_width + x;

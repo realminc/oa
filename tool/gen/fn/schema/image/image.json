@@ -394,7 +394,7 @@
           ["border_value", "f32"]
         ],
         "returns": "Image",
-        "doc": ["Apply an inverse FP32 2x3 affine transform to an image."],
+        "doc": ["Apply shared [2, 3] or per-image [N, 2, 3] inverse FP32 affine transforms."],
         "attribute_sources": {
           "width": {"encoding": "unsigned", "value": "width"},
           "height": {"encoding": "unsigned", "value": "height"},
@@ -424,6 +424,7 @@
               "output_width": ["U32", "width"],
               "interpolation": ["U32", "interpolation.code()"],
               "border_mode": ["U32", "border.code()"],
+              "transform_stride": ["U32", "transform_stride"],
               "border_value": ["F32", "border_value"]
             }
           }
@@ -8784,6 +8785,7 @@
         ["output_width", "uint32"],
         ["interpolation", "uint32"],
         ["border_mode", "uint32"],
+        ["transform_stride", "uint32"],
         ["border_value", "float32"]
       ]
     },

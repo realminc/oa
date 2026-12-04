@@ -4,6 +4,8 @@ from ._gen.audio import *
 from ._gen.audio import __all__ as _GEN_ALL
 from ._native import (
 	Audio,
+	AudioAugmentationPipeline as AugmentationPipeline,
+	AudioAugmentationTransform as AugmentationTransform,
 	AudioCapture,
 	AudioCaptureChunk,
 	AudioCaptureConfig,
@@ -26,8 +28,23 @@ from ._native import (
 	audio_save_wav_f32 as save_wav_f32,
 )
 
+Sequential = AugmentationPipeline
+Gain = AugmentationTransform.gain
+Normalize = AugmentationTransform.normalize
+Clip = AugmentationTransform.clip
+RandomGain = AugmentationTransform.random_gain
+RandomNoise = AugmentationTransform.random_noise
+
 __all__ = _GEN_ALL + [
 	"Audio",
+	"AugmentationPipeline",
+	"AugmentationTransform",
+	"Sequential",
+	"Gain",
+	"Normalize",
+	"Clip",
+	"RandomGain",
+	"RandomNoise",
 	"AudioCapture",
 	"AudioCaptureChunk",
 	"AudioCaptureConfig",

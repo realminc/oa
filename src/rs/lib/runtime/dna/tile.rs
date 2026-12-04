@@ -267,10 +267,19 @@ pub(in crate::runtime) fn specialize_image_warp_node(device: &Arc<Device>, node:
 	if input.access != BufferAccess::Read
 		|| transform.access != BufferAccess::Read
 		|| output.access != BufferAccess::Write
-		|| node.push_constants.len() != 9
+		|| node.push_constants.len() != if perspective { 9 } else { 10 }
 		|| !matches!(node.push_constants.last(), Some(PushConstant::F32(_)))
 	{
 		return;
+	}
+	// The tile provider handles the shared transform ABI. Per-image
+	// matrices use the static provider until the tile ABI supports them.
+	let mut pushes = node.push_constants.clone();
+	if !perspective {
+		if !matches!(pushes[8], PushConstant::U32(0)) {
+			return;
+		}
+		pushes.remove(8);
 	}
 	let program = BlockProgram::image_warp(perspective);
 	node.fusion_signature = Some(device.tile_signature(&program));
@@ -280,7 +289,7 @@ pub(in crate::runtime) fn specialize_image_warp_node(device: &Arc<Device>, node:
 	node.jit = Some(JitNode {
 		key,
 		buffers: node.buffers.clone(),
-		push_constants: node.push_constants.clone(),
+		push_constants: pushes,
 	});
 }
 

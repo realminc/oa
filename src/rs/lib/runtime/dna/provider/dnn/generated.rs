@@ -5,7 +5,7 @@
 // matrix_reduce_sha256=12a02e351479af1f60fb6c783c17c0a4834cbc5f513691df32e782777ded56bc
 // matrix_rng_sha256=191d3df46a9ac8c82c7b461f6a01be1aab91821890599d32344ed97e0cb5747f
 // ml_training_sha256=74734eb16cb1b7a888bc8cc70af2da2bd3eae7a276b6ec9d30b5f2b1d12e90ec
-// image_sha256=850fff7da094fda90deb1885822908eb59de961a0e67423335fc6de4de68b058
+// image_sha256=1b3cc731eaf9f809ec5b40c21b005b5284f32bc062397cc1d5f4b33f73a6cc9f
 // Candidate roles mirror OA DNN vocabulary while retaining OARS compatibility identities.
 
 pub(super) static DNN_OP_ROLES: &[DnnOpRole] = &[

@@ -400,8 +400,101 @@ fn image_can_encode(codec_name: &str) -> PyResult<bool> {
 	Ok(oa::image::can_encode(codec(codec_name)?))
 }
 
+#[pyclass(name = "AugmentationTransform", frozen)]
+struct PythonAugmentationTransform {
+	inner: oa::image::AugmentationTransform,
+}
+
+#[pymethods]
+impl PythonAugmentationTransform {
+	#[staticmethod]
+	#[pyo3(signature = (width, height, interpolation_name = "bilinear"))]
+	fn resize(width: u32, height: u32, interpolation_name: &str) -> PyResult<Self> {
+		Ok(Self {
+			inner: oa::image::AugmentationTransform::Resize {
+				width,
+				height,
+				interpolation: interpolation(interpolation_name)?,
+			},
+		})
+	}
+
+	#[staticmethod]
+	fn normalize(mean: [f32; 3], std: [f32; 3]) -> Self {
+		Self {
+			inner: oa::image::AugmentationTransform::Normalize(oa::image::NormalizationConfig {
+				mean,
+				std,
+			}),
+		}
+	}
+
+	#[staticmethod]
+	fn random_flip(horizontal: f32, vertical: f32) -> Self {
+		Self {
+			inner: oa::image::AugmentationTransform::RandomFlip {
+				horizontal,
+				vertical,
+			},
+		}
+	}
+
+	#[staticmethod]
+	fn random_crop(width: u32, height: u32) -> Self {
+		Self {
+			inner: oa::image::AugmentationTransform::RandomCrop { width, height },
+		}
+	}
+
+	#[staticmethod]
+	fn random_rotation(turns: f32) -> Self {
+		Self {
+			inner: oa::image::AugmentationTransform::RandomRotation { turns },
+		}
+	}
+}
+
+#[pyclass(name = "AugmentationPipeline")]
+struct PythonAugmentationPipeline {
+	inner: oa::image::AugmentationPipeline,
+}
+
+#[pymethods]
+impl PythonAugmentationPipeline {
+	#[new]
+	fn new(transforms: Vec<PyRef<'_, PythonAugmentationTransform>>) -> PyResult<Self> {
+		let stages = transforms
+			.iter()
+			.map(|stage| stage.inner)
+			.collect::<Vec<_>>();
+		let inner = oa::image::AugmentationPipeline::new(stages).map_err(python_error)?;
+		Ok(Self { inner })
+	}
+
+	#[pyo3(signature = (input, *, keys = None))]
+	fn __call__(
+		&self,
+		input: &PythonImage,
+		keys: Option<Vec<(u64, u64, u64)>>,
+	) -> PyResult<PythonImage> {
+		let keys = keys.map(|keys| {
+			keys
+				.into_iter()
+				.map(|(seed, epoch, id)| oa::image::AugmentationSample { seed, epoch, id })
+				.collect::<Vec<_>>()
+		});
+		self
+			.inner
+			.prepare_batch(&input.inner, keys.as_deref())
+			.map(PythonImage::wrap)
+			.map_err(python_error)
+	}
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	module.add_class::<PythonImage>()?;
+	module.add_class::<PythonAugmentationTransform>()?;
+	module.add_class::<PythonAugmentationPipeline>()?;
 	macro_rules! add_functions {
 		($($function:ident),+ $(,)?) => { $(module.add_function(wrap_pyfunction!($function, module)?)?;)+ };
 	}

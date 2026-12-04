@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.21.0
+
+- Compose deterministic preprocessing and training-only random transforms in ordered pipelines.
+- Apply image resize, rescale and batched spatial transforms, with paired boxes and masks where needed.
+- Apply audio normalization, gain, clipping and SNR noise through the same pipeline design.
+- Keep image and audio samples on the GPU between operations. Random transform parameters are sampled on the host. Bounding-box geometry is also computed on the host.
+
 ## 0.20.1
 
 - Optimize canonical Vulkan ML-DSA batch verification (`mldsa_mu.slang`,

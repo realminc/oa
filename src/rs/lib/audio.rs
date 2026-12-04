@@ -24,7 +24,10 @@ mod transform;
 
 pub(crate) use audio::validate_sample_buffer;
 pub use audio::{Audio, AudioChannelLayout};
-pub use augmentation::{NoiseDistribution, mix_snr, noise_like};
+pub use augmentation::{
+	AugmentationPipeline, AugmentationSample, AugmentationTransform, NoiseDistribution, mix_snr,
+	noise_like,
+};
 pub use batch::{crop_to, length_mask, pad_to, stack};
 pub use capture::{AudioCapture, AudioCaptureChunk};
 pub use codec::wav::{encode_interleaved_wav_f32, encode_wav_f32, save_wav_f32};

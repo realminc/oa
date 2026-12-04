@@ -12,7 +12,7 @@
 // audio_sha256=0acacb625934738cbac7eca8170ac18c3fb7f7dc2fb4b57552bf03ab04585d3b
 // cryptography_hash_sha256=346a7ffb863b1e9905cd924bf5b52ea0b452e06f9c1a0918d8d76e8ff4df2dc3
 // cryptography_pqc_sha256=9441f173ae3fc5bcaf8a3caaed9898980b1b14a891a29531cd538d1671b3cd93
-// image_sha256=850fff7da094fda90deb1885822908eb59de961a0e67423335fc6de4de68b058
+// image_sha256=1b3cc731eaf9f809ec5b40c21b005b5284f32bc062397cc1d5f4b33f73a6cc9f
 // vision_detection_sha256=1d56e470ef51214370f11f870bcd94e22d378b7068a58f011c9dc160d9e13b47
 // Current OARS compatibility contracts; donor OA identities replace each row when its full contract lands.
 

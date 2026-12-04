@@ -326,11 +326,13 @@
 	)?;
 	Ok(output)
 // @operation warp_affine
-	if transform.shape() != [2, 3] {
-		return Err(Error::invalid_argument(
-			"image::warp_affine transform must have shape [2, 3]",
-		));
-	}
+	let transform_stride = match transform.shape() {
+		[2, 3] => 0,
+		[batch, 2, 3] if *batch == input.batch_size() => 6,
+		_ => return Err(Error::invalid_argument(
+			"image::warp_affine transform must have shape [2, 3] or [batch, 2, 3]",
+		)),
+	};
 	if width == 0 || height == 0 {
 		return Err(Error::invalid_argument(
 			"image::warp_affine output width and height must be nonzero",

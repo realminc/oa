@@ -291,6 +291,18 @@ class AudioAugmentationTest(unittest.TestCase):
 		measured = 10.0 * math.log10(signal_power / residual_power)
 		assert abs(measured - 10.0) < 0.25
 
+	def test_sequential_augmentation_uses_clip_keys(self) -> None:
+		clip = oa.Audio.new_from_planar_f32(
+			[0.2] * 128, channels=1, sample_rate=16_000, layout="mono")
+		recipe = oa.audio.Sequential([
+			oa.audio.Gain(-6.0), oa.audio.RandomNoise(12.0, 12.0),
+		])
+		clean = recipe(clip).as_matrix().read_f32()
+		first = recipe(clip, key=(42, 0, 8)).as_matrix().read_f32()
+		self.assertNotEqual(clean, first)
+		self.assertEqual(first, recipe(clip, key=(42, 0, 8)).as_matrix().read_f32())
+		self.assertNotEqual(first, recipe(clip, key=(42, 1, 8)).as_matrix().read_f32())
+
 	def test_pad_crop_stack_and_length_mask(self) -> None:
 		clip_a = oa.Audio.new_from_planar_f32(
 			[1.0, 2.0, 3.0], channels=1, sample_rate=48_000, layout="mono")

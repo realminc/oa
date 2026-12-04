@@ -22,7 +22,10 @@ mod pixel;
 mod statistics;
 mod transform;
 
-pub use augmentation::{noise_like, random_crop, random_flip, random_rotate};
+pub use augmentation::{
+	AugmentationConfig, AugmentationPipeline, AugmentationSample, AugmentationTransform,
+	SampledAugmentation, noise_like, random_crop, random_flip, random_rotate,
+};
 pub use image::{Image, ImageFormat, ImageLayout};
 
 pub use codec::{

@@ -240,9 +240,93 @@ pub(crate) fn audio_encode_interleaved_wav_f32(
 	Ok(PyBytes::new(py, &encoded).unbind())
 }
 
+#[pyclass(name = "AudioAugmentationTransform", frozen)]
+struct PythonAudioAugmentationTransform {
+	inner: oa::audio::AugmentationTransform,
+}
+
+#[pymethods]
+impl PythonAudioAugmentationTransform {
+	#[staticmethod]
+	fn gain(db: f32) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::Gain { db },
+		}
+	}
+
+	#[staticmethod]
+	#[pyo3(signature = (target_db, mode = "peak"))]
+	fn normalize(target_db: f32, mode: &str) -> PyResult<Self> {
+		Ok(Self {
+			inner: oa::audio::AugmentationTransform::Normalize(oa::audio::NormalizeAudioConfig {
+				target_db,
+				mode: normalize_mode(mode)?,
+			}),
+		})
+	}
+
+	#[staticmethod]
+	fn clip(minimum: f32, maximum: f32) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::Clip { minimum, maximum },
+		}
+	}
+
+	#[staticmethod]
+	fn random_gain(min_db: f32, max_db: f32) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::RandomGain { min_db, max_db },
+		}
+	}
+
+	#[staticmethod]
+	#[pyo3(signature = (min_snr_db, max_snr_db, distribution = "gaussian"))]
+	fn random_noise(min_snr_db: f32, max_snr_db: f32, distribution: &str) -> PyResult<Self> {
+		Ok(Self {
+			inner: oa::audio::AugmentationTransform::RandomNoise {
+				distribution: noise_distribution(distribution)?,
+				min_snr_db,
+				max_snr_db,
+			},
+		})
+	}
+}
+
+#[pyclass(name = "AudioAugmentationPipeline")]
+struct PythonAudioAugmentationPipeline {
+	inner: oa::audio::AugmentationPipeline,
+}
+
+#[pymethods]
+impl PythonAudioAugmentationPipeline {
+	#[new]
+	fn new(transforms: Vec<PyRef<'_, PythonAudioAugmentationTransform>>) -> PyResult<Self> {
+		let stages = transforms
+			.iter()
+			.map(|stage| stage.inner)
+			.collect::<Vec<_>>();
+		let inner = oa::audio::AugmentationPipeline::new(stages).map_err(python_error)?;
+		Ok(Self { inner })
+	}
+
+	#[pyo3(signature = (input, *, key = None))]
+	fn __call__(&self, input: &PythonAudio, key: Option<(u64, u64, u64)>) -> PyResult<PythonAudio> {
+		self
+			.inner
+			.prepare(
+				&input.inner,
+				key.map(|(seed, epoch, id)| oa::audio::AugmentationSample { seed, epoch, id }),
+			)
+			.map(PythonAudio::wrap)
+			.map_err(python_error)
+	}
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 	sessions::register(module)?;
 	module.add_class::<PythonAudio>()?;
+	module.add_class::<PythonAudioAugmentationTransform>()?;
+	module.add_class::<PythonAudioAugmentationPipeline>()?;
 	macro_rules! add_functions {
 		($($function:ident),+ $(,)?) => { $(module.add_function(wrap_pyfunction!($function, module)?)?;)+ };
 	}

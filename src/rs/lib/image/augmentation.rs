@@ -6,11 +6,221 @@
 //! one execution plan like any other OA graph. Recipe decisions — the flip
 //! coin, crop offsets, and rotation selection — are derived from `seed` on
 //! the host so the pixel work stays a pure device-side composition that
-//! replays exactly across runs and languages.
+//! replays the same decisions. Prepare a new training batch to draw fresh
+//! geometry for a different epoch. Prepared graphs retain the sampled
+//! geometry when replayed.
 
 use crate::audio::NoiseDistribution;
-use crate::image::{self, Image};
-use crate::{Error, Result, matrix};
+use crate::core::augmentation::next_u64;
+use crate::image::{self, BorderMode, Image, ImageLayout, InterpolationMode, NormalizationConfig};
+use crate::{DType, Error, Matrix, Result, matrix};
+
+mod pipeline;
+
+pub use pipeline::{
+	AugmentationPipeline, AugmentationSample, AugmentationTransform, SampledAugmentation,
+};
+
+/// Fixed-size image preprocessing shared by training and evaluation.
+///
+/// Uses OA's existing image operations, following the resize, normalization,
+/// and training-only augmentation sequence in the TensorFlow walkthrough.
+/// The C++ donor's FnImagePipeline.cpp leaves multi-stage augmentation open.
+/// This Rust composition introduces no kernels or execution owner.
+///
+/// ```no_run
+/// # fn prepare(images: &oa::Image, ids: &[u64], epoch: u64) -> oa::Result<()> {
+/// use oa::image::{AugmentationConfig, NormalizationConfig};
+///
+/// let recipe = AugmentationConfig {
+///     width: 180,
+///     height: 180,
+///     normalization: NormalizationConfig::default(),
+///     horizontal_flip_probability: 0.5,
+///     vertical_flip_probability: 0.0,
+///     rotation_turns: 0.2,
+/// };
+/// let training = recipe.prepare_training(images, ids, 42, epoch)?;
+/// let evaluation = recipe.prepare_evaluation(images)?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AugmentationConfig {
+	pub width: u32,
+	pub height: u32,
+	pub normalization: NormalizationConfig,
+	pub horizontal_flip_probability: f32,
+	pub vertical_flip_probability: f32,
+	/// Maximum absolute rotation as a fraction of a full turn, in [0, 0.5].
+	pub rotation_turns: f32,
+}
+
+impl AugmentationConfig {
+	/// Resize and normalize a device image batch for validation or inference.
+	///
+	/// Accepts FP32 NCHW or CHW images with up to three channels. Preserves input
+	/// format, layout and row order. No random transform is applied.
+	pub fn prepare_evaluation(&self, input: &Image) -> Result<Image> {
+		self.validate(input)?;
+		input.resize_normalize(self.width, self.height, self.normalization)
+	}
+
+	/// Resize, independently augment, and normalize a device image batch.
+	///
+	/// Supply one stable dataset ID per image, in input order. For fixed
+	/// configuration and input pixels, a sample's geometry depends only on its
+	/// ID, the epoch, and the seed. Reordering or rebatching does not change it.
+	/// Duplicate IDs intentionally share the same augmentation. Keep labels in
+	/// input order. Spatial labels such as masks and boxes need a separate
+	/// transform and are outside this image-only preprocessing contract.
+	///
+	/// Returns an error before recording on invalid config, input metadata, or
+	/// an ID count mismatch. Pixel transforms execute on the device.
+	pub fn prepare_training(
+		&self,
+		input: &Image,
+		sample_ids: &[u64],
+		seed: u64,
+		epoch: u64,
+	) -> Result<Image> {
+		self.validate(input)?;
+		if sample_ids.len() != input.batch_size() {
+			return Err(Error::invalid_argument(
+				"image augmentation requires one sample ID per image",
+			));
+		}
+		if self.horizontal_flip_probability == 0.
+			&& self.vertical_flip_probability == 0.
+			&& self.rotation_turns == 0.
+		{
+			return input.resize_normalize(self.width, self.height, self.normalization);
+		}
+
+		let resized = input.resize(self.width, self.height, InterpolationMode::Bilinear)?;
+		let mut seed_state = seed;
+		let mut epoch_state = next_u64(&mut seed_state) ^ epoch;
+		let epoch_key = next_u64(&mut epoch_state);
+		if let [id] = sample_ids {
+			return self
+				.augment(&resized, epoch_key ^ id)?
+				.normalize(self.normalization);
+		}
+
+		let mut rows = Vec::with_capacity(sample_ids.len());
+		for (index, id) in sample_ids.iter().enumerate() {
+			let row = matrix::slice(resized.as_matrix(), 0, index as i64, index as i64 + 1)?;
+			let row = Image::new(row, ImageLayout::Nchw, input.format())?;
+			rows.push(self.augment(&row, epoch_key ^ id)?.into_matrix());
+		}
+		let batch = Image::new(matrix::concat(&rows, 0)?, ImageLayout::Nchw, input.format())?;
+		batch.normalize(self.normalization)
+	}
+
+	fn validate(&self, input: &Image) -> Result<()> {
+		if input.dtype() != DType::F32
+			|| !matches!(input.layout(), ImageLayout::Nchw | ImageLayout::Chw)
+			|| input.channels() > 3
+			|| input.batch_size() == 0
+			|| input.width() == 0
+			|| input.height() == 0
+		{
+			return Err(Error::invalid_argument(
+				"image augmentation requires nonempty FP32 NCHW or CHW images with up to three channels",
+			));
+		}
+		if self.width == 0 || self.height == 0 {
+			return Err(Error::invalid_argument(
+				"image augmentation output dimensions must be nonzero",
+			));
+		}
+		let elements = input
+			.batch_size()
+			.checked_mul(input.channels())
+			.and_then(|count| count.checked_mul(self.width as usize))
+			.and_then(|count| count.checked_mul(self.height as usize));
+		if !elements.is_some_and(|count| u32::try_from(count).is_ok()) {
+			return Err(Error::out_of_range(
+				"image augmentation output exceeds the device element index range",
+			));
+		}
+		if !probability(self.horizontal_flip_probability)
+			|| !probability(self.vertical_flip_probability)
+			|| !(0.0..=0.5).contains(&self.rotation_turns)
+		{
+			return Err(Error::invalid_argument(
+				"image augmentation requires probabilities in [0, 1] and rotation turns in [0, 0.5]",
+			));
+		}
+		for channel in 0..input.channels() {
+			let mean = self.normalization.mean[channel];
+			let std = self.normalization.std[channel];
+			if !mean.is_finite() || !(std.is_finite() && std > 0.0) {
+				return Err(Error::invalid_argument(
+					"image augmentation requires finite means and positive finite standard deviations",
+				));
+			}
+		}
+		Ok(())
+	}
+
+	fn augment(&self, input: &Image, seed: u64) -> Result<Image> {
+		let flipped = random_flip(
+			input,
+			self.horizontal_flip_probability,
+			self.vertical_flip_probability,
+			seed,
+		)?;
+		if self.rotation_turns == 0. {
+			return Ok(flipped);
+		}
+		let mut state = seed;
+		// Reserve separate draws for the two flip decisions.
+		next_u64(&mut state);
+		next_u64(&mut state);
+		let angle = (2. * next_f32(&mut state) - 1.) * self.rotation_turns * std::f32::consts::TAU;
+		let (sin, cos) = angle.sin_cos();
+		rotate_canvas(
+			&flipped,
+			[self.width, self.height],
+			sin,
+			cos,
+			BorderMode::Reflect,
+			InterpolationMode::Bilinear,
+			0.,
+		)
+	}
+}
+
+fn rotate_canvas(
+	input: &Image,
+	[width, height]: [u32; 2],
+	sin: f32,
+	cos: f32,
+	border: BorderMode,
+	interpolation: InterpolationMode,
+	fill: f32,
+) -> Result<Image> {
+	let transform = Matrix::new_from_slice_on_same_runtime(
+		input.as_matrix(),
+		[2, 3],
+		&rotation_coefficients([width, height], sin, cos),
+	)?;
+	input.warp_affine(&transform, width, height, interpolation, border, fill)
+}
+
+fn rotation_coefficients([width, height]: [u32; 2], sin: f32, cos: f32) -> [f32; 6] {
+	let cx = (width - 1) as f32 * 0.5;
+	let cy = (height - 1) as f32 * 0.5;
+	[
+		cos,
+		sin,
+		cx - cos * cx - sin * cy,
+		-sin,
+		cos,
+		cy + sin * cx - cos * cy,
+	]
+}
 
 /// Generate deterministic Philox noise matching `input`'s shape and layout.
 ///
@@ -88,9 +298,13 @@ pub fn random_crop(input: &Image, width: u32, height: u32, seed: u64) -> Result<
 			"image::random_crop window exceeds the input extent",
 		));
 	}
+	let max_x = u32::try_from(input_width - width as usize)
+		.map_err(|_| Error::out_of_range("image::random_crop x offset exceeds u32"))?;
+	let max_y = u32::try_from(input_height - height as usize)
+		.map_err(|_| Error::out_of_range("image::random_crop y offset exceeds u32"))?;
 	let mut state = seed;
-	let x = next_bounded(&mut state, (input_width - width as usize) as u64 + 1) as u32;
-	let y = next_bounded(&mut state, (input_height - height as usize) as u64 + 1) as u32;
+	let x = next_bounded(&mut state, u64::from(max_x) + 1) as u32;
+	let y = next_bounded(&mut state, u64::from(max_y) + 1) as u32;
 	image::crop(input, x, y, width, height)
 }
 
@@ -109,17 +323,14 @@ fn probability(value: f32) -> bool {
 	value.is_finite() && (0.0..=1.0).contains(&value)
 }
 
-/// SplitMix64 recipe generator: host-side, deterministic, no device readback.
-fn next_u64(state: &mut u64) -> u64 {
-	*state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-	let mut z = *state;
-	z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-	z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-	z ^ (z >> 31)
-}
-
 fn next_bounded(state: &mut u64, bound: u64) -> u64 {
-	next_u64(state) % bound
+	let threshold = bound.wrapping_neg() % bound;
+	loop {
+		let value = next_u64(state);
+		if value >= threshold {
+			return value % bound;
+		}
+	}
 }
 
 fn next_f32(state: &mut u64) -> f32 {
