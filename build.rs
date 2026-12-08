@@ -28,6 +28,7 @@ const LINEAR_FEATURES: &str = "src/slang/ml/nn/attention/linear_features.slang";
 const TRADING_COMMON: &str = "src/slang/ml/environment/trading/common.slang";
 const ACTIVATIONS: &str = "src/slang/core/math/activations.slang";
 const ELEMENTWISE: &str = "src/slang/core/math/elementwise.slang";
+const FFT: &str = "src/slang/core/math/fft.slang";
 const SSM_MATH: &str = "src/slang/core/math/ssm_math.slang";
 const PHILOX: &str = "src/slang/core/rng/philox.slang";
 const DROPOUT_RNG: &str = "src/slang/matrix/rng/dropout_rng.slang";
@@ -47,6 +48,7 @@ const CRYPTOGRAPHY_PQC_MLDSA_SIGN_PAR: &str = "src/slang/crypto/pqc/mldsa/mldsa_
 const CRYPTOGRAPHY_PQC_SHA3: &str = "src/slang/crypto/pqc/common/sha3.slang";
 const ENTRY_POINT: &str = "main";
 
+#[derive(Clone, Copy)]
 struct ShaderBuild<'a> {
 	output_directory: &'a Path,
 	slangc: &'a std::ffi::OsStr,
@@ -58,6 +60,15 @@ struct ShaderBuild<'a> {
 	/// toolchain: emit placeholder artifacts so `include_bytes!` sites
 	/// compile without executing shader compilation or validation.
 	stub: bool,
+}
+
+impl<'a> ShaderBuild<'a> {
+	fn for_feature(&self, enabled: bool) -> Self {
+		Self {
+			stub: self.stub || !enabled,
+			..*self
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +202,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		ATTRIBUTES,
 		ACTIVATIONS,
 		ELEMENTWISE,
+		FFT,
 		LINEAR_FEATURES,
 		TRADING_COMMON,
 		SSM_MATH,
@@ -429,6 +441,15 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		)?;
 	}
 
+	let ml_build = build.for_feature(cfg!(feature = "ml"));
+	let audio_build = build.for_feature(cfg!(feature = "audio"));
+	let crypto_build = build.for_feature(cfg!(feature = "crypto"));
+	let image_build = build.for_feature(cfg!(feature = "image"));
+	let vision_build = build.for_feature(cfg!(feature = "vision"));
+	let video_build = build.for_feature(cfg!(feature = "video"));
+	let render_build = build.for_feature(cfg!(feature = "render"));
+	let ui_build = build.for_feature(cfg!(feature = "ui"));
+
 	let ml_schema: Value = serde_json::from_slice(&fs::read(ML_SCHEMA)?)?;
 	let ml_operations = array_at(&ml_schema, "operations")?;
 	let ml_dtype = string_at(&ml_schema, "dtype")?;
@@ -447,7 +468,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"ml",
 			operation_dtype,
 			operation_workgroup_size,
-			&build,
+			&ml_build,
 		)?;
 	}
 
@@ -463,7 +484,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"audio",
 			audio_dtype,
 			&kernel["workgroup_size"],
-			&build,
+			&audio_build,
 		)?;
 	}
 
@@ -475,7 +496,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"cryptography",
 			"u32",
 			&kernel["workgroup_size"],
-			&build,
+			&crypto_build,
 		)?;
 	}
 	let ntt_schema: Value = serde_json::from_slice(&fs::read(CRYPTOGRAPHY_NTT_SCHEMA)?)?;
@@ -486,7 +507,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"cryptography",
 			"u32",
 			&kernel["workgroup_size"],
-			&build,
+			&crypto_build,
 		)?;
 	}
 	let bigint_schema: Value = serde_json::from_slice(&fs::read(CRYPTOGRAPHY_BIGINT_SCHEMA)?)?;
@@ -496,7 +517,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"cryptography",
 			"u32",
 			&kernel["workgroup_size"],
-			&build,
+			&crypto_build,
 		)?;
 	}
 	let cryptography_schema: Value = serde_json::from_slice(&fs::read(CRYPTOGRAPHY_HASH_SCHEMA)?)?;
@@ -511,7 +532,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"cryptography",
 			kernel["dtype"].as_str().unwrap_or(cryptography_dtype),
 			&kernel["workgroup_size"],
-			&build,
+			&crypto_build,
 		)?;
 	}
 
@@ -571,7 +592,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"cryptography",
 			cryptography_pqc_dtype,
 			&kernel["workgroup_size"],
-			&build,
+			&crypto_build,
 		)?;
 	}
 
@@ -588,7 +609,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"image",
 			kernel_dtype,
 			&kernel["workgroup_size"],
-			&build,
+			&image_build,
 		)?;
 	}
 
@@ -605,7 +626,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"vision",
 			kernel_dtype,
 			&kernel["workgroup_size"],
-			&build,
+			&vision_build,
 		)?;
 	}
 
@@ -620,29 +641,54 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"video",
 			kernel["dtype"].as_str().unwrap_or("u8"),
 			&kernel["workgroup_size"],
-			&build,
+			&video_build,
 		)?;
 	}
-	build_graphics_shader("vertex_color_lit_vert", RENDER_VERT, "vertex", &build)?;
-	build_graphics_shader("vertex_color_lit_frag", RENDER_FRAG, "fragment", &build)?;
-	build_graphics_shader("flat_color_vert", RENDER_FLAT_COLOR_VERT, "vertex", &build)?;
+	build_graphics_shader(
+		"vertex_color_lit_vert",
+		RENDER_VERT,
+		"vertex",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"vertex_color_lit_frag",
+		RENDER_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"flat_color_vert",
+		RENDER_FLAT_COLOR_VERT,
+		"vertex",
+		&render_build,
+	)?;
 	build_graphics_shader(
 		"flat_color_frag",
 		RENDER_FLAT_COLOR_FRAG,
 		"fragment",
-		&build,
+		&render_build,
 	)?;
-	build_graphics_shader("unlit_vert", RENDER_UNLIT_VERT, "vertex", &build)?;
-	build_graphics_shader("unlit_frag", RENDER_UNLIT_FRAG, "fragment", &build)?;
+	build_graphics_shader("unlit_vert", RENDER_UNLIT_VERT, "vertex", &render_build)?;
+	build_graphics_shader("unlit_frag", RENDER_UNLIT_FRAG, "fragment", &render_build)?;
 	// Surface — opaque base variant (no texture defines).
-	build_graphics_shader("surface_vert", RENDER_SURFACE_VERT, "vertex", &build)?;
-	build_graphics_shader("surface_frag", RENDER_SURFACE_FRAG, "fragment", &build)?;
-	build_graphics_shader("ui_canvas_grid_vert", UI_CANVAS_GRID_VERT, "vertex", &build)?;
+	build_graphics_shader("surface_vert", RENDER_SURFACE_VERT, "vertex", &render_build)?;
+	build_graphics_shader(
+		"surface_frag",
+		RENDER_SURFACE_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"ui_canvas_grid_vert",
+		UI_CANVAS_GRID_VERT,
+		"vertex",
+		&render_build,
+	)?;
 	build_graphics_shader(
 		"ui_canvas_grid_frag",
 		UI_CANVAS_GRID_FRAG,
 		"fragment",
-		&build,
+		&render_build,
 	)?;
 	// UI raster shaders — one graphics pair per compositor family. The
 	// fullscreen vertex stage is shared by every per-pixel family; the two
@@ -651,7 +697,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		"ui_raster_fullscreen_vert",
 		UI_RASTER_FULLSCREEN_VERT,
 		"vertex",
-		&build,
+		&ui_build,
 	)?;
 	for (stem, stage, source) in [
 		("ui_raster_clear_frag", "fragment", UI_RASTER_CLEAR_FRAG),
@@ -707,17 +753,21 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			UI_RASTER_RECT_OUTLINES_FRAG,
 		),
 	] {
-		build_graphics_shader(stem, source, stage, &build)?;
+		build_graphics_shader(stem, source, stage, &ui_build)?;
 	}
 	// Video conversion requires the Core storage-image heap.
 	if profile == BuildProfile::Core {
-		build_video_shader("cvt_rgba_to_nv12", VIDEO_CVT_RGBA_TO_NV12, &build)?;
-		build_video_shader("cvt_rgba64_to_p010", VIDEO_CVT_RGBA64_TO_P010, &build)?;
-		build_video_shader("cvt_yuv420_to_rgba8", VIDEO_CVT_YUV420_TO_RGBA8, &build)?;
+		build_video_shader("cvt_rgba_to_nv12", VIDEO_CVT_RGBA_TO_NV12, &video_build)?;
+		build_video_shader("cvt_rgba64_to_p010", VIDEO_CVT_RGBA64_TO_P010, &video_build)?;
+		build_video_shader(
+			"cvt_yuv420_to_rgba8",
+			VIDEO_CVT_YUV420_TO_RGBA8,
+			&video_build,
+		)?;
 		build_video_shader(
 			"cvt_ycbcr_to_rgba8",
 			"src/slang/video/cvt_ycbcr_to_rgba8.slang",
-			&build,
+			&video_build,
 		)?;
 	}
 	emit_shader_content_ids(&output_directory)?;

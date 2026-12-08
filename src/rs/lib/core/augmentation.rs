@@ -8,6 +8,16 @@ pub struct AugmentationSample {
 	pub id: u64,
 }
 
+/// Noise distribution used by audio and image augmentation helpers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoiseDistribution {
+	/// Uniform samples in `[-amplitude, amplitude]`.
+	Uniform,
+	/// Zero-mean Gaussian samples with `amplitude` standard deviation.
+	#[default]
+	Gaussian,
+}
+
 pub(crate) fn sample_state(key: AugmentationSample) -> u64 {
 	let mut seed = key.seed;
 	let mut epoch = next_u64(&mut seed) ^ key.epoch;

@@ -1,13 +1,14 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "video")]
+use std::sync::Mutex;
 
 use std::{fmt, time::Duration};
 
 use crate::Result;
 
-use super::{
-	Device, RetirementTicket, TimestampPair,
-	device::logical::video::{DecodeStatus, EncodeReceipt},
-};
+#[cfg(feature = "video")]
+use super::device::logical::video::{DecodeStatus, EncodeReceipt};
+use super::{Device, RetirementTicket, TimestampPair};
 
 /// Exact completion point for work submitted to an OA runtime.
 ///
@@ -21,7 +22,9 @@ pub struct Event {
 	retirement: RetirementTicket,
 	timing: Option<TimestampPair>,
 	timing_start: Option<TimestampPair>,
+	#[cfg(feature = "video")]
 	decode_statuses: Option<Arc<Mutex<Vec<Arc<DecodeStatus>>>>>,
+	#[cfg(feature = "video")]
 	encode_receipts: Option<Arc<Mutex<Vec<Arc<EncodeReceipt>>>>>,
 }
 
@@ -46,7 +49,9 @@ impl Event {
 			retirement,
 			timing,
 			timing_start: None,
+			#[cfg(feature = "video")]
 			decode_statuses: None,
+			#[cfg(feature = "video")]
 			encode_receipts: None,
 		}
 	}
@@ -57,12 +62,14 @@ impl Event {
 		self.timing_start = first.timing.clone();
 	}
 
+	#[cfg(feature = "video")]
 	pub(super) fn set_decode_statuses(&mut self, statuses: Vec<Arc<DecodeStatus>>) {
 		if !statuses.is_empty() {
 			self.decode_statuses = Some(Arc::new(Mutex::new(statuses)));
 		}
 	}
 
+	#[cfg(feature = "video")]
 	pub(super) fn set_encode_receipts(&mut self, receipts: Vec<Arc<EncodeReceipt>>) {
 		if !receipts.is_empty() {
 			self.encode_receipts = Some(Arc::new(Mutex::new(receipts)));
@@ -72,6 +79,7 @@ impl Event {
 	/// Encoded-packet receipts collected at this event's completion. The
 	/// event first verifies feedback status, so a returned packet is safe to
 	/// materialize from its slot's bitstream.
+	#[cfg(feature = "video")]
 	pub(super) fn encode_receipts(&self) -> Vec<Arc<EncodeReceipt>> {
 		self
 			.encode_receipts
@@ -85,6 +93,7 @@ impl Event {
 			.unwrap_or_default()
 	}
 
+	#[cfg(feature = "video")]
 	fn verify_encode_receipts(&self) -> Result<()> {
 		if let Some(receipts) = &self.encode_receipts {
 			let receipts = receipts
@@ -97,6 +106,7 @@ impl Event {
 		Ok(())
 	}
 
+	#[cfg(feature = "video")]
 	fn verify_decode_statuses(&self) -> Result<()> {
 		if let Some(statuses) = &self.decode_statuses {
 			let mut statuses = statuses
@@ -135,6 +145,7 @@ impl Event {
 		self.retirement.check_failure()?;
 		let complete = self.device.is_complete(self.epoch)?;
 		self.retirement.check_failure()?;
+		#[cfg(feature = "video")]
 		if complete {
 			self.verify_decode_statuses()?;
 			self.verify_encode_receipts()?;
@@ -154,8 +165,12 @@ impl Event {
 		// Observe its outcome instead of issuing a second Vulkan wait, including
 		// after the execution domain has entered terminal failure.
 		self.retirement.wait()?;
-		self.verify_decode_statuses()?;
-		self.verify_encode_receipts()
+		#[cfg(feature = "video")]
+		{
+			self.verify_decode_statuses()?;
+			self.verify_encode_receipts()?;
+		}
+		Ok(())
 	}
 
 	/// Materialize every encoded packet captured by this event's plan.
@@ -168,6 +183,7 @@ impl Event {
 	///
 	/// Returns an error when the wait fails, feedback did not complete, or a
 	/// packet cannot be read back from its slot.
+	#[cfg(feature = "video")]
 	pub fn encoded_packets(&self) -> Result<Vec<crate::video::EncodedVideoPacket>> {
 		self.wait()?;
 		self

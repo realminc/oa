@@ -237,6 +237,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 	/// Rejects changed owners/geometry, stale execution, unhealthy lanes or any
 	/// replay failure. Submitted collection is not rollbackable; resume from the
 	/// last completed checkpoint after failure.
+	#[cfg(feature = "crypto")]
 	pub fn collect_trading(
 		&mut self,
 		environment: &mut crate::ml::environment::TradingEnvironment<'_>,
@@ -262,6 +263,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 	/// episode boundaries reset lanes; GAE bootstraps the final nonterminal value.
 	/// # Errors
 	/// Same ownership/geometry/completion gates as `collect_trading`.
+	#[cfg(feature = "crypto")]
 	pub fn collect_trading_continuing(
 		&mut self,
 		environment: &mut crate::ml::environment::TradingEnvironment<'_>,
@@ -377,6 +379,7 @@ impl<'runtime, 'hooks> PpoTrainer<'runtime, 'hooks> {
 		Ok(elapsed)
 	}
 
+	#[cfg(feature = "crypto")]
 	fn collect_trading_impl(
 		&mut self,
 		environment: &mut crate::ml::environment::TradingEnvironment<'_>,

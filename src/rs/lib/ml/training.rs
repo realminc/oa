@@ -19,6 +19,7 @@ mod sac;
 mod scheduler;
 mod session;
 mod target;
+#[cfg(feature = "crypto")]
 mod trading_rollout;
 #[allow(clippy::module_inception)]
 mod training;
@@ -28,7 +29,7 @@ pub use program::{
 	TrainingProgram,
 };
 pub use training::{
-	CaptureEligibility, CommittedMetric, EvaluationReport, GpuTimingStats, Training,
+	CaptureEligibility, CommittedMetric, EvaluationReport, GpuTimingStats, StepScalar, Training,
 	TrainingCallbackContext, TrainingConfig, TrainingControl, TrainingEpoch, TrainingFitOptions,
 	TrainingHistory, TrainingSnapshot,
 };
@@ -55,6 +56,7 @@ pub use ppo_driver::{
 pub use ppo_program::PpoUpdateProgram;
 pub use rollout::{RolloutTraining, RolloutTrainingConfig, RolloutTrainingPhase};
 pub use sac::{SacTrainer, SacTrainerMetrics};
+#[cfg(feature = "crypto")]
 pub use trading_rollout::TradingRolloutProgram;
 
 pub use super::types::{TrainingCommandResult, TrainingSessionConfig};

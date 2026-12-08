@@ -20,6 +20,7 @@ pub(super) struct GradNodeLinearAttention {
 
 pub(super) enum GradNode {
 	LinearAttention(Box<GradNodeLinearAttention>),
+	#[cfg(feature = "audio")]
 	Audio(crate::audio::autograd::GradNodeAudio),
 	Matrix(crate::matrix::autograd::GradNodeMatrix),
 	Operation(GradNodeOperation),
@@ -471,6 +472,7 @@ pub(super) struct GradNodeGruCell {
 	pub(super) has_bias: bool,
 }
 
+#[cfg(feature = "audio")]
 impl crate::audio::autograd::GradNodeAudio {
 	pub(super) fn output_id(&self) -> u64 {
 		match self {
@@ -479,6 +481,7 @@ impl crate::audio::autograd::GradNodeAudio {
 	}
 }
 
+#[cfg(feature = "audio")]
 impl From<crate::audio::autograd::GradNodeAudio> for GradNode {
 	fn from(node: crate::audio::autograd::GradNodeAudio) -> Self {
 		Self::Audio(node)

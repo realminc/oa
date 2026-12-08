@@ -32,8 +32,17 @@ Sequential = AugmentationPipeline
 Gain = AugmentationTransform.gain
 Normalize = AugmentationTransform.normalize
 Clip = AugmentationTransform.clip
+Shift = AugmentationTransform.shift
+Crop = AugmentationTransform.crop
+Reverb = AugmentationTransform.reverb
+Lowpass = AugmentationTransform.lowpass
 RandomGain = AugmentationTransform.random_gain
 RandomNoise = AugmentationTransform.random_noise
+RandomShift = AugmentationTransform.random_shift
+RandomCrop = AugmentationTransform.random_crop
+RandomReverb = AugmentationTransform.random_reverb
+RandomLowpass = AugmentationTransform.random_lowpass
+RandomColoredNoise = AugmentationTransform.random_colored_noise
 
 __all__ = _GEN_ALL + [
 	"Audio",
@@ -43,8 +52,17 @@ __all__ = _GEN_ALL + [
 	"Gain",
 	"Normalize",
 	"Clip",
+	"Shift",
+	"Crop",
+	"Reverb",
+	"Lowpass",
 	"RandomGain",
 	"RandomNoise",
+	"RandomShift",
+	"RandomCrop",
+	"RandomReverb",
+	"RandomLowpass",
+	"RandomColoredNoise",
 	"AudioCapture",
 	"AudioCaptureChunk",
 	"AudioCaptureConfig",

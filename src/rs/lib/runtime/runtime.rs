@@ -1,3 +1,4 @@
+#[cfg(feature = "crypto")]
 mod pqc;
 
 use std::sync::Arc;
@@ -6,17 +7,31 @@ use std::{cell::RefCell, marker::PhantomData, rc::Rc};
 
 use crate::{Error, LogComponent, LogLevel, LogOptions, Matrix, Result};
 
+#[cfg(feature = "audio")]
+use super::AudioSemanticDispatch;
+#[cfg(feature = "image")]
+use super::ImageSemanticDispatch;
+#[cfg(feature = "window")]
+use super::PresentationSurface;
+#[cfg(feature = "ml")]
+use super::QuantSemanticDispatch;
+#[cfg(feature = "crypto")]
+use super::SecretBinding;
 use super::{
-	AudioSemanticDispatch, Buffer, BufferBinding, ClockCalibration, ComputeDispatch, DecodeSession,
-	DeferredRetirement, Device, DevicePhysical, EncodeSession, Event, ExecutionPlan,
-	GraphicsPipeline, ImageSemanticDispatch, Instance, MeshBuffer, NativeRgbaImage,
-	OptionalSemanticDispatch, PresentationSurface, PushConstant, QuantSemanticDispatch,
-	RecordedCommandBuffer, RenderTarget, RetirementService, RetirementTicket, SceneDrawCmd,
-	SecretBinding, SecretBuffer, SecretErasure, SemanticDispatch, Storage, SurfaceDescriptorArena,
-	SurfaceDescriptorLayouts, Timer, UnlitDescriptorArena, UnlitDescriptorLayouts,
+	Buffer, BufferBinding, ClockCalibration, ComputeDispatch, DeferredRetirement, Device,
+	DevicePhysical, Event, ExecutionPlan, GraphicsPipeline, Instance, MeshBuffer, NativeRgbaImage,
+	OptionalSemanticDispatch, PushConstant, RecordedCommandBuffer, RenderTarget, RetirementService,
+	RetirementTicket, SceneDrawCmd, SecretBuffer, SecretErasure, SemanticDispatch, Storage,
+	SurfaceDescriptorArena, SurfaceDescriptorLayouts, Timer, UnlitDescriptorArena,
+	UnlitDescriptorLayouts,
 	device::logical::command::RecordedBatch,
 	log::{LogSelection, Logger},
-	session::{ExecutionSession, RecordedDecodeStep, RecordedEncodeStep},
+	session::ExecutionSession,
+};
+#[cfg(feature = "video")]
+use super::{
+	DecodeSession, EncodeSession,
+	session::{RecordedDecodeStep, RecordedEncodeStep},
 };
 pub use crate::runtime::types::RuntimeRequirements;
 
@@ -49,6 +64,7 @@ impl RuntimeRequirements {
 	}
 
 	/// Require support for one exact Vulkan Video decode profile.
+	#[cfg(feature = "video")]
 	pub fn video_decode(mut self, profile: crate::video::VideoDecodeProfile) -> Self {
 		if !self.video_decode.contains(&profile) {
 			self.video_decode.push(profile);
@@ -60,6 +76,7 @@ impl RuntimeRequirements {
 	///
 	/// This checks Vulkan capability only. OA encoder-session readiness is a
 	/// separate runtime capability.
+	#[cfg(feature = "video")]
 	pub fn video_encode(mut self, profile: crate::video::VideoEncodeProfile) -> Self {
 		if !self.video_encode.contains(&profile) {
 			self.video_encode.push(profile);
@@ -187,6 +204,7 @@ pub(crate) enum CaptureAttempt<T> {
 }
 
 /// Runtime-owned implementation for public hardware video decoder sessions.
+#[cfg(feature = "video")]
 pub(crate) struct VideoDecoderBackend {
 	runtime: RuntimeHandle,
 	session: Arc<DecodeSession>,
@@ -197,6 +215,7 @@ pub(crate) struct VideoDecoderBackend {
 	vp9_host_frames: Vec<Option<crate::video::VideoHostPlanes>>,
 }
 
+#[cfg(feature = "video")]
 impl VideoDecoderBackend {
 	pub(crate) fn create(
 		runtime: &Runtime,
@@ -847,6 +866,7 @@ impl VideoDecoderBackend {
 }
 
 /// BT.709 color-space selector for the RGBA→NV12 conversion kernel.
+#[cfg(feature = "video")]
 const ENCODE_COLOR_SPACE_BT709: u32 = 1;
 
 /// Runtime-owned implementation for public hardware video encoder sessions.
@@ -855,6 +875,7 @@ const ENCODE_COLOR_SPACE_BT709: u32 = 1;
 /// event of its encode-queue submission until the slot is harvested. Packets
 /// harvested ahead of their caller-visible return point accumulate in `ready`
 /// and drain through `submit_rgba` and `flush`, so no encoded frame is lost.
+#[cfg(feature = "video")]
 pub(crate) struct VideoEncoderBackend {
 	runtime: RuntimeHandle,
 	session: Arc<EncodeSession>,
@@ -866,12 +887,14 @@ pub(crate) struct VideoEncoderBackend {
 	next_slot: usize,
 }
 
+#[cfg(feature = "video")]
 enum EncodeSubmission {
 	Ready,
 	Partial(Event),
 	Unconfirmed,
 }
 
+#[cfg(feature = "video")]
 impl VideoEncoderBackend {
 	pub(crate) fn create(
 		runtime: &Runtime,
@@ -1299,6 +1322,7 @@ struct RuntimeState {
 	/// Active runtime-scoped precision override installed by
 	/// [`crate::ml::PrecisionScope`]. Stored inside `RuntimeState` to keep
 	/// `RuntimeHandle` a single pointer.
+	#[cfg(feature = "ml")]
 	precision_override: std::cell::Cell<Option<crate::ml::StoragePrecision>>,
 }
 
@@ -1341,6 +1365,7 @@ enum FlushTiming {
 
 /// Unique private value; only in-flight commands may share its storage lifetime.
 /// No Clone, Debug, mapping, export, Matrix conversion or implicit erasure.
+#[cfg(feature = "crypto")]
 pub(crate) struct MlKemDeviceKey {
 	runtime: RuntimeHandle,
 	private: Arc<SecretBuffer>,
@@ -1351,6 +1376,7 @@ pub(crate) struct MlKemDeviceKey {
 
 /// Unique private value; only in-flight commands may share its storage lifetime.
 /// No Clone, Debug, mapping, export, Matrix conversion or implicit erasure.
+#[cfg(feature = "crypto")]
 pub(crate) struct MlDsaDeviceKey {
 	runtime: RuntimeHandle,
 	private: Arc<SecretBuffer>,
@@ -1361,6 +1387,7 @@ pub(crate) struct MlDsaDeviceKey {
 
 /// Unique private shared-secret value. Readiness retains its originating Runtime;
 /// command references retain storage only, with no mapping or implicit erasure.
+#[cfg(feature = "crypto")]
 pub(crate) struct MlKemSharedSecret {
 	runtime: RuntimeHandle,
 	private: Arc<SecretBuffer>,
@@ -1625,6 +1652,7 @@ impl Runtime {
 	}
 
 	/// Create one SDL3 Vulkan surface borrowing this Runtime and window.
+	#[cfg(feature = "window")]
 	pub fn new_presentation_surface<'window>(
 		&self,
 		window: &'window super::SdlWindow,
@@ -1665,6 +1693,7 @@ impl Runtime {
 		self.handle.abort_pending_work();
 	}
 
+	#[cfg(feature = "video")]
 	pub(crate) fn query_video_device_capabilities(
 		&self,
 	) -> Result<crate::video::VideoDeviceCapabilities> {
@@ -1676,6 +1705,7 @@ impl Runtime {
 			.video_device_capabilities()
 	}
 
+	#[cfg(feature = "video")]
 	pub(crate) fn query_video_decode_capabilities(
 		&self,
 		profile: crate::video::VideoDecodeProfile,
@@ -1688,6 +1718,7 @@ impl Runtime {
 			.video_decode_capabilities(profile)
 	}
 
+	#[cfg(feature = "video")]
 	pub(crate) fn query_video_decode_formats(
 		&self,
 		profile: crate::video::VideoDecodeProfile,
@@ -1700,6 +1731,7 @@ impl Runtime {
 			.video_decode_formats(profile)
 	}
 
+	#[cfg(feature = "video")]
 	pub(crate) fn query_video_encode_capabilities(
 		&self,
 		profile: crate::video::VideoEncodeProfile,
@@ -1712,6 +1744,7 @@ impl Runtime {
 			.video_encode_capabilities(profile)
 	}
 
+	#[cfg(feature = "video")]
 	pub(crate) fn query_video_encode_formats(
 		&self,
 		profile: crate::video::VideoEncodeProfile,
@@ -1808,6 +1841,7 @@ impl Runtime {
 				compose_images: RefCell::new(Vec::new()),
 				matmul_route_cache,
 				matmul_route_section_corrupt,
+				#[cfg(feature = "ml")]
 				precision_override: std::cell::Cell::new(None),
 			})),
 		};
@@ -1938,13 +1972,15 @@ impl Runtime {
 		Ok((plan, output))
 	}
 
-	pub(crate) fn capture_observed_training_matrix_preserving(
+	pub(crate) fn capture_observed_training_matrix_preserving<O>(
 		&self,
-		capture: impl FnOnce() -> Result<Matrix>,
-	) -> Result<CaptureAttempt<Matrix>> {
+		capture: impl FnOnce() -> Result<O>,
+		observed: impl Fn(&O) -> Vec<&Matrix>,
+	) -> Result<CaptureAttempt<O>> {
 		let guard = CaptureGuard::begin(self.handle.clone())?;
 		let output = capture()?;
-		Ok(match guard.finish_preserving(&[&output]) {
+		let observed = observed(&output);
+		Ok(match guard.finish_preserving(&observed) {
 			Ok(plan) => CaptureAttempt::Captured {
 				plan: Box::new(plan),
 				output,
@@ -2194,12 +2230,14 @@ impl RuntimeHandle {
 
 	/// Return the active runtime-scoped precision override, if a
 	/// [`crate::ml::PrecisionScope`] is entered on this runtime.
+	#[cfg(feature = "ml")]
 	pub(crate) fn precision_override(&self) -> Option<crate::ml::StoragePrecision> {
 		self.state.borrow().precision_override.get()
 	}
 
 	/// Install or restore the runtime-scoped precision override and return the
 	/// previous value. Never submits or waits on Vulkan work.
+	#[cfg(feature = "ml")]
 	pub(crate) fn replace_precision_override(
 		&self,
 		override_value: Option<crate::ml::StoragePrecision>,
@@ -2964,7 +3002,10 @@ impl RuntimeHandle {
 		let event = submit_recorded(&mut state, command)?;
 		Ok(SecretErasure::new(event, witness))
 	}
+}
 
+#[cfg(feature = "crypto")]
+impl RuntimeHandle {
 	#[cfg_attr(
 		not(test),
 		expect(
@@ -3734,7 +3775,9 @@ impl RuntimeHandle {
 		let event = submit_recorded(&mut state, command)?;
 		Ok((output, SecretErasure::new(event, witness)))
 	}
+}
 
+impl RuntimeHandle {
 	pub(crate) fn checkpoint(&self, timed: bool) -> Result<Event> {
 		self.checkpoint_impl(if timed {
 			FlushTiming::Fresh
@@ -3844,6 +3887,7 @@ impl RuntimeHandle {
 			.record_split_optional_semantic(&device, dispatches, semantic)
 	}
 
+	#[cfg(feature = "audio")]
 	pub(crate) fn record_audio_semantic(
 		&self,
 		dispatch: ComputeDispatch<'_>,
@@ -3856,6 +3900,7 @@ impl RuntimeHandle {
 			.record_audio_semantic(&device, dispatch, semantic)
 	}
 
+	#[cfg(feature = "image")]
 	pub(crate) fn record_image_semantic(
 		&self,
 		dispatch: ComputeDispatch<'_>,
@@ -3868,6 +3913,7 @@ impl RuntimeHandle {
 			.record_image_semantic(&device, dispatch, semantic)
 	}
 
+	#[cfg(feature = "image")]
 	pub(crate) fn record_image_split_semantic(
 		&self,
 		dispatches: &[ComputeDispatch<'_>],
@@ -3880,6 +3926,7 @@ impl RuntimeHandle {
 			.record_image_split_semantic(&device, dispatches, semantic)
 	}
 
+	#[cfg(feature = "audio")]
 	pub(crate) fn record_audio_split_semantic(
 		&self,
 		dispatches: &[ComputeDispatch<'_>],
@@ -4108,6 +4155,7 @@ impl SemanticLoweringScope {
 		result.map(|_| ())
 	}
 
+	#[cfg(feature = "ml")]
 	pub(crate) fn commit_quant(mut self, semantic: QuantSemanticDispatch<'_>) -> Result<()> {
 		let result = self
 			.runtime
@@ -4302,23 +4350,34 @@ fn submit_recorded_batch_with(
 		.next_epoch
 		.checked_add(count)
 		.ok_or_else(|| Error::resource_exhausted("Vulkan submission epoch exhausted"))?;
+	#[cfg(feature = "video")]
 	let mut statuses = Vec::new();
+	#[cfg(feature = "video")]
 	let mut receipts = Vec::new();
 	let first_command = batch.next().expect("nonempty command batch");
-	statuses.extend(first_command.decode_statuses.iter().cloned());
-	receipts.extend(first_command.encode_receipts.iter().cloned());
+	#[cfg(feature = "video")]
+	{
+		statuses.extend(first_command.decode_statuses.iter().cloned());
+		receipts.extend(first_command.encode_receipts.iter().cloned());
+	}
 	let mut completion = submit(state, first_command)?;
 	let first = timed.then(|| completion.clone());
 	while let Some(command) = batch.next() {
-		statuses.extend(command.decode_statuses.iter().cloned());
-		receipts.extend(command.encode_receipts.iter().cloned());
+		#[cfg(feature = "video")]
+		{
+			statuses.extend(command.decode_statuses.iter().cloned());
+			receipts.extend(command.encode_receipts.iter().cloned());
+		}
 		completion = submit(state, command)?;
 	}
 	if let Some(first) = first {
 		completion.set_timing_start(&first);
 	}
-	completion.set_decode_statuses(statuses);
-	completion.set_encode_receipts(receipts);
+	#[cfg(feature = "video")]
+	{
+		completion.set_decode_statuses(statuses);
+		completion.set_encode_receipts(receipts);
+	}
 	Ok(completion)
 }
 
@@ -4373,6 +4432,7 @@ fn submit_recorded(state: &mut RuntimeState, command: RecordedCommandBuffer) -> 
 	Ok(Event::new(state.device.clone(), epoch, retirement, timing))
 }
 
+#[cfg(feature = "crypto")]
 #[cfg(test)]
 #[path = "../../../../test/rs/runtime/secret_runtime_unit.rs"]
 mod secret_tests;
@@ -4381,6 +4441,7 @@ mod secret_tests;
 #[path = "../../../../test/rs/runtime/device_owner_unit.rs"]
 mod device_owner_tests;
 
+#[cfg(feature = "full")]
 #[cfg(test)]
 #[path = "../../../../test/rs/runtime/jit_chain_unit.rs"]
 mod jit_chain_tests;

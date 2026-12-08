@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "oapython"
-version = "0.21.0"
+version = "0.22.0"
 description = "OA — Rust cross-vendor Vulkan GPU compute, ML, image, audio, and crypto"
 readme = "src/py/README.md"
 requires-python = ">=3.10"
@@ -20,9 +20,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://realminc.github.io/landing/"
+Homepage = "https://realm.ws/"
 Source = "https://github.com/realminc/oa"
-Documentation = "https://realminc.github.io/developer/"
+Documentation = "https://dev.realm.ws/oa/"
 Issues = "https://github.com/realminc/oa/issues"
 
 [tool.maturin]

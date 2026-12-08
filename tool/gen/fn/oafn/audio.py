@@ -119,7 +119,7 @@ def validate_audio_generation(schema: dict[str, Any]) -> None:
 		rust = op["rust"]
 		where = f"Audio {op['name']}.rust"
 		require(isinstance(rust, dict), f"{where} must be an object")
-		require(set(rust) == {"category", "parameters", "returns", "doc", "attribute_sources", "bindings", "push_constants", "dispatches"}, f"{where} fields are incomplete or unknown")
+		require(set(rust) - {"visibility"} == {"category", "parameters", "returns", "doc", "attribute_sources", "bindings", "push_constants", "dispatches"}, f"{where} fields are incomplete or unknown")
 		require(isinstance(rust["category"], str) and rust["category"] in {"signal", "transform"}, f"{where}.category is invalid")
 		require(isinstance(rust["doc"], str) and rust["doc"] and "\n" not in rust["doc"], f"{where}.doc must be one summary line")
 		require(rust["returns"] == ("Audio" if op["output_kinds"] == ["audio"] else "Matrix"), f"{where}.returns contradicts semantic output")
@@ -141,7 +141,7 @@ def validate_audio_generation(schema: dict[str, Any]) -> None:
 			require(isinstance(expression, str) and expression.strip() and ";" not in expression, f"{where} requires an attribute expression")
 		for field in ("bindings", "push_constants", "dispatches"):
 			require(isinstance(rust[field], list) and rust[field], f"{where}.{field} must be nonempty")
-		for field, allowed in (("bindings", {"read", "write"}), ("push_constants", {"U32", "F32"})):
+		for field, allowed in (("bindings", {"read", "write", "read_write"}), ("push_constants", {"U32", "F32"})):
 			for declaration in rust[field]:
 				require(isinstance(declaration, dict) and set(declaration) == {"name", "values"}, f"{where}.{field} declaration is invalid")
 				require(isinstance(declaration["name"], str) and IDENTIFIER.fullmatch(declaration["name"]), f"{where}.{field} name is invalid")

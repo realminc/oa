@@ -134,6 +134,7 @@ def operation_signature(
 			operation["name"],
 			rust["parameters"],
 			rust.get("returns"),
+			visibility=rust.get("visibility", "pub"),
 			receiver=rust.get("receiver"),
 			doc=rust.get("doc"),
 			domain=domain,

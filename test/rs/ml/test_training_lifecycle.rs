@@ -2143,3 +2143,102 @@ test_vk!(
 		Ok(())
 	}
 );
+
+test_vk!(
+	automatic_step_after_nonzero_initial_step_rebinds_varying_inputs,
+	runtime,
+	{
+		use oa::Matrix;
+		use oa::ml::{AdamW, GradientTape, Module, Training, TrainingConfig, loss, nn::Linear};
+
+		let batches: [([f32; 4], [f32; 4]); 6] = [
+			([1.0, 0.2, -0.5, 0.8], [0.5, -0.3, 0.2, 0.9]),
+			([-0.7, 1.3, 0.4, -0.2], [-0.8, 0.6, -0.4, 0.1]),
+			([0.3, -0.9, 1.1, 0.5], [1.2, 0.4, -0.7, -0.5]),
+			([-1.2, -0.4, 0.9, 1.0], [-0.2, -1.1, 0.8, 0.3]),
+			([0.6, 0.8, -1.3, 0.1], [0.9, -0.6, 0.5, -1.0]),
+			([-0.2, 0.5, 0.7, -1.4], [-0.5, 1.0, -0.9, 0.7]),
+		];
+
+		// Reference eager run over the exact same 6 varying batches.
+		let eager_model = Linear::new_with_seed(2, 2, 0x7E57_u64)?;
+		let mut eager_opt = AdamW::new(eager_model.all_parameters()?, 0.05)?;
+		let mut eager_losses = Vec::with_capacity(batches.len());
+		for (x_data, y_data) in &batches {
+			eager_opt.zero_grad();
+			let x = Matrix::new_from_slice_on(&runtime, [2, 2], x_data)?;
+			let y = Matrix::new_from_slice_on(&runtime, [2, 2], y_data)?;
+			let tape = GradientTape::new();
+			let pred = eager_model.forward(&x)?;
+			let l = loss::mse(&pred, &y)?;
+			tape.backward(&l)?;
+			eager_opt.step()?;
+			eager_losses.push(l.read_f32()?[0]);
+		}
+		let eager_weight = eager_model.weight().data().read_f32()?;
+
+		// Resumed automatic captured Training (`initial_step = 4`) must run one
+		// local eager warm-up step before sealing stable-resource replay inputs,
+		// then capture and rebind fresh inputs on every subsequent replayed step.
+		let resumed_model = Linear::new_with_seed(2, 2, 0x7E57_u64)?;
+		let mut resumed_opt = AdamW::new(resumed_model.all_parameters()?, 0.05)?;
+		let mut training = Training::new(
+			&runtime,
+			&mut resumed_opt,
+			TrainingConfig {
+				initial_step: 4,
+				total_steps: 10,
+				batch_size: 2,
+				..TrainingConfig::default()
+			},
+		)?;
+		let mut resumed_losses = Vec::with_capacity(batches.len());
+		for (x_data, y_data) in &batches {
+			let continued = training.step(
+				|| {
+					Ok((
+						Matrix::new_from_slice_on(&runtime, [2, 2], x_data)?,
+						Matrix::new_from_slice_on(&runtime, [2, 2], y_data)?,
+					))
+				},
+				|(x, y)| {
+					let tape = GradientTape::new();
+					let pred = resumed_model.forward(&x)?;
+					let l = loss::mse(&pred, &y)?;
+					tape.backward(&l)?;
+					Ok(l)
+				},
+			)?;
+			assert!(continued);
+			resumed_losses.push(
+				training
+					.snapshot()
+					.last_loss()
+					.expect("completed step records loss"),
+			);
+		}
+		assert_eq!(training.program_capture_fallback_count(), 0);
+		let diagnostics = training
+			.training_program()
+			.expect("resumed automatic training captures a program")
+			.diagnostics();
+		assert_eq!(diagnostics.command_cache_hit_count(), 5);
+		let terminal = training.finish()?;
+		assert_eq!(terminal.step_count(), 10);
+
+		for (step, (got, want)) in resumed_losses.iter().zip(&eager_losses).enumerate() {
+			assert!(
+				(got - want).abs() < 1.0e-5,
+				"resumed step {step} loss mismatch: got {got}, want {want}"
+			);
+		}
+		let resumed_weight = resumed_model.weight().data().read_f32()?;
+		for (i, (got, want)) in resumed_weight.iter().zip(&eager_weight).enumerate() {
+			assert!(
+				(got - want).abs() < 1.0e-5,
+				"resumed weight[{i}] mismatch: got {got}, want {want}"
+			);
+		}
+		Ok(())
+	}
+);

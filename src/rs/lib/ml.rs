@@ -6,6 +6,7 @@ mod checkpoint;
 pub mod flow;
 pub mod loss;
 pub mod matrix;
+#[cfg(feature = "net")]
 #[path = "ml/training/mcp.rs"]
 pub mod mcp_training;
 pub mod metric;
@@ -29,14 +30,15 @@ pub use checkpoint::run_state::{
 	load_run_state, restore_rng_states, save_run_state,
 };
 pub use checkpoint::{
-	CheckpointManager, load_checkpoint, load_checkpoint_on, load_weights, load_weights_on,
-	save_checkpoint, save_weights,
+	CheckpointManager, PartialLoadResult, load_checkpoint, load_checkpoint_on, load_weights,
+	load_weights_on, load_weights_partial_on, save_checkpoint, save_weights,
 };
 pub use checkpoint::{
 	DenseArtifactTensor, ModuleArtifact, ModuleArtifactMetadata, save_dense_artifact,
 	save_module_artifact,
 };
 pub use matrix::{QuantMatrix, Quantization, UpsampleMode};
+#[cfg(feature = "net")]
 pub use mcp_training::{McpTraining, McpTrainingConfig};
 pub use module::{
 	Module, ModuleRegistry, NamedBuffer, NamedParameter, NamedRngState, NamedStateU32, ScopedEval,
@@ -59,6 +61,8 @@ pub use rl::{
 };
 pub use rl::{advantage, environment, evaluation, policy, replay, rollout};
 pub use tokenizer::{BpeMerge, BpeTokenizer};
+#[cfg(feature = "crypto")]
+pub use training::TradingRolloutProgram;
 pub use training::{
 	AccuracyMetric, AccuracyObserver, CaptureEligibility, CheckpointCallback, CommittedMetric,
 	CompiledCollectionOptions, CompiledRollout, CosineScheduler, CosineWarmRestartsScheduler,
@@ -68,8 +72,8 @@ pub use training::{
 	MultiStepScheduler, OneCycleScheduler, PhaseCallback, PlateauMode, PpoTrainer, PpoTrainerConfig,
 	PpoTrainerMetrics, PpoUpdateProgram, ProgressBarCallback, ReduceOnPlateauScheduler,
 	RolloutTraining, RolloutTrainingConfig, RolloutTrainingPhase, SacTrainer, SacTrainerConfig,
-	SacTrainerMetrics, SequentialScheduler, StepScheduler, SummaryCallback, TradingRolloutProgram,
-	Training, TrainingCallback, TrainingCallbackContext, TrainingCommand, TrainingCommandDisposition,
+	SacTrainerMetrics, SequentialScheduler, StepScalar, StepScheduler, SummaryCallback, Training,
+	TrainingCallback, TrainingCallbackContext, TrainingCommand, TrainingCommandDisposition,
 	TrainingCommandError, TrainingCommandKind, TrainingCommandResult, TrainingCompilationStage,
 	TrainingCompilationStageRecord, TrainingCompilationState, TrainingConfig, TrainingControl,
 	TrainingEpoch, TrainingFitOptions, TrainingHistory, TrainingMetric, TrainingMetricSample,
@@ -81,7 +85,22 @@ pub use training::{
 pub use types::{CategoricalActorCriticConfig, CheckpointManagerConfig, RolloutCollectorConfig};
 pub use weights::SafeTensorsSource;
 
+#[cfg(feature = "crypto")]
 #[path = "ml/parity.gen.rs"]
 mod parity;
 #[path = "ml/type.gen.rs"]
 mod types;
+
+impl Default for types::McpTrainingConfig {
+	fn default() -> Self {
+		Self {
+			enable_commands: true,
+			enable_pause_resume: true,
+			enable_checkpoint: true,
+			enable_evaluate: true,
+			enable_set_parameter: true,
+			enable_recapture: true,
+			enable_stop: false,
+		}
+	}
+}

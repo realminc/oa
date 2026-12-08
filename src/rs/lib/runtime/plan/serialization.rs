@@ -201,6 +201,7 @@ fn write_executable_graph(plan: &ExecutionPlan, out: &mut DescriptorWriter) -> R
 				write_buffer_uses(out, &lifetimes, &copy.buffers)?;
 				continue;
 			}
+			#[cfg(feature = "video")]
 			GraphNode::VideoDecode(video) => {
 				out.u32(u32::MAX - 2);
 				let descriptor = video.descriptor_words();
@@ -210,6 +211,7 @@ fn write_executable_graph(plan: &ExecutionPlan, out: &mut DescriptorWriter) -> R
 				}
 				continue;
 			}
+			#[cfg(feature = "video")]
 			GraphNode::VideoEncode(video) => {
 				out.u32(u32::MAX - 4);
 				let descriptor = video.descriptor_words();
@@ -219,6 +221,7 @@ fn write_executable_graph(plan: &ExecutionPlan, out: &mut DescriptorWriter) -> R
 				}
 				continue;
 			}
+			#[cfg(feature = "video")]
 			GraphNode::VideoEncodeInput(video) => {
 				out.u32(u32::MAX - 3);
 				let words = video.copy.descriptor_words();
@@ -230,6 +233,7 @@ fn write_executable_graph(plan: &ExecutionPlan, out: &mut DescriptorWriter) -> R
 				continue;
 			}
 
+			#[cfg(feature = "video")]
 			GraphNode::VideoPlanes(video) => {
 				out.u32(u32::MAX - 1);
 				let words = video.copy.descriptor_words();

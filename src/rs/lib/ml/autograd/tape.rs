@@ -7,6 +7,7 @@ use crate::ml::Parameter;
 use crate::{Error, Result, matrix::autograd as matrix_autograd};
 
 use super::node::GradNode;
+#[cfg(feature = "audio")]
 use crate::audio::autograd as audio_autograd;
 
 #[path = "backward.rs"]
@@ -46,6 +47,7 @@ pub struct GradientTape {
 	recording: Rc<RecordingState>,
 	active: Cell<bool>,
 	matrix_recording: RefCell<Option<matrix_autograd::RecordingSelection>>,
+	#[cfg(feature = "audio")]
 	audio_recording: RefCell<Option<audio_autograd::RecordingSelection>>,
 }
 
@@ -66,18 +68,22 @@ impl GradientTape {
 			let node = GradNode::from(node);
 			record_node_for(&tape, node)
 		});
-		let audio_weak = Rc::downgrade(&recording);
-		let audio_recording = audio_autograd::select(move |node| {
-			let Some(tape) = audio_weak.upgrade() else {
-				return Ok(());
-			};
-			let node = GradNode::from(node);
-			record_node_for(&tape, node)
-		});
+		#[cfg(feature = "audio")]
+		let audio_recording = {
+			let audio_weak = Rc::downgrade(&recording);
+			audio_autograd::select(move |node| {
+				let Some(tape) = audio_weak.upgrade() else {
+					return Ok(());
+				};
+				let node = GradNode::from(node);
+				record_node_for(&tape, node)
+			})
+		};
 		Self {
 			recording,
 			active: Cell::new(true),
 			matrix_recording: RefCell::new(Some(matrix_recording)),
+			#[cfg(feature = "audio")]
 			audio_recording: RefCell::new(Some(audio_recording)),
 		}
 	}
@@ -115,6 +121,7 @@ impl GradientTape {
 			return;
 		}
 		self.matrix_recording.borrow_mut().take();
+		#[cfg(feature = "audio")]
 		self.audio_recording.borrow_mut().take();
 		ACTIVE_TAPES.with(|tapes| {
 			tapes.borrow_mut().retain(|candidate| {

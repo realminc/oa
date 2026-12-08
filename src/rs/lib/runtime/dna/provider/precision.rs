@@ -29,7 +29,9 @@ fn fp16s_admitted(runtime: &RuntimeHandle) -> bool {
 
 /// Runtime-scoped or `OA_FORCE_PRECISION` request, shared by all
 /// precision-provider lowerings.
+#[cfg_attr(not(feature = "ml"), allow(unused_variables))]
 fn forced_precision(runtime: &RuntimeHandle) -> GemmPrecision {
+	#[cfg(feature = "ml")]
 	if let Some(storage) = runtime.precision_override() {
 		return match storage {
 			crate::ml::StoragePrecision::F32 => GemmPrecision::F32,

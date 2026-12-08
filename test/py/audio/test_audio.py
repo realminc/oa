@@ -303,6 +303,99 @@ class AudioAugmentationTest(unittest.TestCase):
 		self.assertEqual(first, recipe(clip, key=(42, 0, 8)).as_matrix().read_f32())
 		self.assertNotEqual(first, recipe(clip, key=(42, 1, 8)).as_matrix().read_f32())
 
+	def test_portfolio_transforms_are_deterministic_and_keyed(self) -> None:
+		clip = oa.Audio.new_from_planar_f32(
+			[math.sin(i * 0.05) * 0.5 + 0.05 * (i % 7) for i in range(2048)],
+			channels=1, sample_rate=16_000, layout="mono")
+		src = clip.as_matrix().read_f32()
+		key = (9, 2, 5)
+
+		# RandomCrop: same key selects the same contiguous window.
+		recipe = oa.audio.Sequential([oa.audio.RandomCrop(1024)])
+		cropped = recipe(clip, key=key).as_matrix().read_f32()
+		assert cropped == recipe(clip, key=key).as_matrix().read_f32()
+		assert len(cropped) == 1024
+		offset = next(i for i in range(len(src) - 15) if src[i:i + 16] == cropped[:16])
+		assert src[offset:offset + 1024] == cropped
+		assert recipe(clip).as_matrix().read_f32() == src
+
+		# RandomShift: cyclic rotation preserving length.
+		recipe = oa.audio.Sequential([oa.audio.RandomShift(512)])
+		shifted = recipe(clip, key=key).as_matrix().read_f32()
+		assert len(shifted) == len(src)
+		boundary = next(i for i in range(len(src) - 15) if src[i:i + 16] == shifted[:16])
+		assert src[boundary:] + src[:boundary] == shifted
+
+		# RandomReverb: length-preserving and keyed-deterministic.
+		recipe = oa.audio.Sequential([oa.audio.RandomReverb(0.2, 0.8, 0.2, 0.6)])
+		wet = recipe(clip, key=key).as_matrix().read_f32()
+		assert len(wet) == len(src)
+		assert wet == recipe(clip, key=key).as_matrix().read_f32()
+		assert wet != src
+
+		# RandomLowpass smooths broadband content deterministically.
+		noise = oa.audio.noise_like(clip, "gaussian", 0.5, 77)
+		noise_values = noise.as_matrix().read_f32()
+		recipe = oa.audio.Sequential([oa.audio.RandomLowpass(300.0, 300.0)])
+		filtered = recipe(noise, key=key).as_matrix().read_f32()
+		assert filtered == recipe(noise, key=key).as_matrix().read_f32()
+		d_energy = lambda v: sum((v[i + 1] - v[i]) ** 2 for i in range(len(v) - 1))
+		assert d_energy(filtered) < d_energy(noise_values) * 0.2
+
+		# RandomColoredNoise adds spectrally shaped noise at a keyed SNR.
+		recipe = oa.audio.Sequential([oa.audio.RandomColoredNoise(10.0, 10.0, 200.0, 1000.0)])
+		colored = recipe(clip, key=key).as_matrix().read_f32()
+		assert colored == recipe(clip, key=key).as_matrix().read_f32()
+		assert colored != src
+		assert recipe(clip).as_matrix().read_f32() == src
+
+		# Deterministic variants bind through the same pipeline.
+		recipe = oa.audio.Sequential([
+			oa.audio.Shift(100), oa.audio.Crop(0, 512),
+			oa.audio.Reverb(0.3, 0.2), oa.audio.Lowpass(2000.0)])
+		assert len(recipe(clip).as_matrix().read_f32()) == 512
+
+	def test_si_sdr_matches_rust_scale_invariant_oracle(self) -> None:
+		runtime = oa.Runtime()
+		reference = oa.Matrix.new_from_f32([1, 4], [1.0, 2.0, 3.0, 4.0], runtime=runtime)
+		perfect = oa.Matrix.new_from_f32([1, 4], [2.5, 5.0, 7.5, 10.0], runtime=runtime)
+		assert oa.ml.metric.si_sdr(perfect, reference) > 40.0
+		shifted = oa.Matrix.new_from_f32([1, 4], [3.5, 4.5, 5.5, 6.5], runtime=runtime)
+		# DC-shifted estimates are also scale/de-mean invariant -> +inf.
+		assert oa.ml.metric.si_sdr(shifted, reference) > 40.0
+		with self.assertRaises(Exception):
+			oa.ml.metric.si_sdr(reference, oa.Matrix.new_from_f32([1, 8], [0.0] * 8, runtime=runtime))
+
+	def test_stoi_matches_pystoi_oracle(self) -> None:
+		runtime = oa.Runtime()
+		# Same deterministic recipe as the Rust oracle test; pystoi 0.4.1
+		# measures 0.518994 for this pair at 16 kHz.
+		count, rate = 16_000, 16_000
+		clean = []
+		for i in range(count):
+			t = float(i)
+			env = 0.6 + 0.4 * math.sin(2.0 * math.pi * 3.7 * t / rate + 0.3)
+			sig = math.sin(2.0 * math.pi * 220.0 * t / rate + 0.3) \
+				+ 0.5 * math.sin(2.0 * math.pi * 2.3 * 220.0 * t / rate) \
+				+ 0.25 * math.sin(2.0 * math.pi * 3.7 * 220.0 * t / rate)
+			clean.append(0.2 * env * sig)
+		reference = oa.Matrix.new_from_f32([1, count], clean, runtime=runtime)
+		assert abs(oa.ml.metric.stoi(reference, reference, rate) - 1.0) < 0.005
+
+		def splitmix(index: int, seed: int) -> float:
+			mask = (1 << 64) - 1
+			z = (seed + index * 0x9E3779B97F4A7C15) & mask
+			z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+			z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+			z = z ^ (z >> 31)
+			return (z >> 40) / float(1 << 24) * 2.0 - 1.0
+
+		degraded = [v + 0.05 * splitmix(i, rate) for i, v in enumerate(clean)]
+		estimate = oa.Matrix.new_from_f32([1, count], degraded, runtime=runtime)
+		assert abs(oa.ml.metric.stoi(estimate, reference, rate) - 0.518994) < 0.005
+		with self.assertRaises(Exception):
+			oa.ml.metric.stoi(estimate, reference, 0)
+
 	def test_pad_crop_stack_and_length_mask(self) -> None:
 		clip_a = oa.Audio.new_from_planar_f32(
 			[1.0, 2.0, 3.0], channels=1, sample_rate=48_000, layout="mono")

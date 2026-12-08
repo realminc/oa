@@ -10,8 +10,7 @@
 //! geometry for a different epoch. Prepared graphs retain the sampled
 //! geometry when replayed.
 
-use crate::audio::NoiseDistribution;
-use crate::core::augmentation::next_u64;
+use crate::core::augmentation::{NoiseDistribution, next_u64};
 use crate::image::{self, BorderMode, Image, ImageLayout, InterpolationMode, NormalizationConfig};
 use crate::{DType, Error, Matrix, Result, matrix};
 

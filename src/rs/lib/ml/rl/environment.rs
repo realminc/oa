@@ -4,9 +4,11 @@ use crate::runtime::SemanticDispatch;
 
 mod compiled;
 mod session;
+#[cfg(feature = "crypto")]
 mod trading;
 pub use crate::ml::types::TradingConfig;
 pub use compiled::CompiledEnvironment;
+#[cfg(feature = "crypto")]
 pub use trading::{
 	TRADING_ACCOUNT_FEATURES, TRADING_ELEMENT_BUDGET, TRADING_LEDGER_WIDTH, TradingBook,
 	TradingEnvironment, TradingExecution, TradingMarginTier, TradingSeries, TradingState,

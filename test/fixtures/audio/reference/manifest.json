@@ -1,0 +1,76 @@
+{
+  "pack": "oaNarration reference speech",
+  "version": "reference-v1",
+  "retrieved": "2026-12-04",
+  "provenance": "Realm-published OA media assets (dev.realm.software public media and the oasdk asset pack); assembled as the OA_DATA_DIR audio pack.",
+  "license": "Realm-owned media; used as the internal reference baseline for the audio pipeline and denoise development track.",
+  "data_dir_layout": "audio/oaNarration.{wav,flac,mp3,opus}",
+  "files": {
+    "audio/oaNarration.wav": {
+      "sha256": "699cefa842202065d2d63ad43d3d06dc244bcae80664de58eeeacde2f57d3e21",
+      "bytes": 601038,
+      "container": "wav",
+      "codec": "pcm_s16"
+    },
+    "audio/oaNarration.flac": {
+      "sha256": "c50ee985fb336451cfb01735ac6e5dc72706b4221fd3a631b8b8586d2af1ea2d",
+      "bytes": 338392,
+      "container": "flac",
+      "codec": "flac"
+    },
+    "audio/oaNarration.mp3": {
+      "sha256": "23bed62d7ca7866c16c78af85b77f3a138306b66754c2643d75cccd64eea7a87",
+      "bytes": 100844,
+      "container": "mp3",
+      "codec": "mp3"
+    },
+    "audio/oaNarration.opus": {
+      "sha256": "251b558385159b91d095a8ae9eef4d3af8f93cf76ffa053e76eab73e3c994674",
+      "bytes": 49194,
+      "container": "ogg",
+      "codec": "opus"
+    }
+  },
+  "baselines": {
+    "oaNarration.wav": {
+      "sample_rate": 24000,
+      "channels": 1,
+      "samples": 300480,
+      "rms": 0.12128347,
+      "peak": 0.840027,
+      "mean_abs": 0.0751449,
+      "stft_istft_snr_db": {
+        "value": 108.41,
+        "device": "Intel Iris Xe",
+        "fft_size": 512,
+        "hop_size": 128,
+        "win_size": 512,
+        "center": false
+      }
+    },
+    "oaNarration.flac": {
+      "sample_rate": 24000,
+      "channels": 1,
+      "samples": 300480,
+      "rms": 0.12128347,
+      "peak": 0.840027,
+      "mean_abs": 0.0751449
+    },
+    "oaNarration.mp3": {
+      "sample_rate": 24000,
+      "channels": 1,
+      "samples": 300480,
+      "rms": 0.115333,
+      "peak": 0.798273,
+      "mean_abs": 0.07147485
+    },
+    "oaNarration.opus": {
+      "sample_rate": 48000,
+      "channels": 1,
+      "samples": 600960,
+      "rms": 0.11869515,
+      "peak": 0.827087,
+      "mean_abs": 0.07302291
+    }
+  }
+}

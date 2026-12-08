@@ -7,20 +7,6 @@ pub use super::types::McpTrainingConfig;
 use crate::net::mcp::{McpArguments, McpServer, McpTool, McpToolResult};
 use crate::{Error, Result, core::push_json_string};
 
-impl Default for McpTrainingConfig {
-	fn default() -> Self {
-		Self {
-			enable_commands: true,
-			enable_pause_resume: true,
-			enable_checkpoint: true,
-			enable_evaluate: true,
-			enable_set_parameter: true,
-			enable_recapture: true,
-			enable_stop: false,
-		}
-	}
-}
-
 /// Registers an explicitly included MCP view over an existing training session.
 ///
 /// The server borrows `session` through its handlers and must be closed or

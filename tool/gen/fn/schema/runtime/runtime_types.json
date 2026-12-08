@@ -329,12 +329,14 @@
 				},
 				{
 					"name": "video_decode",
+					"cfg": "feature = \"video\"",
 					"type": "Vec<crate::video::VideoDecodeProfile>",
 					"visibility": "pub(crate)",
 					"doc": ""
 				},
 				{
 					"name": "video_encode",
+					"cfg": "feature = \"video\"",
 					"type": "Vec<crate::video::VideoEncodeProfile>",
 					"visibility": "pub(crate)",
 					"doc": ""

@@ -7,7 +7,7 @@ use crate::{
 	runtime::CaptureAttempt,
 };
 
-use super::AdamW;
+use super::{AdamW, StepScalar};
 use crate::ml::optim::AdamWProgramSignature;
 
 /// Ordered compilation stage for a captured training program.
@@ -124,6 +124,7 @@ impl TrainingCompilationStageRecord {
 pub struct TrainingProgram {
 	plan: ExecutionPlan,
 	loss: Matrix,
+	scalars: Vec<StepScalar>,
 	optimizer: AdamWProgramSignature,
 	compilation_stages: [TrainingCompilationStageRecord; 11],
 	replays: u32,
@@ -134,6 +135,7 @@ pub(super) enum TrainingProgramCapture {
 	Rejected {
 		error: crate::Error,
 		loss: Matrix,
+		scalars: Vec<StepScalar>,
 		optimizer: AdamWProgramSignature,
 	},
 }
@@ -172,6 +174,7 @@ impl TrainingProgram {
 		Ok(Self {
 			plan,
 			loss,
+			scalars: Vec::new(),
 			optimizer,
 			compilation_stages,
 			replays: 0,
@@ -239,6 +242,7 @@ impl TrainingProgram {
 		Ok(Self {
 			plan,
 			loss,
+			scalars: Vec::new(),
 			optimizer,
 			compilation_stages,
 			replays: 0,
@@ -248,26 +252,44 @@ impl TrainingProgram {
 	pub(super) fn capture_preserving_recording(
 		runtime: &Runtime,
 		optimizer: &mut AdamW,
-		step: impl FnOnce() -> Result<Matrix>,
+		step: impl FnOnce() -> Result<(Matrix, Vec<StepScalar>)>,
 	) -> Result<TrainingProgramCapture> {
-		let attempt = runtime.capture_observed_training_matrix_preserving(|| {
-			optimizer.zero_grad();
-			let loss = step()?;
-			if !loss.shape().is_empty() || loss.dtype() != DType::F32 {
-				return Err(crate::Error::invalid_argument(
-					"training program requires a scalar F32 loss",
-				));
-			}
-			optimizer.step()?;
-			Ok(loss)
-		})?;
+		let attempt = runtime.capture_observed_training_matrix_preserving(
+			|| {
+				optimizer.zero_grad();
+				let (loss, scalars) = step()?;
+				if !loss.shape().is_empty() || loss.dtype() != DType::F32 {
+					return Err(crate::Error::invalid_argument(
+						"training program requires a scalar F32 loss",
+					));
+				}
+				for scalar in &scalars {
+					if !scalar.value.shape().is_empty() || scalar.value.dtype() != DType::F32 {
+						return Err(crate::Error::invalid_argument(
+							"training step scalars require scalar F32 values",
+						));
+					}
+				}
+				optimizer.step()?;
+				Ok((loss, scalars))
+			},
+			|(loss, scalars)| {
+				std::iter::once(loss)
+					.chain(scalars.iter().map(|scalar| &scalar.value))
+					.collect()
+			},
+		)?;
 		let optimizer_signature = optimizer.program_signature()?;
 		Ok(match attempt {
-			CaptureAttempt::Captured { plan, output: loss } => {
+			CaptureAttempt::Captured {
+				plan,
+				output: (loss, scalars),
+			} => {
 				let compilation_stages = compilation_stage_records(plan.diagnostics());
 				TrainingProgramCapture::Captured(Box::new(Self {
 					plan: *plan,
 					loss,
+					scalars,
 					optimizer: optimizer_signature,
 					compilation_stages,
 					replays: 0,
@@ -275,10 +297,11 @@ impl TrainingProgram {
 			}
 			CaptureAttempt::Rejected {
 				error,
-				output: loss,
+				output: (loss, scalars),
 			} => TrainingProgramCapture::Rejected {
 				error,
 				loss,
+				scalars,
 				optimizer: optimizer_signature,
 			},
 		})
@@ -401,6 +424,14 @@ impl TrainingProgram {
 	/// Return the captured scalar loss value.
 	pub const fn loss(&self) -> &Matrix {
 		&self.loss
+	}
+
+	/// Return the named scalars captured as additional observed outputs.
+	///
+	/// Each replay refreshes these values alongside the loss, so reading them
+	/// after [`Self::replay_and_wait`] yields the completed step's scalars.
+	pub fn step_scalars(&self) -> &[StepScalar] {
+		&self.scalars
 	}
 
 	/// Return graph, command-cache, submission, and input-upload diagnostics.

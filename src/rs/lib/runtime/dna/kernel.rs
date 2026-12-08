@@ -290,6 +290,12 @@ impl ShaderArtifact {
 	pub(crate) const fn content_id(&self) -> u64 {
 		self.content_id
 	}
+
+	/// True when `build.rs` emitted the 5-word placeholder SPIR-V header for a
+	/// Cargo feature that was disabled at compile time (or under `DOCS_RS`).
+	pub(crate) const fn is_stub(&self) -> bool {
+		self.bytes.len() == 5 * size_of::<u32>()
+	}
 }
 
 /// FNV-1a content identities emitted by `build.rs` for every `.spv` in

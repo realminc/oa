@@ -273,9 +273,76 @@ impl PythonAudioAugmentationTransform {
 	}
 
 	#[staticmethod]
+	fn shift(offset: i64) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::Shift { offset },
+		}
+	}
+
+	#[staticmethod]
+	fn crop(offset: u64, samples: u64) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::Crop { offset, samples },
+		}
+	}
+
+	#[staticmethod]
+	fn reverb(decay_seconds: f32, wet: f32) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::Reverb { decay_seconds, wet },
+		}
+	}
+
+	#[staticmethod]
+	fn lowpass(hz: f32) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::Lowpass { hz },
+		}
+	}
+
+	#[staticmethod]
 	fn random_gain(min_db: f32, max_db: f32) -> Self {
 		Self {
 			inner: oa::audio::AugmentationTransform::RandomGain { min_db, max_db },
+		}
+	}
+
+	#[staticmethod]
+	fn random_shift(max_samples: u64) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::RandomShift { max_samples },
+		}
+	}
+
+	#[staticmethod]
+	fn random_crop(samples: u64) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::RandomCrop { samples },
+		}
+	}
+
+	#[staticmethod]
+	#[pyo3(signature = (min_decay_seconds, max_decay_seconds, min_wet, max_wet))]
+	fn random_reverb(
+		min_decay_seconds: f32,
+		max_decay_seconds: f32,
+		min_wet: f32,
+		max_wet: f32,
+	) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::RandomReverb {
+				min_decay_seconds,
+				max_decay_seconds,
+				min_wet,
+				max_wet,
+			},
+		}
+	}
+
+	#[staticmethod]
+	fn random_lowpass(min_hz: f32, max_hz: f32) -> Self {
+		Self {
+			inner: oa::audio::AugmentationTransform::RandomLowpass { min_hz, max_hz },
 		}
 	}
 
@@ -287,6 +354,26 @@ impl PythonAudioAugmentationTransform {
 				distribution: noise_distribution(distribution)?,
 				min_snr_db,
 				max_snr_db,
+			},
+		})
+	}
+
+	#[staticmethod]
+	#[pyo3(signature = (min_snr_db, max_snr_db, min_hz, max_hz, distribution = "gaussian"))]
+	fn random_colored_noise(
+		min_snr_db: f32,
+		max_snr_db: f32,
+		min_hz: f32,
+		max_hz: f32,
+		distribution: &str,
+	) -> PyResult<Self> {
+		Ok(Self {
+			inner: oa::audio::AugmentationTransform::RandomColoredNoise {
+				distribution: noise_distribution(distribution)?,
+				min_snr_db,
+				max_snr_db,
+				min_hz,
+				max_hz,
 			},
 		})
 	}

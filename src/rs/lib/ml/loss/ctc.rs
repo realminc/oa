@@ -161,19 +161,37 @@ pub(in crate::ml) fn ctc_backward(
 		PushConstant::U32(width),
 		PushConstant::U32(blank as u32),
 	];
+	// The backward kernel adds class posteriors through shared atomic
+	// contributors into gradient; re-zero it inside the graph so captured
+	// replays do not reuse stale sums.
+	let element_count = shader_u32(log_probs.num_elements(), "gradient elements", OPERATION)?;
+	let zero_buffers = [
+		BufferBinding::read(log_probs.storage()),
+		BufferBinding::write(gradient.storage()),
+	];
+	let zero_push = [PushConstant::U32(element_count), PushConstant::F32(0.0)];
 	let attributes = [OpAttribute::UnsignedInteger {
 		name: "blank".into(),
 		value: blank as u64,
 	}];
-	let dispatch = ComputeDispatch {
-		kernel: KernelId::MlCtcBackwardF32,
-		buffers: &buffers,
-		push_constants: &push_constants,
-		workgroups: portable_row_workgroups(batch),
-		indirect: None,
-	};
-	log_probs.runtime().record_semantic(
-		dispatch,
+	let dispatches = [
+		ComputeDispatch {
+			kernel: KernelId::MatrixScaleF32,
+			buffers: &zero_buffers,
+			push_constants: &zero_push,
+			workgroups: KernelId::MatrixScaleF32.linear_workgroups(element_count),
+			indirect: None,
+		},
+		ComputeDispatch {
+			kernel: KernelId::MlCtcBackwardF32,
+			buffers: &buffers,
+			push_constants: &push_constants,
+			workgroups: portable_row_workgroups(batch),
+			indirect: None,
+		},
+	];
+	log_probs.runtime().record_split_semantic(
+		&dispatches,
 		SemanticDispatch {
 			contract: crate::core::operation::ml::CTC_BACKWARD,
 			inputs: &[log_probs, targets, input_lengths, target_lengths],
@@ -245,3 +263,7 @@ fn validate_ctc_inputs(
 	}
 	Ok((times, batch, classes, width))
 }
+
+#[cfg(test)]
+#[path = "../../../../../test/rs/ml/ctc_replay_unit.rs"]
+mod ctc_replay_unit_tests;

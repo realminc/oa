@@ -15,6 +15,7 @@ pub(super) mod tuning;
 pub(super) use provider::dnn::{DnnPlan, DnnPolicy};
 
 /// Keep a staged plane copy and its buffer-only consumers on the same run.
+#[cfg(feature = "video")]
 pub(super) fn schedule_video_plane_returns(nodes: &mut [super::graph::executable::GraphNode]) {
 	use super::{
 		device::logical::video::PlaneCopyPhase,

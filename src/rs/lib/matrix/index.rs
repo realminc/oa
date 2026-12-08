@@ -2233,6 +2233,13 @@ pub(crate) fn compact_rows_backward(
 		)
 	};
 	let push_constants = [PushConstant::U32(t), PushConstant::U32(d)];
+	// The backward kernel scatter-adds atomically into input_gradient; re-zero
+	// it inside the graph so captured replays do not reuse stale sums.
+	let zero_buffers = [
+		BufferBinding::read(output_gradient.storage()),
+		BufferBinding::write(input_gradient.storage()),
+	];
+	let zero_push = [PushConstant::U32(element_count_u32), PushConstant::F32(0.0)];
 	let inputs = [
 		Some(output_gradient),
 		Some(row_map),
@@ -2244,7 +2251,14 @@ pub(crate) fn compact_rows_backward(
 		name: "inputShape".into(),
 		value: input_shape.to_vec(),
 	}];
-	runtime.record_optional_semantic(
+	let dispatches = [
+		ComputeDispatch {
+			kernel: KernelId::MatrixScaleF32,
+			buffers: &zero_buffers,
+			push_constants: &zero_push,
+			workgroups: KernelId::MatrixScaleF32.linear_workgroups(element_count_u32),
+			indirect: None,
+		},
 		ComputeDispatch {
 			kernel,
 			buffers,
@@ -2252,6 +2266,9 @@ pub(crate) fn compact_rows_backward(
 			workgroups,
 			indirect,
 		},
+	];
+	runtime.record_split_optional_semantic(
+		&dispatches,
 		OptionalSemanticDispatch {
 			contract: CONTRACT,
 			inputs: &inputs,
@@ -2721,3 +2738,7 @@ pub(crate) fn transpose_backward(
 		i32::try_from(dim1).map_err(|_| Error::internal("saved Transpose dim1 exceeds i32"))?;
 	transpose(output_gradient, dim0, dim1)
 }
+
+#[cfg(test)]
+#[path = "../../../../test/rs/matrix/index_replay_unit.rs"]
+mod index_replay_unit_tests;

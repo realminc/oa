@@ -14,6 +14,7 @@ use crate::runtime::{
 	},
 };
 
+#[cfg(feature = "video")]
 use crate::runtime::device::logical::video::{
 	DecodedPlaneCopy, EncodePlaneCopy, PlaneCopyPhase, RetainedDecode, RetainedEncode,
 };
@@ -154,9 +155,13 @@ pub(in crate::runtime) struct QueueRun {
 pub(in crate::runtime) enum GraphNode {
 	Compute(ComputeNode),
 	BufferCopy(BufferCopyNode),
+	#[cfg(feature = "video")]
 	VideoPlanes(VideoPlaneNode),
+	#[cfg(feature = "video")]
 	VideoDecode(Arc<RetainedDecode>),
+	#[cfg(feature = "video")]
 	VideoEncodeInput(VideoEncodeInputNode),
+	#[cfg(feature = "video")]
 	VideoEncode(Arc<RetainedEncode>),
 }
 
@@ -164,8 +169,9 @@ impl GraphNode {
 	pub(in crate::runtime) const fn compute(&self) -> Option<&ComputeNode> {
 		match self {
 			Self::Compute(node) => Some(node),
-			Self::BufferCopy(_)
-			| Self::VideoPlanes(_)
+			Self::BufferCopy(_) => None,
+			#[cfg(feature = "video")]
+			Self::VideoPlanes(_)
 			| Self::VideoDecode(_)
 			| Self::VideoEncodeInput(_)
 			| Self::VideoEncode(_) => None,
@@ -175,8 +181,9 @@ impl GraphNode {
 	fn compute_mut(&mut self) -> Option<&mut ComputeNode> {
 		match self {
 			Self::Compute(node) => Some(node),
-			Self::BufferCopy(_)
-			| Self::VideoPlanes(_)
+			Self::BufferCopy(_) => None,
+			#[cfg(feature = "video")]
+			Self::VideoPlanes(_)
 			| Self::VideoDecode(_)
 			| Self::VideoEncodeInput(_)
 			| Self::VideoEncode(_) => None,
@@ -187,9 +194,13 @@ impl GraphNode {
 		match self {
 			Self::Compute(node) => (node.operation, &node.semantic_ops, node.op_contract_hash),
 			Self::BufferCopy(node) => (node.operation, &node.semantic_ops, node.op_contract_hash),
+			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => (node.phase.name(), &[], 0),
+			#[cfg(feature = "video")]
 			Self::VideoDecode(node) => (node.name(), &[], 0),
+			#[cfg(feature = "video")]
 			Self::VideoEncodeInput(node) => (node.copy.name(), &[], 0),
+			#[cfg(feature = "video")]
 			Self::VideoEncode(node) => (node.name(), &[], 0),
 		}
 	}
@@ -198,9 +209,13 @@ impl GraphNode {
 		match self {
 			Self::Compute(node) => &node.buffers,
 			Self::BufferCopy(node) => &node.buffers,
+			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => &node.buffers,
+			#[cfg(feature = "video")]
 			Self::VideoDecode(_) => &[],
+			#[cfg(feature = "video")]
 			Self::VideoEncodeInput(node) => &node.buffers,
+			#[cfg(feature = "video")]
 			Self::VideoEncode(_) => &[],
 		}
 	}
@@ -209,9 +224,13 @@ impl GraphNode {
 		match self {
 			Self::Compute(node) => &mut node.buffers,
 			Self::BufferCopy(node) => &mut node.buffers,
+			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => &mut node.buffers,
+			#[cfg(feature = "video")]
 			Self::VideoDecode(_) => &mut [],
+			#[cfg(feature = "video")]
 			Self::VideoEncodeInput(node) => &mut node.buffers,
+			#[cfg(feature = "video")]
 			Self::VideoEncode(_) => &mut [],
 		}
 	}
@@ -219,8 +238,9 @@ impl GraphNode {
 	fn access(&self, access: BufferAccess) -> AccessState {
 		match self {
 			Self::Compute(_) => AccessState::from_access(access),
-			Self::BufferCopy(_)
-			| Self::VideoPlanes(_)
+			Self::BufferCopy(_) => AccessState::from_copy_access(access),
+			#[cfg(feature = "video")]
+			Self::VideoPlanes(_)
 			| Self::VideoDecode(_)
 			| Self::VideoEncodeInput(_)
 			| Self::VideoEncode(_) => AccessState::from_copy_access(access),
@@ -238,15 +258,19 @@ impl GraphNode {
 			// dedicated transfer queue it still resolves to the compute
 			// family, so no cross-family edge is derived there.
 			Self::BufferCopy(node) => node.queue,
+			#[cfg(feature = "video")]
 			Self::VideoDecode(_) => QueueAffinity::VideoDecode,
+			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => match node.phase {
 				PlaneCopyPhase::Copy => QueueAffinity::Compute,
 				PlaneCopyPhase::Release | PlaneCopyPhase::Acquire => QueueAffinity::VideoDecode,
 			},
+			#[cfg(feature = "video")]
 			Self::VideoEncode(_) => QueueAffinity::VideoEncode,
 			// The input image is CONCURRENT across the compute and encode
 			// families, so the staging copy stays on compute and the encode
 			// command's internal acquire barrier orders consumption.
+			#[cfg(feature = "video")]
 			Self::VideoEncodeInput(_) => QueueAffinity::Compute,
 		}
 	}
@@ -254,11 +278,13 @@ impl GraphNode {
 	fn estimated_cost_ns(&self) -> Option<u64> {
 		match self {
 			Self::Compute(node) => node.estimated_cost_ns(),
+			#[cfg(feature = "video")]
 			Self::VideoDecode(_) | Self::VideoEncode(_) => None,
 			Self::BufferCopy(node) => Some(
 				SUBMISSION_DISPATCH_FLOOR_NS
 					.saturating_add(node.bytes.saturating_mul(2) / SUBMISSION_BYTES_PER_NS),
 			),
+			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => Some(
 				SUBMISSION_DISPATCH_FLOOR_NS.saturating_add(
 					node
@@ -269,6 +295,7 @@ impl GraphNode {
 						/ SUBMISSION_BYTES_PER_NS,
 				),
 			),
+			#[cfg(feature = "video")]
 			Self::VideoEncodeInput(node) => Some(
 				SUBMISSION_DISPATCH_FLOOR_NS.saturating_add(
 					node
@@ -285,6 +312,7 @@ impl GraphNode {
 
 /// One command of an image ownership round trip. The copy writes ordinary
 /// graph buffers so its compute consumers use the usual hazard planner.
+#[cfg(feature = "video")]
 #[derive(Clone)]
 pub(in crate::runtime) struct VideoPlaneNode {
 	pub(in crate::runtime) copy: Arc<DecodedPlaneCopy>,
@@ -292,6 +320,7 @@ pub(in crate::runtime) struct VideoPlaneNode {
 	buffers: Vec<BufferUse>,
 }
 
+#[cfg(feature = "video")]
 impl VideoPlaneNode {
 	pub(in crate::runtime) fn validate(&self) -> Result<()> {
 		self.copy.validate_ownership()?;
@@ -318,12 +347,14 @@ impl VideoPlaneNode {
 /// Buffer-to-image staging of one slot's encode input planes. The input
 /// image is `CONCURRENT` across the compute and encode families, so this is
 /// a single compute-family node — no release/acquire round trip.
+#[cfg(feature = "video")]
 #[derive(Clone)]
 pub(in crate::runtime) struct VideoEncodeInputNode {
 	pub(in crate::runtime) copy: Arc<EncodePlaneCopy>,
 	buffers: Vec<BufferUse>,
 }
 
+#[cfg(feature = "video")]
 impl VideoEncodeInputNode {
 	pub(in crate::runtime) fn validate(&self) -> Result<()> {
 		self.copy.validate_ownership()?;
@@ -717,6 +748,7 @@ impl ExecutableGraph {
 		)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn from_video_planes(
 		device: &Arc<Device>,
 		copy: Arc<DecodedPlaneCopy>,
@@ -727,6 +759,7 @@ impl ExecutableGraph {
 		Self::from_nodes(nodes, QueueFamilies::from_physical(device.physical()))
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn append_video_planes(
 		nodes: &mut Vec<GraphNode>,
 		device: &Arc<Device>,
@@ -761,6 +794,7 @@ impl ExecutableGraph {
 	/// planes. `bindings` name the plane buffers produced upstream; the
 	/// `VideoEncode` node itself carries no buffers because its operands are
 	/// session images and the bitstream slot, not graph storage.
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn append_encode_input(
 		nodes: &mut Vec<GraphNode>,
 		device: &Arc<Device>,
@@ -777,6 +811,7 @@ impl ExecutableGraph {
 	}
 
 	pub(in crate::runtime) fn validate_video_owners(&self) -> Result<()> {
+		#[cfg(feature = "video")]
 		for node in &self.nodes {
 			match node {
 				GraphNode::VideoPlanes(video) => video.copy.validate_ownership()?,
@@ -790,6 +825,7 @@ impl ExecutableGraph {
 	}
 
 	pub(in crate::runtime) fn invalidate_video_owners(&self) {
+		#[cfg(feature = "video")]
 		for node in &self.nodes {
 			match node {
 				GraphNode::VideoPlanes(video) => video.copy.invalidate_ownership(),
@@ -802,17 +838,31 @@ impl ExecutableGraph {
 	}
 
 	pub(in crate::runtime) fn has_video_decode(&self) -> bool {
-		self
-			.nodes
-			.iter()
-			.any(|node| matches!(node, GraphNode::VideoDecode(_)))
+		#[cfg(feature = "video")]
+		{
+			self
+				.nodes
+				.iter()
+				.any(|node| matches!(node, GraphNode::VideoDecode(_)))
+		}
+		#[cfg(not(feature = "video"))]
+		{
+			false
+		}
 	}
 
 	pub(in crate::runtime) fn has_video_encode(&self) -> bool {
-		self
-			.nodes
-			.iter()
-			.any(|node| matches!(node, GraphNode::VideoEncode(_)))
+		#[cfg(feature = "video")]
+		{
+			self
+				.nodes
+				.iter()
+				.any(|node| matches!(node, GraphNode::VideoEncode(_)))
+		}
+		#[cfg(not(feature = "video"))]
+		{
+			false
+		}
 	}
 
 	/// Any codec node requiring replay-local query pools, which forces
@@ -822,19 +872,26 @@ impl ExecutableGraph {
 	}
 
 	pub(in crate::runtime) fn image_transfer_count(&self) -> usize {
-		self
-			.nodes
-			.iter()
-			.filter(|node| {
-				matches!(
-					node,
-					GraphNode::VideoPlanes(VideoPlaneNode {
-						phase: PlaneCopyPhase::Release | PlaneCopyPhase::Acquire,
-						..
-					})
-				)
-			})
-			.count()
+		#[cfg(feature = "video")]
+		{
+			self
+				.nodes
+				.iter()
+				.filter(|node| {
+					matches!(
+						node,
+						GraphNode::VideoPlanes(VideoPlaneNode {
+							phase: PlaneCopyPhase::Release | PlaneCopyPhase::Acquire,
+							..
+						})
+					)
+				})
+				.count()
+		}
+		#[cfg(not(feature = "video"))]
+		{
+			0
+		}
 	}
 
 	pub(in crate::runtime) fn attach_direct_semantic(
@@ -927,7 +984,9 @@ impl ExecutableGraph {
 		let families = graphs.first().map(|graph| graph.families).ok_or_else(|| {
 			Error::invalid_argument("an executable graph join requires at least one graph")
 		})?;
+		#[cfg_attr(not(feature = "video"), allow(unused_mut))]
 		let mut nodes: Vec<_> = graphs.into_iter().flat_map(|graph| graph.nodes).collect();
+		#[cfg(feature = "video")]
 		crate::runtime::dna::schedule_video_plane_returns(&mut nodes);
 		Self::from_nodes(nodes, families)
 	}
@@ -1120,6 +1179,7 @@ impl ExecutableGraph {
 					hash_buffer_uses(&mut hash, &mut resources, &mut next_resource, &copy.buffers);
 					continue;
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoDecode(video) => {
 					hash.u16(u16::MAX - 2);
 					for word in video.descriptor_words() {
@@ -1127,6 +1187,7 @@ impl ExecutableGraph {
 					}
 					continue;
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncode(video) => {
 					hash.u16(u16::MAX - 4);
 					for word in video.descriptor_words() {
@@ -1134,6 +1195,7 @@ impl ExecutableGraph {
 					}
 					continue;
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncodeInput(video) => {
 					hash.u16(u16::MAX - 3);
 					for word in video.copy.descriptor_words() {
@@ -1148,6 +1210,7 @@ impl ExecutableGraph {
 					continue;
 				}
 
+				#[cfg(feature = "video")]
 				GraphNode::VideoPlanes(video) => {
 					hash.u16(u16::MAX - 1);
 					for word in video.copy.descriptor_words() {

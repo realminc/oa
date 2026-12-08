@@ -216,6 +216,7 @@ impl Figure {
 		Image::new(matrix, crate::ImageLayout::Nchw, crate::ImageFormat::Rgba)
 	}
 
+	#[cfg(feature = "viewer")]
 	pub fn show(&self) -> Result<()> {
 		self.show_on(&Runtime::current()?)
 	}
@@ -230,6 +231,7 @@ impl Figure {
 	///
 	/// Returns an error if composition fails or the viewer cannot open or
 	/// present the texture on the supplied runtime.
+	#[cfg(feature = "viewer")]
 	pub fn show_on(&self, runtime: &Runtime) -> Result<()> {
 		let texture = self.render_to_texture(runtime)?;
 		crate::viewer::Viewer::show_with_config(

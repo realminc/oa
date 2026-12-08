@@ -9,7 +9,7 @@
 // matrix_rng_sha256=191d3df46a9ac8c82c7b461f6a01be1aab91821890599d32344ed97e0cb5747f
 // matrix_index_sha256=3af2a22d5d958bba3246d8ade8e5cafb8f51de44d1c36155cc41e324fbea3fdb
 // ml_training_sha256=74734eb16cb1b7a888bc8cc70af2da2bd3eae7a276b6ec9d30b5f2b1d12e90ec
-// audio_sha256=0acacb625934738cbac7eca8170ac18c3fb7f7dc2fb4b57552bf03ab04585d3b
+// audio_sha256=ccbcdc21a1f918d6478eb12c1abc998d1e235687df89427a9eeaae6d46a9fd82
 // cryptography_hash_sha256=346a7ffb863b1e9905cd924bf5b52ea0b452e06f9c1a0918d8d76e8ff4df2dc3
 // cryptography_pqc_sha256=9441f173ae3fc5bcaf8a3caaed9898980b1b14a891a29531cd538d1671b3cd93
 // image_sha256=1b3cc731eaf9f809ec5b40c21b005b5284f32bc062397cc1d5f4b33f73a6cc9f
@@ -5167,6 +5167,19 @@ pub mod audio {
 		OpAttributeKind::UnsignedInteger,
 	)]);
 
+	pub const CONVOLVE: OperationContract = OperationContract::new(
+		"oa::audio::convolve",
+		0x335ae8515b8abe25,
+		&[OpValueKind::Audio, OpValueKind::Audio],
+		&[OpValueKind::Audio],
+	)
+	.with_shape_rule(OpShapeRule::Explicit)
+	.with_dtype_rule(OpDTypeRule::MatchInput)
+	.with_differentiation(OpDifferentiation::None)
+	.with_lowering(OpLowering::Dispatch)
+	.with_fusion_class(OpFusionClass::Effect)
+	.effects(OpEffect::READ_INPUTS.union(OpEffect::WRITE_OUTPUTS));
+
 	pub const STFT: OperationContract = OperationContract::new(
 		"oa::FnAudio::stft",
 		0x5b3d5e57c8c64cfa,
@@ -5216,6 +5229,46 @@ pub mod audio {
 	.with_shape_rule(OpShapeRule::Explicit)
 	.with_dtype_rule(OpDTypeRule::MatchInput)
 	.with_differentiation(OpDifferentiation::Reverse)
+	.with_lowering(OpLowering::Dispatch)
+	.with_fusion_class(OpFusionClass::Effect)
+	.effects(OpEffect::READ_INPUTS.union(OpEffect::WRITE_OUTPUTS))
+	.attributes(&[
+		OpAttributeSpec::new("fftSize", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("hopSize", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("winSize", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("window", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("center", OpAttributeKind::Boolean),
+	]);
+
+	pub const STFT_COMPLEX_BACKWARD: OperationContract = OperationContract::new(
+		"oa::audio::stft_complex_backward",
+		0xda5195d8a62d69ae,
+		&[OpValueKind::Matrix, OpValueKind::Matrix],
+		&[OpValueKind::Matrix],
+	)
+	.with_shape_rule(OpShapeRule::Explicit)
+	.with_dtype_rule(OpDTypeRule::MatchInput)
+	.with_differentiation(OpDifferentiation::None)
+	.with_lowering(OpLowering::Dispatch)
+	.with_fusion_class(OpFusionClass::Effect)
+	.effects(OpEffect::READ_INPUTS.union(OpEffect::WRITE_OUTPUTS))
+	.attributes(&[
+		OpAttributeSpec::new("fftSize", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("hopSize", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("winSize", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("window", OpAttributeKind::UnsignedInteger),
+		OpAttributeSpec::new("center", OpAttributeKind::Boolean),
+	]);
+
+	pub const ISTFT_BACKWARD: OperationContract = OperationContract::new(
+		"oa::audio::istft_backward",
+		0x430aff950ace9e60,
+		&[OpValueKind::Matrix],
+		&[OpValueKind::Matrix],
+	)
+	.with_shape_rule(OpShapeRule::Explicit)
+	.with_dtype_rule(OpDTypeRule::MatchInput)
+	.with_differentiation(OpDifferentiation::None)
 	.with_lowering(OpLowering::Dispatch)
 	.with_fusion_class(OpFusionClass::Effect)
 	.effects(OpEffect::READ_INPUTS.union(OpEffect::WRITE_OUTPUTS))

@@ -5,6 +5,8 @@ mod confusion;
 mod curves;
 mod perplexity;
 mod regression;
+mod sisdr;
+mod stoi;
 mod topk;
 mod weighted;
 
@@ -13,6 +15,8 @@ pub use confusion::ConfusionCounts;
 pub use curves::StreamingBinaryCurves;
 pub use perplexity::Perplexity;
 pub use regression::RegressionErrors;
+pub use sisdr::{si_sdr, si_sdr_matrix};
+pub use stoi::stoi;
 pub use topk::TopKAccuracy;
 pub use weighted::WeightedMean;
 

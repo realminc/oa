@@ -763,6 +763,7 @@ pub(in crate::runtime) fn block_signature(
 	jit::signature_key(&block_key(program, cfg!(oa_profile = "compatibility")))
 }
 
+#[cfg(feature = "full")]
 #[cfg(test)]
 #[path = "../../../../../../test/rs/runtime/jit_policy_unit.rs"]
 mod tests;

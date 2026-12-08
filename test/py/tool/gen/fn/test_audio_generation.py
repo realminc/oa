@@ -25,7 +25,13 @@ class AudioGenerationTests(unittest.TestCase):
 		for category in ("signal", "transform"):
 			text = oa_audio.generate_audio_api(self.schema, "0" * 64, category)
 			expected = [op["name"] for op in self.schema["contracts"] if op["rust"]["category"] == category]
-			self.assertEqual(re.findall(r"pub fn (\w+)\(", text), expected)
+			self.assertEqual(re.findall(r"pub(?:\(crate\))? fn (\w+)\(", text), expected)
+			public_expected = [
+				op["name"]
+				for op in self.schema["contracts"]
+				if op["rust"]["category"] == category and op["rust"].get("visibility", "pub") == "pub"
+			]
+			self.assertEqual(re.findall(r"pub fn (\w+)\(", text), public_expected)
 			self.assertIn("DO NOT EDIT", text)
 			self.assertNotIn("{{", text)
 			self.assertNotRegex(text, r"\b\w+_(?:impl|dispatch)\(")

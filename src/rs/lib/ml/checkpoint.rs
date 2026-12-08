@@ -351,6 +351,87 @@ pub fn load_weights_on(
 	Ok(())
 }
 
+/// Coverage report returned by [`load_weights_partial_on`].
+#[derive(Clone, Debug, Default)]
+pub struct PartialLoadResult {
+	/// Destination parameter paths filled from the file.
+	pub loaded: Vec<String>,
+	/// Destination parameter paths absent from the file, left at their
+	/// initialized values.
+	pub missing: Vec<String>,
+	/// File weight paths with no matching destination parameter, skipped.
+	pub unclaimed: Vec<String>,
+}
+
+/// Load the subset of module parameters whose names exist in `path`'s `.oam`
+/// file, ignoring any optimizer block and any file tensors without a matching
+/// destination path.
+///
+/// Entries are matched by dotted path rather than tree position, so the
+/// destination module may carry additional parameters (for example a task head
+/// absent from the earlier stage's checkpoint) and the file may carry entries
+/// the module does not declare. Persistent buffers and scalar state are matched
+/// the same way. All wire validation and GPU uploads complete before any live
+/// handle mutates (fail-closed); an unmatched destination entry keeps its
+/// initialized value.
+///
+/// # Errors
+///
+/// Returns [`crate::ErrorKind::CheckpointCorrupt`] for malformed, truncated, or
+/// integrity-invalid `.oam` data, or another error when a matched tensor's
+/// shape or dtype does not fit the destination parameter, or when `runtime`
+/// does not own the destination module.
+pub fn load_weights_partial_on(
+	runtime: &Runtime,
+	path: impl AsRef<Path>,
+	model: &dyn Module,
+) -> Result<PartialLoadResult> {
+	let file = ModelFile::load(path.as_ref())?;
+	let named = model.all_named_parameters()?;
+	if named.iter().any(|entry| {
+		!entry
+			.parameter()
+			.data()
+			.runtime()
+			.same_as(&runtime.handle())
+	}) {
+		return Err(Error::invalid_argument(
+			"checkpoint runtime does not own the destination module",
+		));
+	}
+	let mut claimed = vec![false; file.weights.len()];
+	let mut loaded_parameters = Vec::new();
+	let mut report = PartialLoadResult::default();
+	for expected in &named {
+		let path = expected.path().to_owned();
+		let Some(index) = file.weights.iter().position(|tensor| tensor.name == path) else {
+			report.missing.push(path);
+			continue;
+		};
+		claimed[index] = true;
+		let tensor = &file.weights[index];
+		let parameter = expected.parameter();
+		validate_tensor_contract(tensor, &path, &parameter.data())?;
+		loaded_parameters.push((parameter, matrix_from_tensor(runtime, tensor)?));
+		report.loaded.push(path);
+	}
+	report.unclaimed = file
+		.weights
+		.iter()
+		.zip(&claimed)
+		.filter(|&(_, taken)| !taken)
+		.map(|(tensor, _)| tensor.name.clone())
+		.collect();
+	for (parameter, _) in &loaded_parameters {
+		parameter.validate_can_update()?;
+	}
+	for (parameter, data) in loaded_parameters {
+		parameter.replace_data(data)?;
+		parameter.clear_gradient();
+	}
+	Ok(report)
+}
+
 pub fn save_checkpoint(
 	path: impl AsRef<Path>,
 	model: &dyn Module,

@@ -88,6 +88,8 @@ impl GradientTape {
 						continue;
 					}
 				}
+				#[cfg(feature = "audio")]
+				#[cfg(feature = "audio")]
 				GradNode::Audio(node) => {
 					let Some(output_gradient) = gradients.remove(&reached_output_id) else {
 						continue;

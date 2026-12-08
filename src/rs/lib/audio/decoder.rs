@@ -6,10 +6,14 @@ use std::{
 };
 
 use symphonia::core::{
-	codecs::audio::{
-		AudioCodecParameters, AudioDecoder as SymphoniaDecoder, AudioDecoderOptions,
-		well_known::{CODEC_ID_AC3, CODEC_ID_EAC3},
+	codecs::{
+		audio::{
+			AudioCodecParameters, AudioDecoder as SymphoniaDecoder, AudioDecoderOptions,
+			well_known::{CODEC_ID_AC3, CODEC_ID_EAC3},
+		},
+		registry::CodecRegistry,
 	},
+	common::Tier,
 	formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
 	units::{Time, TimeBase},
 };
@@ -20,7 +24,7 @@ use super::{Audio, AudioChannelLayout, codec::ac3, demux, validate_sample_buffer
 
 /// Decode one supported file and upload planar FP32 samples.
 ///
-/// This includes WAV/PCM, FLAC, MP3, and supported AAC-LC or Vorbis container tracks.
+/// This includes WAV/PCM, FLAC, MP3, Opus, and supported AAC-LC or Vorbis container tracks.
 ///
 /// This is a synchronous CPU codec boundary followed by device upload. It does
 /// not introduce a decoder session or a hidden execution backend.
@@ -99,6 +103,7 @@ fn decode_source(runtime: &Runtime, mut format: Box<dyn FormatReader>) -> Result
 		.as_ref()
 		.and_then(|parameters| parameters.audio())
 		.ok_or_else(|| Error::invalid_argument("audio track has no codec parameters"))?;
+	let codec_delay = track.delay.unwrap_or(0);
 	let mut decoder = symphonia_decoder(codec_parameters, "audio decoder creation")?;
 	let track_id = track.id;
 	let mut interleaved = Vec::<f32>::new();
@@ -131,17 +136,38 @@ fn decode_source(runtime: &Runtime, mut format: Box<dyn FormatReader>) -> Result
 		} else {
 			stream_spec = Some(current_spec);
 		}
-		let chunk_len = decoded.samples_interleaved();
-		let start = interleaved.len();
-		interleaved
-			.try_reserve(chunk_len)
-			.map_err(|_| Error::resource_exhausted("decoded audio allocation failed"))?;
-		interleaved.resize(start + chunk_len, 0.0);
-		decoded.copy_to_slice_interleaved(&mut interleaved[start..]);
+		// Decoder delay and padding are signalled per packet: drop the
+		// trimmed frame ranges so gapless streams (Opus pre-skip, granule
+		// end-trim) decode to their declared length.
+		let frames = decoded.frames();
+		let trim_start = usize::try_from(packet.trim_start.get())
+			.unwrap_or(usize::MAX)
+			.min(frames);
+		let trim_end = usize::try_from(packet.trim_end.get())
+			.unwrap_or(usize::MAX)
+			.min(frames.saturating_sub(trim_start));
+		if trim_start + trim_end < frames {
+			let chunk_len = decoded.samples_interleaved();
+			let start = interleaved.len();
+			interleaved
+				.try_reserve(chunk_len)
+				.map_err(|_| Error::resource_exhausted("decoded audio allocation failed"))?;
+			interleaved.resize(start + chunk_len, 0.0);
+			decoded.copy_to_slice_interleaved(&mut interleaved[start..]);
+			interleaved.truncate(start + (frames - trim_end) * channels);
+			interleaved.drain(start..start + trim_start * channels);
+		}
 	}
 
 	let (channels, sample_rate) = stream_spec
 		.ok_or_else(|| Error::invalid_argument("audio stream did not produce any decoded samples"))?;
+	// Codec-level encoder delay (Opus `pre_skip` is carried on `Track::delay`,
+	// not on packet trims) precedes the first valid frame of the stream.
+	let delay = usize::try_from(codec_delay).unwrap_or(usize::MAX);
+	let skip = delay
+		.min(interleaved.len() / channels)
+		.saturating_mul(channels);
+	interleaved.drain(..skip);
 	upload_interleaved(runtime, &interleaved, channels, sample_rate)
 }
 
@@ -176,7 +202,12 @@ fn symphonia_decoder(
 	parameters: &AudioCodecParameters,
 	operation: &'static str,
 ) -> Result<Box<dyn SymphoniaDecoder>> {
-	symphonia::default::get_codecs()
+	let mut registry = CodecRegistry::new();
+	symphonia::default::register_enabled_codecs(&mut registry);
+	// The pure-Rust Opus decoder (RFC 6716/7845) has no upstream Symphonia
+	// codec; the fallback tier leaves shipped decoders authoritative.
+	registry.register_audio_decoder_at_tier::<symphonia_opus::OpusDecoder>(Tier::Fallback);
+	registry
 		.make_audio_decoder(parameters, &AudioDecoderOptions::default())
 		.map_err(|source| Error::backend_failure("Symphonia", operation, source))
 }

@@ -800,3 +800,103 @@ test_vk!(
 		Ok(())
 	}
 );
+
+test_vk!(
+	si_sdr_is_scale_and_dc_invariant_and_matches_an_oracle,
+	runtime,
+	{
+		// ref has zero mean; perturb it with the orthogonal zero-mean vector
+		// [1,1,-1,-1] so the projection is computable by hand.
+		let reference = oa::Matrix::new_from_f32([4], &[1.0, -1.0, 1.0, -1.0])?;
+		let estimate = oa::Matrix::new_from_f32([4], &[1.2, -0.8, 0.8, -0.8])?;
+		// de-meaned est = [1.1,-0.9,0.7,-0.9]; scale = 3.6/4 = 0.9;
+		// target energy 3.24, residual [0.2,0,-0.2,0] energy 0.08 -> 16.07 dB.
+		let value = oa::ml::metric::si_sdr(&estimate, &reference)?;
+		assert!((value - 16.0748).abs() < 0.01, "si_sdr {value}");
+
+		// Rescale plus a DC offset: SI-SDR is invariant to both.
+		let transformed = oa::Matrix::new_from_f32([4], &[6.5, -3.5, 4.5, -3.5])?;
+		let invariant = oa::ml::metric::si_sdr(&transformed, &reference)?;
+		assert!((invariant - value).abs() < 0.01, "invariant {invariant}");
+
+		// Exact reconstruction diverges to +inf.
+		let exact = oa::ml::metric::si_sdr(&reference, &reference)?;
+		assert!(exact.is_infinite() && exact > 0.0, "exact {exact}");
+
+		// Contract errors: shape mismatch, empty, non-F32, silent reference.
+		let mismatched = oa::Matrix::new_from_f32([2], &[0.0, 0.0])?;
+		assert!(oa::ml::metric::si_sdr(&mismatched, &reference).is_err());
+		let silent = oa::Matrix::new_from_f32([4], &[0.25; 4])?;
+		assert!(oa::ml::metric::si_sdr(&estimate, &silent).is_err());
+		let integral = oa::Matrix::new_from_slice([4], &[1_i32, -1, 1, -1])?;
+		assert!(oa::ml::metric::si_sdr(&integral, &reference).is_err());
+		Ok(())
+	}
+);
+
+fn splitmix(index: usize, seed: u64) -> f64 {
+	let mut z = seed.wrapping_add((index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+	z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+	z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+	z ^= z >> 31;
+	(z >> 40) as f64 / (1u64 << 24) as f64 * 2.0 - 1.0
+}
+
+fn speech_like(count: usize, rate: u32, base: f64, phase: f64) -> Vec<f32> {
+	(0..count)
+		.map(|i| {
+			let t = i as f64;
+			let env = 0.6 + 0.4 * (2.0 * std::f64::consts::PI * 3.7 * t / rate as f64 + phase).sin();
+			let sig = (2.0 * std::f64::consts::PI * base * t / rate as f64 + phase).sin()
+				+ 0.5 * (2.0 * std::f64::consts::PI * 2.3 * base * t / rate as f64).sin()
+				+ 0.25 * (2.0 * std::f64::consts::PI * 3.7 * base * t / rate as f64).sin();
+			(0.2 * env * sig) as f32
+		})
+		.collect()
+}
+
+test_vk!(
+	stoi_matches_pystoi_oracle_and_rejects_contract_violations,
+	runtime,
+	{
+		// Oracle values computed with pystoi 0.4.1 (MIT) on this exact
+		// deterministic recipe: stoi(x, x+n) at each sample rate.
+		for (rate, expected) in [
+			(16_000u32, 0.518_994_f32),
+			(10_000, 0.522_383),
+			(48_000, 0.563_441),
+		] {
+			let count = rate as usize;
+			let clean = speech_like(count, rate, 220.0, 0.3);
+			let degraded: Vec<f32> = clean
+				.iter()
+				.enumerate()
+				.map(|(i, &v)| (f64::from(v) + 0.05 * splitmix(i, u64::from(rate))) as f32)
+				.collect();
+			let reference = oa::Matrix::new_from_f32([count], &clean)?;
+			let estimate = oa::Matrix::new_from_f32([count], &degraded)?;
+			let value = oa::ml::metric::stoi(&estimate, &reference, rate)?;
+			assert!(
+				(value - expected).abs() < 0.005,
+				"stoi {value} vs pystoi {expected} at {rate} Hz"
+			);
+			let identity = oa::ml::metric::stoi(&reference, &reference, rate)?;
+			assert!(
+				(identity - 1.0).abs() < 0.005,
+				"stoi(x, x) {identity} at {rate} Hz"
+			);
+		}
+
+		// Contract errors: shape mismatch, empty, non-F32, zero rate.
+		let reference = oa::Matrix::new_from_f32([16_000], &speech_like(16_000, 16_000, 220.0, 0.3))?;
+		let estimate = oa::Matrix::new_from_f32([16_000], &speech_like(16_000, 16_000, 260.0, 1.1))?;
+		let mismatched = oa::Matrix::new_from_f32([8], &[0.0; 8])?;
+		assert!(oa::ml::metric::stoi(&mismatched, &reference, 16_000).is_err());
+		assert!(oa::ml::metric::stoi(&estimate, &reference, 0).is_err());
+		let integral = oa::Matrix::new_from_slice([16_000], &[1_i32; 16_000])?;
+		assert!(oa::ml::metric::stoi(&integral, &reference, 16_000).is_err());
+		let silent = oa::Matrix::new_from_f32([16_000], &[0.0; 16_000])?;
+		assert!(oa::ml::metric::stoi(&estimate, &silent, 16_000).is_err());
+		Ok(())
+	}
+);

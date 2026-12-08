@@ -133,12 +133,22 @@ pub(crate) fn matmul_backward(
 	if inner != right_inner {
 		return Err(Error::internal("saved MatmulNt inner extent changed"));
 	}
-	let output_gradient = output_gradient.reshape([1, *rows, *columns])?;
-	let left_batched = left.reshape([1, *rows, *inner])?;
-	let right_batched = right.reshape([1, *columns, *inner])?;
-	let left_gradient =
-		crate::ml::matrix::bmm(&output_gradient, &right_batched)?.reshape(left.shape().to_vec())?;
-	let right_gradient =
-		crate::ml::matrix::bmm_tn(&output_gradient, &left_batched)?.reshape(right.shape().to_vec())?;
-	Ok((left_gradient, right_gradient))
+	#[cfg(feature = "ml")]
+	{
+		let output_gradient = output_gradient.reshape([1, *rows, *columns])?;
+		let left_batched = left.reshape([1, *rows, *inner])?;
+		let right_batched = right.reshape([1, *columns, *inner])?;
+		let left_gradient =
+			crate::ml::matrix::bmm(&output_gradient, &right_batched)?.reshape(left.shape().to_vec())?;
+		let right_gradient = crate::ml::matrix::bmm_tn(&output_gradient, &left_batched)?
+			.reshape(right.shape().to_vec())?;
+		Ok((left_gradient, right_gradient))
+	}
+	#[cfg(not(feature = "ml"))]
+	{
+		let _ = (output_gradient, rows, inner, columns);
+		Err(Error::missing_capability(
+			"matrix::matmul_backward requires the `ml` Cargo feature",
+		))
+	}
 }

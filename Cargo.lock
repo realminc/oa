@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "oa-python"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "oarust",
  "pyo3",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "oarust"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -993,6 +993,7 @@ dependencies = [
  "smallvec",
  "socket2",
  "symphonia",
+ "symphonia-opus",
  "unicode-general-category",
  "unicode-normalization",
  "vkrust",
@@ -1641,6 +1642,7 @@ dependencies = [
  "symphonia-core",
  "symphonia-format-isomp4",
  "symphonia-format-mkv",
+ "symphonia-format-ogg",
  "symphonia-format-riff",
  "symphonia-metadata",
 ]
@@ -1751,6 +1753,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-format-ogg"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5495e7f7e3c7035328d82b6d6e377eef289bb0c4105bdeb557fc93a833f994"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
 name = "symphonia-format-riff"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1773,6 +1787,17 @@ dependencies = [
  "regex-lite",
  "smallvec",
  "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-opus"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5af6bc6d58f41f4f5107f0b58c2f128fd24531b104bc3ef13e1e50785994c63c"
+dependencies = [
+ "log",
+ "symphonia-core",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

@@ -2337,7 +2337,9 @@ pub(crate) fn plan_matmul_nt_lowered(
 /// route. `FP16` selects the FP16-storage/FP32-accumulate math mode; `BF16`
 /// keeps the donor's tensor-core request; `FP32` pins the F32 route. Any other
 /// value leaves the problem's `Auto` policy.
+#[cfg_attr(not(feature = "ml"), allow(unused_variables))]
 fn forced_precision_hint(runtime: &RuntimeHandle) -> GemmPrecision {
+	#[cfg(feature = "ml")]
 	if let Some(storage) = runtime.precision_override() {
 		return match storage {
 			crate::ml::StoragePrecision::F32 => GemmPrecision::F32,

@@ -1554,6 +1554,7 @@ impl ExecutionPlan {
 						),
 					);
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoDecode(video) => {
 					crate::core::push_format(
 						&mut output,
@@ -1572,6 +1573,7 @@ impl ExecutionPlan {
 					output.push(']');
 				}
 
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncode(video) => {
 					crate::core::push_format(
 						&mut output,
@@ -1589,6 +1591,7 @@ impl ExecutionPlan {
 					}
 					output.push(']');
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncodeInput(video) => {
 					crate::core::push_format(
 						&mut output,
@@ -1607,6 +1610,7 @@ impl ExecutionPlan {
 					}
 					output.push(']');
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoPlanes(video) => {
 					crate::core::push_format(
 						&mut output,

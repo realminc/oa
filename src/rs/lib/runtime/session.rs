@@ -2,19 +2,27 @@ use std::sync::Arc;
 
 use std::collections::BTreeMap;
 
-use crate::{
-	Audio, Error, Image, Matrix, OpValueKind, Result, matrix::MatrixSemantic, ml::QuantMatrix,
-};
+#[cfg(feature = "audio")]
+use crate::Audio;
+#[cfg(feature = "image")]
+use crate::Image;
+#[cfg(feature = "ml")]
+use crate::ml::QuantMatrix;
+use crate::{Error, Matrix, OpValueKind, Result, matrix::MatrixSemantic};
 
+#[cfg(feature = "audio")]
+use super::{AudioSemanticDispatch, AudioSemanticInput, AudioSemanticOutput};
 use super::{
-	AudioSemanticDispatch, AudioSemanticInput, AudioSemanticOutput, Buffer, BufferAccess,
-	BufferBinding, ComputeDispatch, Device, ImageSemanticDispatch, ImageSemanticInput,
-	ImageSemanticOutput, OptionalSemanticDispatch, PushConstant, QuantSemanticDispatch,
-	QuantSemanticInput, QuantSemanticOutput, SemanticDispatch, SemanticGraph, SemanticValueDesc,
-	SemanticValueId, Storage, dna::fusion, graph::executable::ExecutableGraph,
-	storage::ReadinessSnapshot,
+	Buffer, BufferAccess, BufferBinding, ComputeDispatch, Device, OptionalSemanticDispatch,
+	PushConstant, SemanticDispatch, SemanticGraph, SemanticValueDesc, SemanticValueId, Storage,
+	dna::fusion, graph::executable::ExecutableGraph, storage::ReadinessSnapshot,
 };
+#[cfg(feature = "image")]
+use super::{ImageSemanticDispatch, ImageSemanticInput, ImageSemanticOutput};
+#[cfg(feature = "ml")]
+use super::{QuantSemanticDispatch, QuantSemanticInput, QuantSemanticOutput};
 
+#[cfg(feature = "video")]
 use super::{
 	device::logical::video::{
 		DecodeSession, DecodedPlaneCopy, EncodePlaneCopy, EncodeSession, PreparedDecode,
@@ -23,6 +31,7 @@ use super::{
 	graph::executable::{GraphNode, QueueFamilies},
 };
 
+#[cfg(feature = "video")]
 pub(super) enum RecordedDecodeStep {
 	Picture(PreparedDecode),
 	Planes(Arc<DecodedPlaneCopy>, crate::video::DevicePlanar),
@@ -31,6 +40,7 @@ pub(super) enum RecordedDecodeStep {
 /// One captured encode frame: `input`/`planes` stage plane buffers into the
 /// slot's input image (skipped when the input already came from conversion),
 /// and `picture` freezes the session's encode position.
+#[cfg(feature = "video")]
 pub(super) struct RecordedEncodeStep {
 	pub(super) input: Option<Arc<EncodePlaneCopy>>,
 	pub(super) planes: Vec<crate::runtime::Storage>,
@@ -86,8 +96,11 @@ struct SemanticLoweringState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SemanticValueKey {
 	Matrix(u64),
+	#[cfg(feature = "audio")]
 	Audio(u64),
+	#[cfg(feature = "image")]
 	Image(u64),
+	#[cfg(feature = "ml")]
 	QuantMatrix(u64),
 }
 
@@ -169,6 +182,7 @@ impl ExecutionSession {
 		})
 	}
 
+	#[cfg(feature = "ml")]
 	pub(super) fn finish_quant_semantic_lowering(
 		&mut self,
 		semantic: QuantSemanticDispatch<'_>,
@@ -433,6 +447,7 @@ impl ExecutionSession {
 		Ok(())
 	}
 
+	#[cfg(feature = "video")]
 	pub(super) fn record_video_planes(
 		&mut self,
 		device: &Arc<Device>,
@@ -452,6 +467,7 @@ impl ExecutionSession {
 		Ok(())
 	}
 
+	#[cfg(feature = "video")]
 	pub(super) fn record_video_decode(
 		&mut self,
 		device: &Arc<Device>,
@@ -489,6 +505,7 @@ impl ExecutionSession {
 	/// the compute family (the input image is CONCURRENT across compute and
 	/// encode families) then records the retained `vkCmdEncodeVideoKHR`
 	/// picture; resolved queue runs and the runtime timeline order the two.
+	#[cfg(feature = "video")]
 	pub(super) fn record_video_encode(
 		&mut self,
 		device: &Arc<Device>,
@@ -685,6 +702,7 @@ impl ExecutionSession {
 		Ok(())
 	}
 
+	#[cfg(feature = "audio")]
 	pub(super) fn record_audio_semantic(
 		&mut self,
 		device: &Arc<Device>,
@@ -725,6 +743,7 @@ impl ExecutionSession {
 		Ok(())
 	}
 
+	#[cfg(feature = "image")]
 	pub(super) fn record_image_semantic(
 		&mut self,
 		device: &Arc<Device>,
@@ -765,6 +784,7 @@ impl ExecutionSession {
 		Ok(())
 	}
 
+	#[cfg(feature = "audio")]
 	pub(super) fn record_audio_split_semantic(
 		&mut self,
 		device: &Arc<Device>,
@@ -807,6 +827,7 @@ impl ExecutionSession {
 		Ok(())
 	}
 
+	#[cfg(feature = "image")]
 	pub(super) fn record_image_split_semantic(
 		&mut self,
 		device: &Arc<Device>,
@@ -1341,6 +1362,7 @@ fn admit_optional_semantic_dispatch(
 	)
 }
 
+#[cfg(feature = "audio")]
 fn admit_audio_semantic_dispatch(
 	graph: &mut SemanticGraph,
 	values: &mut BTreeMap<SemanticValueKey, SemanticValueBinding>,
@@ -1385,6 +1407,7 @@ fn admit_audio_semantic_dispatch(
 	)
 }
 
+#[cfg(feature = "ml")]
 fn admit_quant_semantic_dispatch(
 	graph: &mut SemanticGraph,
 	values: &mut BTreeMap<SemanticValueKey, SemanticValueBinding>,
@@ -1432,6 +1455,7 @@ fn admit_quant_semantic_dispatch(
 	)
 }
 
+#[cfg(feature = "image")]
 fn admit_image_semantic_dispatch(
 	graph: &mut SemanticGraph,
 	values: &mut BTreeMap<SemanticValueKey, SemanticValueBinding>,
@@ -1611,6 +1635,7 @@ fn admit_matrix_alias_version(
 	Ok(value)
 }
 
+#[cfg(feature = "audio")]
 fn admit_audio(
 	graph: &mut SemanticGraph,
 	values: &mut BTreeMap<SemanticValueKey, SemanticValueBinding>,
@@ -1647,6 +1672,7 @@ fn admit_audio(
 	Ok(value)
 }
 
+#[cfg(feature = "image")]
 fn admit_image(
 	graph: &mut SemanticGraph,
 	values: &mut BTreeMap<SemanticValueKey, SemanticValueBinding>,
@@ -1688,6 +1714,7 @@ fn admit_image(
 // identity while the logical Float32 shape and dtype are recorded. The scale
 // plane stays owned by the executable nodes' buffer inventory and is never
 // exposed as a second semantic value.
+#[cfg(feature = "ml")]
 fn admit_quant_matrix(
 	graph: &mut SemanticGraph,
 	values: &mut BTreeMap<SemanticValueKey, SemanticValueBinding>,

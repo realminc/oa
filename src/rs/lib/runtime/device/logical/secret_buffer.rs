@@ -420,6 +420,7 @@ impl SecretBuffer {
 
 	/// Private correctness route: generate a public key and retire the private key
 	/// in the same one-shot command. Long-lived key admission is a separate API.
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_mlkem_keygen(
 		self,
 		bytes: &[u8],
@@ -445,6 +446,7 @@ impl SecretBuffer {
 	}
 
 	/// Retain the generated key; erase only entropy.
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_mlkem_retained_keygen(
 		self,
 		bytes: &[u8],
@@ -467,6 +469,7 @@ impl SecretBuffer {
 	}
 
 	/// Retain the generated key for later Runtime operations, erasing only entropy.
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_mldsa_retained_keygen(
 		self,
 		bytes: &[u8],
@@ -488,6 +491,7 @@ impl SecretBuffer {
 		Ok((command, witness))
 	}
 
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_mldsa_sign(
 		self,
 		bytes: &[u8],
@@ -511,6 +515,7 @@ impl SecretBuffer {
 	/// Message signing chains two one-shot consumers in this command: a public
 	/// mu derivation, then the secret signing consumer. The generated producer
 	/// barrier orders the mu write before the sign read.
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_mldsa_sign_message(
 		self,
 		bytes: &[u8],
@@ -525,6 +530,7 @@ impl SecretBuffer {
 
 	// Keep secret ownership separate from public buffers and the generated
 	// parameter/algorithm/context ABI; grouping them would hide that boundary.
+	#[cfg(feature = "crypto")]
 	#[allow(clippy::too_many_arguments)]
 	pub(in crate::runtime) fn record_mldsa_sign_prehashed(
 		self,
@@ -556,6 +562,7 @@ impl SecretBuffer {
 
 	// Both message and prehash adapters share this explicit secret/public
 	// ownership boundary and their generated parameter/length/algorithm ABI.
+	#[cfg(feature = "crypto")]
 	#[allow(clippy::too_many_arguments)]
 	fn record_mldsa_sign_chained(
 		self,
@@ -596,6 +603,7 @@ impl SecretBuffer {
 	// One lifecycle for all signing interfaces: private scratch is never initialized
 	// through host storage. Active rows are produced before use, but the full range
 	// is erased on success or algorithm failure before exact retirement.
+	#[cfg(feature = "crypto")]
 	fn record_mldsa_sign_consumer(
 		self,
 		bytes: &[u8],
@@ -629,6 +637,7 @@ impl SecretBuffer {
 		Ok((command, witness))
 	}
 
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_mlkem_encaps(
 		self,
 		bytes: &[u8],
@@ -660,6 +669,7 @@ impl SecretBuffer {
 		Ok((command, witness))
 	}
 
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_mlkem_decaps(
 		self: &Arc<Self>,
 		ciphertext: &crate::runtime::Buffer,
@@ -687,6 +697,7 @@ impl SecretBuffer {
 	/// boundary: public info is absorbed on device and only derived public
 	/// bytes leave private storage. No workspace exists to erase; the empty
 	/// witness confirms trivially.
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn record_shared_derive(
 		self: &Arc<Self>,
 		info: &crate::runtime::Buffer,

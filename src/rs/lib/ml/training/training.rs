@@ -81,6 +81,20 @@ impl CaptureEligibility {
 	}
 }
 
+/// A named scalar a step's record closure emits for per-step observability.
+///
+/// `value` must be a scalar F32 matrix produced inside the step's recorded
+/// region. During whole-program capture it becomes an additional observed
+/// output of the program, so every replay refreshes it and the lifecycle
+/// reads it back once per completed step alongside the loss. Names should be
+/// stable snake_case identifiers; the progress bar prints them after `loss`.
+pub struct StepScalar {
+	/// Stable snake_case identifier shown by the progress bar.
+	pub name: String,
+	/// Scalar F32 value recorded inside the step.
+	pub value: Matrix,
+}
+
 /// Immutable state supplied to metrics and callbacks.
 #[derive(Clone, Copy, Debug)]
 pub struct TrainingSnapshot {
@@ -358,6 +372,7 @@ pub struct TrainingCallbackContext<'a> {
 	optimizer: CallbackOptimizer<'a>,
 	config: &'a TrainingConfig,
 	committed_metrics: &'a mut Vec<CommittedMetric>,
+	step_scalars: &'a [(String, f32)],
 	excluded_wall_time: Duration,
 }
 
@@ -365,6 +380,15 @@ impl TrainingCallbackContext<'_> {
 	/// Return the immutable state at this lifecycle boundary.
 	pub const fn snapshot(&self) -> TrainingSnapshot {
 		self.snapshot
+	}
+
+	/// Return the named scalars the most recent completed step emitted.
+	///
+	/// Values come from [`Training::step_scalars`] record closures and refresh
+	/// on every completed step alongside the loss; at epoch boundaries they
+	/// hold the epoch's final step. Empty when the record closure emits none.
+	pub fn step_scalars(&self) -> &[(String, f32)] {
+		self.step_scalars
 	}
 
 	/// Borrow the training optimizer for scheduling or checkpoint policy.
@@ -522,6 +546,7 @@ pub struct Training<'runtime, 'hooks> {
 	pending_source_units: Option<u64>,
 	pending_step_samples: Option<u64>,
 	last_loss: Option<f32>,
+	step_scalars: Vec<(String, f32)>,
 	last_gpu_time: Option<Duration>,
 	gpu_timing_samples: Vec<Duration>,
 	gpu_timing_sum: Duration,
@@ -649,6 +674,7 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 			pending_source_units: None,
 			pending_step_samples: None,
 			last_loss: None,
+			step_scalars: Vec::new(),
 			last_gpu_time: None,
 			gpu_timing_samples: Vec::new(),
 			gpu_timing_sum: Duration::ZERO,
@@ -889,7 +915,7 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 		if let Err(error) = self.select_execution_mode(ExecutionMode::Eager) {
 			return self.fail(error);
 		}
-		self.complete_eager_step(loss, device_prefix)
+		self.complete_eager_step(loss, &[], device_prefix)
 	}
 
 	/// Complete one eagerly authored scaled-loss step under a `GradScaler`.
@@ -969,7 +995,12 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 		Ok(stepped)
 	}
 
-	fn complete_eager_step(&mut self, loss: &Matrix, device_prefix: Duration) -> Result<()> {
+	fn complete_eager_step(
+		&mut self,
+		loss: &Matrix,
+		scalars: &[StepScalar],
+		device_prefix: Duration,
+	) -> Result<()> {
 		if let Err(error) = self.seal_stable_resources() {
 			return self.fail(error);
 		}
@@ -1013,6 +1044,10 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 			Ok(values) => values,
 			Err(error) => return self.fail(error),
 		};
+		match Self::read_step_scalars(scalars) {
+			Ok(observed) => self.step_scalars = observed,
+			Err(error) => return self.fail(error),
+		}
 		self.complete(values[0], gpu_time)
 	}
 
@@ -1034,6 +1069,28 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 		&mut self,
 		prepare: impl FnOnce() -> Result<P>,
 		record: impl FnOnce(P) -> Result<Matrix>,
+	) -> Result<bool> {
+		self.step_scalars(prepare, |prepared| {
+			record(prepared).map(|loss| (loss, Vec::new()))
+		})
+	}
+
+	/// Execute one training step like [`Self::step`], with the record closure
+	/// additionally returning named scalar outputs observed per step.
+	///
+	/// Each [`StepScalar`] becomes an extra observed output of the captured
+	/// program: every replay refreshes it and the lifecycle reads it back on
+	/// the same boundary as the loss, making it visible to callbacks (and the
+	/// progress bar) through `TrainingCallbackContext::step_scalars`.
+	///
+	/// # Errors
+	///
+	/// Returns the same error kinds as [`Self::step`], or an invalid-argument
+	/// error when a step scalar is not a scalar F32 matrix.
+	pub fn step_scalars<P>(
+		&mut self,
+		prepare: impl FnOnce() -> Result<P>,
+		record: impl FnOnce(P) -> Result<(Matrix, Vec<StepScalar>)>,
 	) -> Result<bool> {
 		if let Err(error) = self.select_execution_mode(ExecutionMode::Automatic) {
 			return self.fail(error);
@@ -1057,24 +1114,27 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 			));
 		}
 
-		if self.step_count == 1 {
+		// A resumed run (`initial_step > 0`) still requires one local eager warm-up
+		// step so stable-resource allocation ordinals exist before sealing inputs
+		// and capturing the replay program.
+		if self.training_loss_count == 0 {
 			self.optimizer.behavior().zero_grad();
-			let loss = match record(prepared) {
-				Ok(loss) => loss,
+			let (loss, scalars) = match record(prepared) {
+				Ok(output) => output,
 				Err(error) => return self.fail(error),
 			};
-			self.complete_eager_step(&loss, Duration::ZERO)?;
+			self.complete_eager_step(&loss, &scalars, Duration::ZERO)?;
 			return Ok(true);
 		}
 
 		self.seal_replay_inputs()?;
 		if self.program_capture_disabled {
 			self.optimizer.behavior().zero_grad();
-			let loss = match record(prepared) {
-				Ok(loss) => loss,
+			let (loss, scalars) = match record(prepared) {
+				Ok(output) => output,
 				Err(error) => return self.fail(error),
 			};
-			self.complete_eager_step(&loss, Duration::ZERO)?;
+			self.complete_eager_step(&loss, &scalars, Duration::ZERO)?;
 			return Ok(true);
 		}
 		if self.program.is_none() {
@@ -1090,9 +1150,10 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 				Ok(TrainingProgramCapture::Rejected {
 					error,
 					loss,
+					scalars,
 					optimizer,
 				}) => {
-					self.complete_capture_fallback(error, loss, &optimizer)?;
+					self.complete_capture_fallback(error, loss, scalars, &optimizer)?;
 					return Ok(true);
 				}
 				Err(error) => return self.fail(error),
@@ -1108,6 +1169,7 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 		&mut self,
 		error: Error,
 		loss: Matrix,
+		scalars: Vec<StepScalar>,
 		optimizer: &AdamWProgramSignature,
 	) -> Result<()> {
 		self.program_capture_disabled = true;
@@ -1151,7 +1213,30 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 			Ok(values) => values,
 			Err(error) => return self.fail(error),
 		};
+		match Self::read_step_scalars(&scalars) {
+			Ok(observed) => self.step_scalars = observed,
+			Err(error) => return self.fail(error),
+		}
 		self.complete(values[0], gpu_time)
+	}
+
+	/// Read back the named step scalars for `self.step_scalars`.
+	///
+	/// Each value is an observed program output refreshed by the step that
+	/// just completed; the readback rides the same per-step boundary as the
+	/// loss scalar.
+	fn read_step_scalars(scalars: &[StepScalar]) -> Result<Vec<(String, f32)>> {
+		let mut observed = Vec::with_capacity(scalars.len());
+		for scalar in scalars {
+			if !scalar.value.shape().is_empty() || scalar.value.dtype() != DType::F32 {
+				return Err(Error::invalid_argument(
+					"training step scalars require scalar F32 values",
+				));
+			}
+			let values = scalar.value.read_f32()?;
+			observed.push((scalar.name.clone(), values[0]));
+		}
+		Ok(observed)
 	}
 
 	fn complete_automatic_program_step(&mut self) -> Result<()> {
@@ -1178,7 +1263,13 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 				.map(|loss| (loss, None))
 		};
 		match completed {
-			Ok((loss, time)) => self.complete(loss, time),
+			Ok((loss, time)) => {
+				match Self::read_step_scalars(program.step_scalars()) {
+					Ok(observed) => self.step_scalars = observed,
+					Err(error) => return self.fail(error),
+				}
+				self.complete(loss, time)
+			}
 			Err(error) => self.fail(error),
 		}
 	}
@@ -1568,11 +1659,13 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 			let optimizer = &mut self.optimizer;
 			let config = &self.config;
 			for metric in &mut self.metrics {
+				let step_scalars = &self.step_scalars;
 				let mut context = TrainingCallbackContext {
 					snapshot,
 					optimizer: optimizer.callback(),
 					config,
 					committed_metrics,
+					step_scalars,
 					excluded_wall_time: Duration::ZERO,
 				};
 				if let Err(error) = metric.commit_epoch(&mut context) {
@@ -1659,6 +1752,7 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 		let committed_metrics = &mut self.committed_metrics;
 		let optimizer = &mut self.optimizer;
 		let config = &self.config;
+		let step_scalars = &self.step_scalars;
 		let mut excluded = Duration::ZERO;
 		for callback in &mut self.callbacks {
 			let mut context = TrainingCallbackContext {
@@ -1666,6 +1760,7 @@ impl<'runtime, 'hooks> Training<'runtime, 'hooks> {
 				optimizer: optimizer.callback(),
 				config,
 				committed_metrics,
+				step_scalars,
 				excluded_wall_time: Duration::ZERO,
 			};
 			let result = match phase {

@@ -18,6 +18,7 @@
 
 use crate::input::{InputEvent, InputEventKind, Key};
 use crate::ui::{PixelRect, TextLayoutConfig, Ui};
+#[cfg(feature = "viewer")]
 use crate::viewer::{ViewerLiveCapabilities, ViewerLiveSource};
 use crate::{Color, Error, Result, Runtime};
 
@@ -692,6 +693,7 @@ fn lerp_limits(from: [f32; 4], to: [f32; 4], t: f32) -> [f32; 4] {
 	]
 }
 
+#[cfg(feature = "viewer")]
 impl ViewerLiveSource for FigureView {
 	fn capabilities(&self) -> ViewerLiveCapabilities {
 		ViewerLiveCapabilities {
@@ -843,6 +845,7 @@ impl ViewerLiveSource for FigureView {
 	}
 }
 
+#[cfg(feature = "viewer")]
 impl crate::viewer::WorkspaceItem for FigureView {
 	fn id(&self) -> &str {
 		&self.name

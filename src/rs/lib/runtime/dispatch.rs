@@ -1,4 +1,10 @@
-use crate::{Audio, Error, Image, Matrix, OpAttribute, OperationContract, Result, ml::QuantMatrix};
+#[cfg(feature = "audio")]
+use crate::Audio;
+#[cfg(feature = "image")]
+use crate::Image;
+#[cfg(feature = "ml")]
+use crate::ml::QuantMatrix;
+use crate::{Error, Matrix, OpAttribute, OperationContract, Result};
 
 use super::dna::kernel::KernelId;
 
@@ -59,18 +65,21 @@ impl SemanticDispatch<'_> {
 }
 
 /// Semantic input whose public value kind can be Audio or its spectral Matrix form.
+#[cfg(feature = "audio")]
 pub(crate) enum AudioSemanticInput<'a> {
 	Audio(&'a Audio),
 	Matrix(&'a Matrix),
 }
 
 /// Semantic output whose public value kind can differ from its Audio input.
+#[cfg(feature = "audio")]
 pub(crate) enum AudioSemanticOutput<'a> {
 	Audio(&'a Audio),
 	Matrix(&'a Matrix),
 }
 
 /// Borrowed Audio-valued semantic operation for one or more executable nodes.
+#[cfg(feature = "audio")]
 pub(crate) struct AudioSemanticDispatch<'a> {
 	pub(crate) contract: OperationContract,
 	pub(crate) inputs: &'a [AudioSemanticInput<'a>],
@@ -78,6 +87,7 @@ pub(crate) struct AudioSemanticDispatch<'a> {
 	pub(crate) attributes: &'a [OpAttribute],
 }
 
+#[cfg(feature = "audio")]
 impl AudioSemanticDispatch<'_> {
 	pub(crate) fn validate_kernel(&self, kernel: KernelId) -> Result<()> {
 		let registered = kernel.semantic_contract().ok_or_else(|| {
@@ -99,12 +109,14 @@ impl AudioSemanticDispatch<'_> {
 }
 
 /// Semantic input accepted by a quantized-weight operation.
+#[cfg(feature = "ml")]
 pub(crate) enum QuantSemanticInput<'a> {
 	Matrix(&'a Matrix),
 	QuantMatrix(&'a QuantMatrix),
 }
 
 /// Semantic output produced by a quantized-weight operation.
+#[cfg(feature = "ml")]
 pub(crate) enum QuantSemanticOutput<'a> {
 	Matrix(&'a Matrix),
 	QuantMatrix(&'a QuantMatrix),
@@ -114,6 +126,7 @@ pub(crate) enum QuantSemanticOutput<'a> {
 ///
 /// The executable nodes always bind ordinary [`Matrix`] storage; only the
 /// committed parent contract carries the [`QuantMatrix`] value kind.
+#[cfg(feature = "ml")]
 pub(crate) struct QuantSemanticDispatch<'a> {
 	pub(crate) contract: OperationContract,
 	pub(crate) inputs: &'a [QuantSemanticInput<'a>],
@@ -125,6 +138,7 @@ pub(crate) struct QuantSemanticDispatch<'a> {
 ///
 /// Spatial transforms keep pixels as an [`Image`] while maps and transform
 /// coefficients remain ordinary [`Matrix`] values in the semantic graph.
+#[cfg(feature = "image")]
 pub(crate) enum ImageSemanticInput<'a> {
 	Image(&'a Image),
 	Matrix(&'a Matrix),
@@ -134,12 +148,14 @@ pub(crate) enum ImageSemanticInput<'a> {
 ///
 /// Pixel transformations keep their [`Image`] result; statistic and
 /// interpretation operations produce ordinary [`Matrix`] values instead.
+#[cfg(feature = "image")]
 pub(crate) enum ImageSemanticOutput<'a> {
 	Image(&'a Image),
 	Matrix(&'a Matrix),
 }
 
 /// Borrowed Image-valued semantic operation for one executable lowering.
+#[cfg(feature = "image")]
 pub(crate) struct ImageSemanticDispatch<'a> {
 	pub(crate) contract: OperationContract,
 	pub(crate) inputs: &'a [ImageSemanticInput<'a>],
@@ -147,6 +163,7 @@ pub(crate) struct ImageSemanticDispatch<'a> {
 	pub(crate) attributes: &'a [OpAttribute],
 }
 
+#[cfg(feature = "image")]
 impl ImageSemanticDispatch<'_> {
 	pub(crate) fn validate_kernel(&self, kernel: KernelId) -> Result<()> {
 		let registered = kernel.semantic_contract().ok_or_else(|| {

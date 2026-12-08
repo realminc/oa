@@ -1,6 +1,6 @@
 <p align="center">
-  <a href="https://realminc.github.io/developer/oa/">
-    <img src="docs/external/asset/image/coverMl.jpg" width="100%" alt="OA machine learning cover">
+  <a href="https://dev.realm.ws/oa/">
+    <img src="https://raw.githubusercontent.com/realminc/oa/main/docs/external/asset/image/coverMl.jpg" width="100%" alt="OA machine learning cover">
   </a>
 </p>
 
@@ -20,7 +20,7 @@ Cargo package is **`oarust`**; the library and Python import namespace are
 [![PyPI](https://img.shields.io/pypi/v/oapython?label=pypi&cacheSeconds=300)](https://pypi.org/project/oapython/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-3b3b3b)](LICENSE)
 
-[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/oa/)
+[Realm](https://realm.ws/) · [Developer guide](https://dev.realm.ws/oa/)
 
 This repository is the primary OA implementation. The earlier C++ codebase
 continues separately as the donor and compatibility reference. OA is a
@@ -31,7 +31,14 @@ oracles, and recorded hardware evidence rather than to API surface alone.
 
 ```toml
 [dependencies]
-oarust = "0.20"
+oarust = "0.22"
+```
+
+Select a smaller headless module set (skipping SDL3, video, audio-IO, and windowing) with Cargo features:
+
+```toml
+[dependencies]
+oarust = { version = "0.22", default-features = false, features = ["ml", "audio", "image"] }
 ```
 
 ```bash
@@ -152,13 +159,24 @@ The old `oarust` 0.0.1 package is a documentation-only name reservation.
 ## Build
 
 Requirements: Rust 1.98, Python 3, rustfmt, CMake, `slangc` 2026.14,
-`spirv-val`, native audio/window-system development libraries, and a compatible
-Vulkan driver. The default Core build requires Vulkan 1.3 and the required
-bindless features. An explicit Compatibility build supports admitted Vulkan 1.2
-devices with bounded bindings. Compatibility presentation is
-not yet qualified. Linux builds use Clang/LLD for native linking while `rustc`
-and LLVM compile Rust. SDL3 builds statically from the pinned Cargo source
-by default (`bundled-sdl`); `--no-default-features` uses system SDL3 instead.
+`spirv-val`, native audio/window-system development libraries (when enabling
+`audio-io` or `window`), and a compatible Vulkan driver. The default Core
+build requires Vulkan 1.3 and the required bindless features. An explicit
+Compatibility build supports admitted Vulkan 1.2 devices with bounded
+bindings. Compatibility presentation is not yet qualified. Linux builds use
+Clang/LLD for native linking while `rustc` and LLVM compile Rust.
+
+The default feature set enables `full`, `bundled-sdl`, and `pipewire` (on
+Linux). Optional Cargo features let downstream Rust crates compile only the
+domains and Slang shaders they need:
+
+- Foundation (always enabled): `core`, `matrix`, `runtime`, `compute`
+- Domain features: `ml`, `audio`, `audio-io`, `crypto`, `image`, `data`, `net`,
+  `anim`, `window`, `render`, `video`, `media`, `vision`, `ui`, `plot`, `viewer`
+- System integration: `bundled-sdl` (static SDL3 from source), `pipewire`
+  (Linux screen capture), `full` (all domain modules; combine
+  `--no-default-features --features full` to link system SDL3 instead of
+  building SDL3 from source)
 
 ```bash
 cargo build --release
@@ -252,7 +270,7 @@ oasdk source companion in v0.17.0 and are not part of this source tree.
 OA is licensed under the Apache License, Version 2.0. See `LICENSE`.
 
 <p align="center">
-  <a href="https://realminc.github.io/landing/">
-    <img src="docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
+  <a href="https://realm.ws/">
+    <img src="https://raw.githubusercontent.com/realminc/oa/main/docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
   </a>
 </p>

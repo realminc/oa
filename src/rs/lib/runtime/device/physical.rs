@@ -4,7 +4,9 @@ use std::{cmp::Reverse, ffi::CStr};
 
 use crate::runtime::{DeviceHardwareInfo, DeviceInfo, DeviceKind, DeviceSoftwareInfo};
 
-use crate::{DeviceSelection, Error, ErrorKind, Result, RuntimeRequirements};
+#[cfg(feature = "video")]
+use crate::ErrorKind;
+use crate::{DeviceSelection, Error, Result, RuntimeRequirements};
 
 use super::super::Instance;
 use super::info::{DevicePhysicalInfo, ElectionCandidate, log_device_election};
@@ -657,12 +659,13 @@ impl DevicePhysical {
 			})
 	}
 
+	#[cfg_attr(not(feature = "video"), allow(unused_variables))]
 	fn service_rejection(
 		&self,
 		instance: &Instance,
 		requirements: &RuntimeRequirements,
 	) -> Result<Option<String>> {
-		#[cfg(oa_profile = "compatibility")]
+		#[cfg(all(feature = "video", oa_profile = "compatibility"))]
 		if !requirements.video_encode.is_empty() {
 			return Ok(Some(
 				"requires a Core build for video encode conversion".to_owned(),
@@ -684,36 +687,41 @@ impl DevicePhysical {
 		if requirements.presentation && !self.swapchain_supported {
 			return Ok(Some("does not advertise VK_KHR_swapchain".to_owned()));
 		}
-		if !requirements.video_decode.is_empty() && !self.video.decode_result_status_queries {
-			return Ok(Some(
-				"lacks decode result-status queries required by OA video sessions".to_owned(),
-			));
-		}
-		for profile in &requirements.video_decode {
-			if let Err(error) = super::logical::video::query_decode_capabilities(instance, self, *profile)
-			{
-				if error.kind() != ErrorKind::MissingCapability {
-					return Err(error);
-				}
-				return Ok(Some(format!(
-					"does not support required decode profile {profile:?}: {error}"
-				)));
+		#[cfg(feature = "video")]
+		{
+			if !requirements.video_decode.is_empty() && !self.video.decode_result_status_queries {
+				return Ok(Some(
+					"lacks decode result-status queries required by OA video sessions".to_owned(),
+				));
 			}
-		}
-		if !requirements.video_encode.is_empty() && !self.video.encode_result_status_queries {
-			return Ok(Some(
-				"lacks encode result-status queries required by OA video sessions".to_owned(),
-			));
-		}
-		for profile in &requirements.video_encode {
-			if let Err(error) = super::logical::video::query_encode_capabilities(instance, self, *profile)
-			{
-				if error.kind() != ErrorKind::MissingCapability {
-					return Err(error);
+			for profile in &requirements.video_decode {
+				if let Err(error) =
+					super::logical::video::query_decode_capabilities(instance, self, *profile)
+				{
+					if error.kind() != ErrorKind::MissingCapability {
+						return Err(error);
+					}
+					return Ok(Some(format!(
+						"does not support required decode profile {profile:?}: {error}"
+					)));
 				}
-				return Ok(Some(format!(
-					"does not support required encode profile {profile:?}: {error}"
-				)));
+			}
+			if !requirements.video_encode.is_empty() && !self.video.encode_result_status_queries {
+				return Ok(Some(
+					"lacks encode result-status queries required by OA video sessions".to_owned(),
+				));
+			}
+			for profile in &requirements.video_encode {
+				if let Err(error) =
+					super::logical::video::query_encode_capabilities(instance, self, *profile)
+				{
+					if error.kind() != ErrorKind::MissingCapability {
+						return Err(error);
+					}
+					return Ok(Some(format!(
+						"does not support required encode profile {profile:?}: {error}"
+					)));
+				}
 			}
 		}
 		Ok(None)

@@ -512,3 +512,45 @@
 		},
 	)?;
 	Ok(output)
+// @operation convolve
+	if !input.runtime().same_as(impulse.runtime())
+		|| input.sample_rate() != impulse.sample_rate()
+		|| (impulse.channels() != 1 && impulse.channels() != input.channels())
+		|| input.samples() == 0
+		|| impulse.samples() == 0
+	{
+		return Err(Error::invalid_argument(
+			"audio::convolve requires matching runtime and sample rate, non-empty inputs, and mono or channel-matched impulse",
+		));
+	}
+	let channels = u32_extent(input.channels(), "audio::convolve channels")?;
+	let ir_channels = u32_extent(impulse.channels(), "audio::convolve ir_channels")?;
+	let in_samples = u32_extent(input.samples(), "audio::convolve in_samples")?;
+	let ir_samples = u32_extent(impulse.samples(), "audio::convolve ir_samples")?;
+	let out_samples = in_samples
+		.checked_add(ir_samples - 1)
+		.filter(|&n| n <= i32::MAX as u32)
+		.ok_or_else(|| Error::out_of_range("audio::convolve output samples exceed i32::MAX"))?;
+	let count = channels
+		.checked_mul(out_samples)
+		.ok_or_else(|| Error::out_of_range("audio::convolve output elements exceed u32"))?;
+	let matrix = Matrix::allocate(
+		input.runtime(),
+		vec![input.channels(), out_samples as usize],
+		count as usize,
+		crate::DType::F32,
+	)?;
+	let output = Audio::new(matrix, input.sample_rate(), input.layout())?;
+	{{bindings:0}}
+	{{push:0}}
+	let outputs = [AudioSemanticOutput::Audio(&output)];
+	input.runtime().record_audio_semantic(
+		{{dispatch:0}},
+		AudioSemanticDispatch {
+			contract: {{contract}},
+			inputs: &[AudioSemanticInput::Audio(input), AudioSemanticInput::Audio(impulse)],
+			outputs: &outputs,
+			attributes: &[{{attributes}}],
+		},
+	)?;
+	Ok(output)

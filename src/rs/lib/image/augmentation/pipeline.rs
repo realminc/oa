@@ -4,6 +4,7 @@ use super::{next_bounded, next_f32, probability, rotate_canvas, rotation_coeffic
 pub use crate::core::augmentation::AugmentationSample;
 use crate::core::augmentation::sample_state;
 use crate::image::{BorderMode, Image, ImageLayout, InterpolationMode, NormalizationConfig};
+#[cfg(feature = "vision")]
 use crate::vision::Detection;
 use crate::{DType, Error, Matrix, Result};
 
@@ -369,6 +370,7 @@ impl SampledAugmentation {
 	/// finite, have positive area and start inside the source image, with
 	/// tolerance for rounding at the normalized edges. No device readback is
 	/// needed because the labels and transform choices are host data.
+	#[cfg(feature = "vision")]
 	pub fn apply_boxes(&self, boxes: &[Detection]) -> Result<Vec<Detection>> {
 		let mut output = Vec::with_capacity(boxes.len());
 		let [input_width, input_height] = self.input.map(f64::from);
@@ -448,6 +450,7 @@ fn resize(
 	)
 }
 
+#[cfg(feature = "vision")]
 fn transform_polygon(polygon: &mut Vec<[f64; 2]>, extent: &mut [u32; 2], stage: Stage) {
 	match stage {
 		Stage::Resize(next, _) => {
@@ -496,6 +499,7 @@ fn transform_polygon(polygon: &mut Vec<[f64; 2]>, extent: &mut [u32; 2], stage: 
 }
 
 // Clip the actual polygon at each canvas edge before deriving a final box.
+#[cfg(feature = "vision")]
 fn clip_canvas(polygon: &mut Vec<[f64; 2]>, extent: [u32; 2]) {
 	for (axis, limit) in extent.into_iter().enumerate() {
 		for (boundary, lower) in [(0., true), (f64::from(limit), false)] {
@@ -528,6 +532,7 @@ fn clip_canvas(polygon: &mut Vec<[f64; 2]>, extent: [u32; 2]) {
 	}
 }
 
+#[cfg(feature = "vision")]
 fn polygon_bounds(polygon: &[[f64; 2]]) -> Option<[f64; 4]> {
 	let &[first_x, first_y] = polygon.first()?;
 	let mut bounds = [first_x, first_y, first_x, first_y];

@@ -1,10 +1,12 @@
 [package]
 name = "oarust"
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.98"
 autotests = false
 description = "GPU-first semantic computing runtime written in Rust"
+homepage = "https://realm.ws/"
+documentation = "https://dev.realm.ws/oa/"
 repository = "https://github.com/realminc/oa"
 license = "Apache-2.0"
 readme = "README.md"
@@ -16,8 +18,7 @@ include = [
   "/test/rs/matrix/*.gen.rs", "/tool/gen/**", "/test/rs/**/*_unit.rs",
   "/test/rs/net/satellite_nlp_coordinator.rs", "/test/rs/net/satellite_nlp_step.rs",
   "/test/fixtures/crypto/mldsa/keyGen-*.json", "/test/fixtures/crypto/mldsa/capture-shake256.json",
-  "/test/fixtures/crypto/mlkem/keyGen-*.json",
-  "/test/fixtures/crypto/mlkem/encapDecap-*.json",
+  "/test/fixtures/crypto/mlkem/keyGen-*.json", "/test/fixtures/crypto/mlkem/encapDecap-*.json",
   "/test/fixtures/crypto/mlkem/runtime-roundtrip.json",
   "!**/__pycache__/**", "!**/*.pyc",
 ]
@@ -34,6 +35,7 @@ path = "src/rs/lib/lib.rs"
 [[bin]]
 name = "oa"
 path = "src/rs/app/oa/main.rs"
+required-features = ["viewer", "vision", "video"]
 
 [[test]]
 name = "shader_build"
@@ -42,72 +44,120 @@ path = "test/rs/test_shader_build.rs"
 [[test]]
 name = "core"
 path = "test/rs/test_core.rs"
+required-features = ["image", "audio"]
 
 [[test]]
 name = "runtime"
 path = "test/rs/test_runtime.rs"
+required-features = ["full"]
 
 [[test]]
 name = "matrix"
 path = "test/rs/test_matrix.rs"
+required-features = ["ml"]
 
 [[test]]
 name = "ml"
 path = "test/rs/test_ml.rs"
+required-features = ["ml", "audio", "crypto", "net", "data"]
 
 [[test]]
 name = "audio"
 path = "test/rs/test_audio.rs"
+required-features = ["audio", "audio-io"]
 
 [[test]]
 name = "image"
 path = "test/rs/test_image.rs"
+required-features = ["image", "vision"]
 
 [[test]]
 name = "vision"
 path = "test/rs/test_vision.rs"
+required-features = ["vision", "video", "window", "render"]
 
 [[test]]
 name = "crypto"
 path = "test/rs/test_crypto.rs"
+required-features = ["crypto"]
 
 [[test]]
 name = "video"
 path = "test/rs/test_video.rs"
+required-features = ["video"]
 
 [[test]]
 name = "media"
 path = "test/rs/test_media.rs"
+required-features = ["media"]
 
 [[test]]
 name = "net"
 path = "test/rs/test_net.rs"
+required-features = ["net"]
 
 [[test]]
 name = "anim"
 path = "test/rs/test_anim.rs"
+required-features = ["anim"]
 
 [[test]]
 name = "data"
 path = "test/rs/test_data.rs"
+required-features = ["data"]
 
 [[test]]
 name = "render"
 path = "test/rs/test_render.rs"
+required-features = ["render", "ui", "viewer", "plot", "window"]
 
 [features]
-default = ["bundled-sdl", "pipewire"]
-bundled-sdl = ["sdl3/build-from-source-static"]
+default = ["full", "bundled-sdl", "pipewire"]
+full = [
+  "ml",
+  "audio",
+  "audio-io",
+  "crypto",
+  "image",
+  "data",
+  "net",
+  "anim",
+  "window",
+  "render",
+  "video",
+  "media",
+  "vision",
+  "ui",
+  "plot",
+  "viewer",
+]
+ml = ["data"]
+audio = ["dep:symphonia", "dep:symphonia-opus"]
+audio-io = ["audio", "dep:cpal", "dep:rtrb"]
+crypto = ["dep:ml-dsa", "dep:getrandom"]
+image = ["dep:image-codec", "dep:webp-codec"]
+data = []
+net = ["dep:socket2", "dep:getrandom"]
+anim = []
+window = ["dep:sdl3"]
+bundled-sdl = ["sdl3?/build-from-source-static"]
+render = ["image", "dep:image-codec"]
+video = ["audio", "render"]
+media = ["video", "audio-io"]
+vision = ["image"]
+ui = ["window", "render", "dep:rustybuzz", "dep:image-codec"]
+plot = ["ui", "render", "image"]
+viewer = ["ui", "window", "render", "audio-io", "media", "ml"]
 
 [package.metadata.docs.rs]
 # docs.rs has no PipeWire/libspa headers; the vendored SDL3 build is
 # self-contained so it stays enabled.
 no-default-features = true
-features = ["bundled-sdl"]
+features = ["full", "bundled-sdl"]
 
 [dependencies]
 vkrust = { version = "0.13.4", features = ["allocator"] }
-sdl3 = { version = "0.20", features = ["use-pkg-config"] }
+sdl3 = { version = "0.20", features = ["use-pkg-config"], optional = true }
 
 bitflags = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -115,26 +165,28 @@ smallvec = "1"
 serde_json = "1"
 unicode-normalization = "0.1"
 unicode-general-category = "1"
-cpal = { version = "0.18.2", default-features = false }
-rtrb = "0.4"
-symphonia = { version = "0.6", default-features = false, features = [
+cpal = { version = "0.18.2", default-features = false, optional = true }
+rtrb = { version = "0.4", optional = true }
+symphonia = { version = "0.6", default-features = false, optional = true, features = [
 	"aac",
 	"flac",
 	"isomp4",
 	"mkv",
 	"mp3",
+	"ogg",
 	"pcm",
 	"vorbis",
 	"wav",
 ] }
-image-codec = { package = "image", version = "0.25.10", default-features = false, features = ["bmp", "hdr", "jpeg", "png", "tga", "tiff", "webp"] }
-webp-codec = { package = "webp", version = "0.3.1", default-features = false }
+image-codec = { package = "image", version = "0.25.10", default-features = false, optional = true, features = ["bmp", "hdr", "jpeg", "png", "tga", "tiff", "webp"] }
+webp-codec = { package = "webp", version = "0.3.1", default-features = false, optional = true }
 libc = "0.2"
-getrandom = "0.4.3"
+symphonia-opus = { version = "0.1.3", optional = true }
+getrandom = { version = "0.4.3", optional = true }
 memmap2 = "0.9"
-ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
-socket2 = "0.5.10"
-rustybuzz = "0.20.1"
+ml-dsa = { version = "0.1.1", default-features = false, optional = true, features = ["alloc", "getrandom", "zeroize"] }
+socket2 = { version = "0.5.10", optional = true }
+rustybuzz = { version = "0.20.1", optional = true }
 libloading = "0.8.9"
 
 [build-dependencies]

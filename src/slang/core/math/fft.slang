@@ -70,6 +70,10 @@ public void fft_in_place(uint thread, uint size) {
 	radix2_in_place(thread, size, false);
 }
 
+public void ifft_unscaled_in_place(uint thread, uint size) {
+	radix2_in_place(thread, size, true);
+}
+
 public void ifft_in_place(uint thread, uint size) {
 	radix2_in_place(thread, size, true);
 	float scale = 1.0f / float(size);

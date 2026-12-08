@@ -547,6 +547,7 @@ pub fn dropout(input: &Matrix, probability: f32, seed: u64) -> Result<Matrix> {
 	dropout_impl(input, probability, seed, None)
 }
 
+#[cfg(feature = "ml")]
 pub(crate) fn dropout_streamed(
 	input: &Matrix,
 	probability: f32,

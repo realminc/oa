@@ -1,6 +1,12 @@
+<p align="center">
+  <a href="https://dev.realm.ws/oa/">
+    <img src="https://raw.githubusercontent.com/realminc/oa/main/docs/external/asset/image/coverMl.jpg" width="100%" alt="OA machine learning cover">
+  </a>
+</p>
+
 # OA Python SDK
 
-[Realm](https://realminc.github.io/landing/) · [Developer guide](https://realminc.github.io/developer/oa/)
+[Realm](https://realm.ws/) · [Developer guide](https://dev.realm.ws/oa/)
 
 `oapython` is the native Python distribution for the Rust OA runtime. It
 installs the `oa` import package and mirrors Rust's public module structure:
@@ -75,3 +81,9 @@ low-level Vulkan and UI construction remain Rust-only. Capability admission and
 hardware qualification are separate from binding availability.
 
 OA is licensed under the Apache License, Version 2.0. See `LICENSE`.
+
+<p align="center">
+  <a href="https://realm.ws/">
+    <img src="https://raw.githubusercontent.com/realminc/oa/main/docs/external/asset/image/realmIdentityAscii.gif" width="100%" alt="Realm animated ASCII identity">
+  </a>
+</p>

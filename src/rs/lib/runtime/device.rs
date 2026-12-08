@@ -50,12 +50,16 @@ impl_native_flag_bits! {
 	vk::QueryResultFlagBits,
 }
 
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "crypto")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "crypto")]
+use crate::runtime::Buffer;
 use crate::{
 	Error, Result,
 	runtime::{
-		Buffer, Instance,
+		Instance,
 		dna::{ir::elementwise::Program, kernel::KernelId, tuning::ObservedRoute},
 		graph::executable::ExecutableGraph,
 	},
@@ -64,6 +68,12 @@ use crate::{
 use configuration::DeviceConfiguration;
 use features::ExecutionProfile;
 use info::log_compute_device;
+#[cfg(feature = "crypto")]
+use logical::pqc;
+#[cfg(feature = "crypto")]
+use logical::secret_buffer;
+#[cfg(feature = "video")]
+use logical::video;
 use logical::{
 	DeviceLogical, FrameDraw, MAX_RECYCLED_STORAGE_BUFFERS, MAX_RECYCLED_STORAGE_BYTES,
 	PipelineCacheGuard, SceneDrawCmd, TileReduceOrder,
@@ -72,9 +82,9 @@ use logical::{
 	commands::{RenderingCommands, SyncCommands},
 	image::RenderTarget,
 	pipeline::{self, ComputePipeline},
-	pqc, secret_buffer, specialization,
+	specialization,
 	timestamp::{RouteTimings, TimestampPair},
-	video, vkcache,
+	vkcache,
 };
 pub(in crate::runtime) use physical::DevicePhysical;
 
@@ -347,6 +357,7 @@ impl Device {
 		crate::log_info!(crate::LogComponent::RUNTIME, "}}");
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn video_device_capabilities(
 		&self,
 	) -> Result<crate::video::VideoDeviceCapabilities> {
@@ -603,6 +614,7 @@ impl Device {
 		MeshBuffer::new(self, size, usage)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn video_decode_capabilities(
 		&self,
 		profile: crate::video::VideoDecodeProfile,
@@ -610,6 +622,7 @@ impl Device {
 		video::query_decode_capabilities(&self.instance, &self.physical, profile)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn video_decode_formats(
 		&self,
 		profile: crate::video::VideoDecodeProfile,
@@ -617,6 +630,7 @@ impl Device {
 		video::query_decode_formats(&self.instance, &self.physical, profile)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn video_encode_capabilities(
 		&self,
 		profile: crate::video::VideoEncodeProfile,
@@ -624,6 +638,7 @@ impl Device {
 		video::query_encode_capabilities(&self.instance, &self.physical, profile)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn video_encode_formats(
 		&self,
 		profile: crate::video::VideoEncodeProfile,
@@ -1124,6 +1139,7 @@ impl Device {
 			.ok_or_else(|| Error::missing_capability("no Vulkan graphics queue is enabled"))
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn create_video_decode_session(
 		self: &Arc<Self>,
 		profile: crate::video::VideoDecodeProfile,
@@ -1140,6 +1156,7 @@ impl Device {
 		)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn create_video_encode_session(
 		self: &Arc<Self>,
 		settings: &crate::video::VideoEncodeConfig,
@@ -1262,6 +1279,7 @@ impl Device {
 		std::ptr::eq(self, other)
 	}
 
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn prepare_mlkem_keygen<'a>(
 		self: &'a Arc<Self>,
 		seed: secret_buffer::SecretBinding<'a>,
@@ -1273,6 +1291,7 @@ impl Device {
 		self.prepare_secret_keygen(operands)
 	}
 
+	#[cfg(feature = "crypto")]
 	pub(in crate::runtime) fn prepare_mldsa_keygen<'a>(
 		self: &'a Arc<Self>,
 		seed: secret_buffer::SecretBinding<'a>,
@@ -1284,6 +1303,7 @@ impl Device {
 		self.prepare_secret_keygen(operands)
 	}
 
+	#[cfg(feature = "crypto")]
 	fn prepare_secret_keygen<'a>(
 		self: &'a Arc<Self>,
 		operands: pqc::SecretKeygenOperands<'a>,
@@ -1300,6 +1320,7 @@ impl Device {
 		operands.prepare(pipeline)
 	}
 
+	#[cfg(feature = "crypto")]
 	pub(super) fn prepare_secret_consumer<'a>(
 		self: &'a Arc<Self>,
 		operands: pqc::SecretConsumerOperands<'a>,
@@ -2618,6 +2639,7 @@ impl Device {
 		command_pool.record_custom(&self.logical.handle, record)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn record_video_decode(
 		&self,
 		record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
@@ -2644,6 +2666,7 @@ impl Device {
 			.record_custom(&self.logical.handle, record)
 	}
 
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) fn record_video_encode(
 		&self,
 		record: impl FnOnce(vk::CommandBuffer) -> Result<()>,

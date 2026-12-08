@@ -3,7 +3,10 @@ use std::{
 	sync::{Arc, Mutex, OnceLock},
 };
 
-use crate::{Error, Result, runtime::dna::kernel::KernelId};
+use crate::{
+	Error, Result,
+	runtime::dna::kernel::{KernelId, ShaderRequirements},
+};
 
 pub(in crate::runtime) mod buffer;
 pub(in crate::runtime) mod command;
@@ -12,6 +15,7 @@ pub(in crate::runtime) mod descriptor;
 pub(in crate::runtime) mod dispatch;
 pub(in crate::runtime) mod image;
 pub(crate) mod pipeline;
+#[cfg(feature = "crypto")]
 pub(in crate::runtime) mod pqc;
 pub(in crate::runtime) mod retirement;
 #[cfg_attr(
@@ -26,6 +30,7 @@ pub(in crate::runtime) mod specialization;
 pub(in crate::runtime) mod swapchain;
 pub(in crate::runtime) mod timeline;
 pub(in crate::runtime) mod timestamp;
+#[cfg(feature = "video")]
 pub(in crate::runtime) mod video;
 pub(in crate::runtime) mod vkcache;
 
@@ -179,7 +184,14 @@ impl DeviceLogical {
 	) -> Result<Self> {
 		let shader_requirements = KernelId::ALL
 			.into_iter()
-			.map(|kernel| kernel.artifact().requirements())
+			.map(|kernel| {
+				let artifact = kernel.artifact();
+				if artifact.is_stub() {
+					Ok(ShaderRequirements::default())
+				} else {
+					artifact.requirements()
+				}
+			})
 			.collect::<Result<Vec<_>>>()?;
 		let handle = std::sync::Arc::new(configuration.create_device(instance, physical.handle)?);
 
@@ -356,6 +368,11 @@ impl DeviceLogical {
 		// From this point, Rust unwinds every created child through one owner,
 		// including the UI layout if later compute-pipeline creation fails.
 		for (kernel, requirements) in KernelId::ALL.into_iter().zip(shader_requirements) {
+			let artifact = kernel.artifact();
+			if artifact.is_stub() {
+				logical.pipelines.push(None);
+				continue;
+			}
 			if !configuration
 				.missing_shader_requirements(
 					physical.limits.subgroup_supported_stages,
@@ -367,7 +384,6 @@ impl DeviceLogical {
 				logical.pipelines.push(None);
 				continue;
 			}
-			let artifact = kernel.artifact();
 			// Pipeline creation is illegal above the queried shared-memory budget,
 			// independently of Core/Compatibility or hardware/software identity.
 			if artifact.workgroup_memory_size()? > physical.limits.max_compute_shared_memory_size {
@@ -511,6 +527,7 @@ impl Drop for DeviceLogical {
 #[path = "../../../../../test/rs/runtime/device_logical_unit.rs"]
 mod tests;
 
+#[cfg(feature = "full")]
 #[cfg(test)]
 #[path = "../../../../../test/rs/runtime/jit_device_unit.rs"]
 mod jit_lab;

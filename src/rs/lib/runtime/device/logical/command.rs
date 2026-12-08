@@ -9,12 +9,9 @@ use crate::{
 
 use std::sync::{Arc, OnceLock};
 
-use super::{
-	descriptor::BoundedSets,
-	pipeline::ComputePipeline,
-	timestamp::RouteTimings,
-	video::{DecodeStatus, EncodeReceipt, PlaneCopyPhase},
-};
+#[cfg(feature = "video")]
+use super::video::{DecodeStatus, EncodeReceipt, PlaneCopyPhase};
+use super::{descriptor::BoundedSets, pipeline::ComputePipeline, timestamp::RouteTimings};
 #[cfg(oa_profile = "compatibility")]
 use crate::runtime::graph::executable::BufferUse;
 use crate::runtime::{Buffer, Device, TimestampPair};
@@ -45,7 +42,9 @@ pub(in crate::runtime) struct RecordedCommandBuffer {
 	event_timing_suppressed: bool,
 	brackets: Option<Box<[RecordedCommandBuffer; 2]>>,
 	retained: Option<Arc<dyn Send + Sync>>,
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) decode_statuses: Vec<Arc<DecodeStatus>>,
+	#[cfg(feature = "video")]
 	pub(in crate::runtime) encode_receipts: Vec<Arc<EncodeReceipt>>,
 	secret_erasures: Vec<crate::runtime::device::logical::secret_buffer::SecretBuffer>,
 	retained_secret_erasures: Vec<Arc<crate::runtime::device::logical::secret_buffer::SecretBuffer>>,
@@ -278,6 +277,7 @@ impl CommandPool {
 					validate_buffer_copy(copy)?;
 					Ok(None)
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoDecode(video) => {
 					if reusable_device.is_some() {
 						return Err(Error::failed_precondition(
@@ -287,6 +287,7 @@ impl CommandPool {
 					video.validate_ownership()?;
 					Ok(None)
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncode(video) => {
 					if reusable_device.is_some() {
 						return Err(Error::failed_precondition(
@@ -296,10 +297,12 @@ impl CommandPool {
 					video.validate_ownership()?;
 					Ok(None)
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoPlanes(video) => {
 					video.validate()?;
 					Ok(None)
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncodeInput(video) => {
 					video.validate()?;
 					Ok(None)
@@ -384,8 +387,11 @@ impl CommandPool {
 			handle: Some(command_buffer),
 		};
 		let mut resources = Vec::new();
+		#[cfg_attr(not(feature = "video"), allow(unused_mut))]
 		let mut video_owners: Vec<Arc<dyn Send + Sync>> = Vec::new();
+		#[cfg(feature = "video")]
 		let mut decode_statuses = Vec::new();
+		#[cfg(feature = "video")]
 		let mut encode_receipts = Vec::new();
 		let mut accesses = Vec::new();
 		if let Some(timing) = &timing {
@@ -416,11 +422,13 @@ impl CommandPool {
 					copy_writes = true;
 					continue;
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoDecode(video) => {
 					decode_statuses.push(Arc::new(video.record(command_buffer)?));
 					video_owners.push(video.clone());
 					continue;
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncode(video) => {
 					let receipt = video.record(command_buffer)?;
 					video_owners.push(receipt.clone());
@@ -428,7 +436,7 @@ impl CommandPool {
 					video_owners.push(video.clone());
 					continue;
 				}
-
+				#[cfg(feature = "video")]
 				GraphNode::VideoPlanes(video) => {
 					video
 						.copy
@@ -437,6 +445,7 @@ impl CommandPool {
 					copy_writes |= video.phase == PlaneCopyPhase::Copy;
 					continue;
 				}
+				#[cfg(feature = "video")]
 				GraphNode::VideoEncodeInput(video) => {
 					video.copy.record(device, command_buffer, node.buffers())?;
 					video_owners.push(video.copy.clone());
@@ -501,6 +510,7 @@ impl CommandPool {
 			context.jit_observe_timings(timings.clone());
 		}
 
+		#[cfg_attr(not(feature = "video"), allow(unused_mut))]
 		let mut recorded = self.finish(
 			device.raw(),
 			recording.handle.take().expect("command is still recording"),
@@ -515,8 +525,11 @@ impl CommandPool {
 			timing,
 			reusable_device,
 		)?;
-		recorded.decode_statuses = decode_statuses;
-		recorded.encode_receipts = encode_receipts;
+		#[cfg(feature = "video")]
+		{
+			recorded.decode_statuses = decode_statuses;
+			recorded.encode_receipts = encode_receipts;
+		}
 		Ok(recorded)
 	}
 
@@ -622,7 +635,9 @@ impl CommandPool {
 			event_timing_suppressed: false,
 			brackets: None,
 			retained: None,
+			#[cfg(feature = "video")]
 			decode_statuses: Vec::new(),
+			#[cfg(feature = "video")]
 			encode_receipts: Vec::new(),
 			secret_erasures: Vec::new(),
 			retained_secret_erasures: Vec::new(),
@@ -1222,7 +1237,9 @@ impl ReusableCommandBuffer {
 			event_timing_suppressed: false,
 			brackets: None,
 			retained: None,
+			#[cfg(feature = "video")]
 			decode_statuses: Vec::new(),
+			#[cfg(feature = "video")]
 			encode_receipts: Vec::new(),
 			secret_erasures: Vec::new(),
 			retained_secret_erasures: Vec::new(),

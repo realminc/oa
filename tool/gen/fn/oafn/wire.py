@@ -194,7 +194,9 @@ def validate_type_record_bodies(
 			require(isinstance(record["fields"], list) and record["fields"] and record["variants"] == [] and record["default_variant"] is None, f"{domain} {name} struct members are invalid")
 			fields = set()
 			for field in record["fields"]:
-				require(isinstance(field, dict) and set(field) == {"name", "type", "visibility", "doc"}, f"{domain} {name} field record is invalid")
+				require(isinstance(field, dict) and {"name", "type", "visibility", "doc"} <= field.keys() and field.keys() <= {"name", "type", "visibility", "doc", "cfg"}, f"{domain} {name} field record is invalid")
+				if "cfg" in field:
+					require(isinstance(field["cfg"], str) and field["cfg"].strip() and "\n" not in field["cfg"], f"{domain} {name} field cfg is invalid")
 				require(isinstance(field["name"], str) and IDENTIFIER.fullmatch(field["name"]), f"{domain} {name} field name is invalid")
 				validate_unique(field["name"], fields, f"{domain} {name} fields")
 				if permissive_field_types:
@@ -238,6 +240,8 @@ def generate_type(record: dict[str, Any]) -> str:
 		for field in record["fields"]:
 			if field["doc"]:
 				text += f"/// {field['doc']}\n"
+			if "cfg" in field:
+				text += f"#[cfg({field['cfg']})]\n"
 			visibility = field["visibility"] + " " if field["visibility"] else ""
 			text += f"{visibility}{field['name']}: {field['type']},\n"
 	else:
@@ -250,7 +254,11 @@ def generate_type(record: dict[str, Any]) -> str:
 	text += "}\n"
 	if record["defaults"] is not None:
 		text += f"\nimpl Default for {record['name']} {{\nfn default() -> Self {{\nSelf {{\n"
-		text += "".join(f"{field['name']}: {record['defaults'][field['name']]},\n" for field in record["fields"])
+		text += "".join(
+			(f"#[cfg({field['cfg']})]\n" if "cfg" in field else "")
+			+ f"{field['name']}: {record['defaults'][field['name']]},\n"
+			for field in record["fields"]
+		)
 		text += "}\n}\n}\n"
 	if record.get("mappings"):
 		text += f"\nimpl {record['name']} {{\n"

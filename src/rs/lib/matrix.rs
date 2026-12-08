@@ -51,7 +51,10 @@ pub use reduce::{
 pub(crate) use reduce::{
 	log_softmax_backward, max_backward, mean_backward, softmax_backward, sum_backward,
 };
+pub(crate) use rng::dropout_backward;
+#[cfg(feature = "ml")]
+pub(crate) use rng::dropout_streamed;
 pub use rng::{dropout, philox_normal, philox_uniform, sample_logits, set_rng_seed};
-pub(crate) use rng::{dropout_backward, dropout_streamed};
 pub use view::reshape;
+#[allow(unused_imports)]
 pub(crate) use view::{reshape_backward, reshape_semantic_output};

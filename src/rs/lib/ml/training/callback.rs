@@ -160,8 +160,29 @@ impl ProgressBarCallback {
 		line
 	}
 
+	/// Format the progress line including named per-step scalars.
+	pub fn render_line_scalars(
+		&self,
+		state: TrainingSnapshot,
+		config: &TrainingConfig,
+		scalars: &[(String, f32)],
+	) -> String {
+		if scalars.is_empty() {
+			return self.render_line(state, config);
+		}
+		let mut line = self.render_line(state, config);
+		let trailing = line.len() - line.trim_end().len();
+		line.truncate(line.len() - trailing);
+		for (name, value) in scalars {
+			line.push_str(&format!(" · {name}: {value:.4}"));
+		}
+		line.push_str(&" ".repeat(trailing));
+		line
+	}
+
 	fn render(&self, context: &TrainingCallbackContext<'_>, newline: bool) -> Result<()> {
-		let mut output = self.render_line(context.snapshot(), context.config());
+		let mut output =
+			self.render_line_scalars(context.snapshot(), context.config(), context.step_scalars());
 		if newline {
 			output.push('\n');
 		}

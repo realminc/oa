@@ -422,6 +422,20 @@ pub(crate) fn ml_metric_pr_auc(scores: &PythonMatrix, labels: &PythonMatrix) -> 
 }
 
 #[pyfunction]
+pub(crate) fn ml_metric_si_sdr(estimate: &PythonMatrix, reference: &PythonMatrix) -> PyResult<f32> {
+	oa::ml::metric::si_sdr(&estimate.inner, &reference.inner).map_err(python_error)
+}
+
+#[pyfunction]
+pub(crate) fn ml_metric_stoi(
+	estimate: &PythonMatrix,
+	reference: &PythonMatrix,
+	sample_rate: u32,
+) -> PyResult<f32> {
+	oa::ml::metric::stoi(&estimate.inner, &reference.inner, sample_rate).map_err(python_error)
+}
+
+#[pyfunction]
 pub(crate) fn ml_byte_encode(
 	bytes: Vec<u8>,
 	runtime: Option<&PythonRuntime>,
@@ -558,6 +572,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 		ml_metric_accuracy,
 		ml_metric_roc_auc,
 		ml_metric_pr_auc,
+		ml_metric_si_sdr,
+		ml_metric_stoi,
 		ml_byte_encode,
 		ml_byte_encode_batched,
 		ml_byte_encode_text,

@@ -24,6 +24,7 @@ mod bindings;
 pub(crate) mod command;
 mod compose_image;
 mod cv;
+#[cfg(feature = "vision")]
 mod detection_overlay;
 mod icons;
 mod image;
@@ -52,6 +53,7 @@ use bindings::UiFrameBindings;
 use command::{UiCmd, UiCmdList};
 use compose_image::ComposeImage;
 pub use cv::{CvBbox, CvFrame, CvOverlay};
+#[cfg(feature = "vision")]
 pub use detection_overlay::{DetectionOverlay, DetectionOverlayItem};
 pub use image::{IMAGE_MAX_PLANES, ImageDtype, ImagePlanes};
 use layout::{LayoutStack, PanelScope, default_item_height, resolve_width, separator_rect};
@@ -2239,6 +2241,7 @@ impl<'runtime> Ui<'runtime> {
 		self.image_at_channel(texture, rect, 0)
 	}
 
+	#[cfg(feature = "video")]
 	pub(crate) fn video_planes_at(
 		&mut self,
 		frame: &crate::VideoFrame,
@@ -2612,6 +2615,7 @@ impl<'runtime> Ui<'runtime> {
 	/// compose image; `clip` bounds rasterization and is intersected with
 	/// `dst`. Records carry an optional per-instance `0xRRGGBBAA` color that
 	/// falls back to `color`. Donor: `oa::Ui::rectOutlines`.
+	#[cfg(feature = "vision")]
 	pub fn rect_outlines(
 		&mut self,
 		detections: &crate::vision::DetectionBuffer,

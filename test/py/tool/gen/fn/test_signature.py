@@ -224,6 +224,10 @@ class SignatureModelTests(unittest.TestCase):
 			signatures = oa_signature.domain_signatures(domain, [schema])
 			rust, stub, methods = oa_python.generate_python_domain(domain, signatures, "0" * 64, "test")
 			for signature in signatures:
+				if signature["visibility"] != "pub":
+					self.assertNotIn(f"fn {domain}_{signature['name']}(", rust)
+					self.assertNotIn(f"def {domain}_{signature['name']}(", stub)
+					continue
 				self.assertIn(f"fn {domain}_{signature['name']}(", rust)
 				self.assertIn(f"def {domain}_{signature['name']}(", stub)
 				first = signature["parameters"][0][1] if signature["parameters"] else ""

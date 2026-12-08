@@ -1,8 +1,8 @@
-# OA v0.21.0 — Experimental Rust and Python preview
+# OA v0.22.0 — Experimental Rust and Python preview
 
-OA adds composable image and audio augmentation in Rust and Python.
+OA adds per-module Cargo feature gating for lightweight headless and cross-platform builds and updates package metadata and documentation links to `realm.ws`.
 
-- Compose deterministic preprocessing and training-only random transforms in ordered pipelines.
-- Apply image resize, rescale and batched spatial transforms, with paired boxes and masks where needed.
-- Apply audio normalization, gain, clipping and SNR noise through the same pipeline design.
-- Keep image and audio samples on the GPU between operations. Random transform parameters are sampled on the host. Bounding-box geometry is also computed on the host.
+- Add per-module Cargo features (`ml`, `audio`, `audio-io`, `crypto`, `image`, `data`, `net`, `anim`, `window`, `render`, `video`, `media`, `vision`, `ui`, `plot`, `viewer`, plus `full`) while keeping the default feature set (`full`, `bundled-sdl`, `pipewire`) unchanged.
+- Skip Slang shader compilation in `build.rs` for disabled feature domains and drop optional host dependencies (SDL3, CPAL, PipeWire, Symphonia, image/WebP codecs, ML-DSA, socket2, rustybuzz) when their domains are not enabled.
+- Add schema-owned tiled GPU linear convolution (`oa::audio::convolve`) supporting mono-broadcast and channel-matched impulse responses.
+- Update crates.io, PyPI, rustdoc, and README links and clickable images to `https://realm.ws/` and `https://dev.realm.ws/oa/`.

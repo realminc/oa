@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.22.0
+
+- Add per-module Cargo feature flags (`ml`, `audio`, `audio-io`, `crypto`,
+  `image`, `data`, `net`, `anim`, `window`, `render`, `video`, `media`,
+  `vision`, `ui`, `plot`, `viewer`, plus `full`) while preserving the existing
+  default feature set (`full`, `bundled-sdl`, `pipewire`). Consumers can now
+  build minimal headless runtimes (for example `ml`, `audio`, `image`, with or
+  without `crypto`) without pulling in SDL3, PipeWire, CPAL, video, or
+  windowing dependencies, and `build.rs` skips compiling Slang shaders for
+  disabled domains.
+- Add schema-owned tiled GPU linear convolution (`oa::audio::convolve`) supporting mono-broadcast and channel-matched impulse responses.
+- Gate `RuntimeRequirements::video_decode` / `video_encode` behind the `video`
+  feature through the operation schema generator (`tool/gen/fn/oafn/wire.py`).
+- Update crates.io, PyPI, rustdoc, and README package metadata, website links,
+  and clickable README images to `https://realm.ws/` and
+  `https://dev.realm.ws/oa/`.
+
+## 0.21.1
+
+- Add exact reverse-mode Slang backward kernels and `GradientTape` autograd for
+  `audio::stft_complex` and `audio::istft` (supporting center-padded and
+  unpadded Hann/Hamming/Blackman/Rectangular windows and captured-replay
+  training).
+- Fix automatic captured training when resuming from `initial_step > 0` so
+  `Training::step_scalars` preserves the local eager warm-up step before
+  capturing inside a stable resource frame.
+- Add per-step named scalars to the training lifecycle and partial weight
+  loading for cross-stage checkpoint warm-starts.
+- Decode Opus in Ogg through `symphonia-opus` with gapless trim handling, and
+  add the audio denoise substrate.
+
 ## 0.21.0
 
 - Compose deterministic preprocessing and training-only random transforms in ordered pipelines.
