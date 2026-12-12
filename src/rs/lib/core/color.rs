@@ -71,33 +71,43 @@ impl Color {
 	pub const fn accent() -> Self {
 		Self::new(0.388, 0.400, 0.945, 1.0)
 	}
+
 	pub const fn accent_hover() -> Self {
 		Self::new(0.506, 0.549, 0.973, 1.0)
 	}
+
 	pub const fn success() -> Self {
 		Self::new(0.188, 0.820, 0.345, 1.0)
 	}
+
 	pub const fn warning() -> Self {
 		Self::new(0.961, 0.620, 0.043, 1.0)
 	}
+
 	pub const fn error() -> Self {
 		Self::new(1.000, 0.271, 0.227, 1.0)
 	}
+
 	pub const fn orange() -> Self {
 		Self::new(1.000, 0.420, 0.208, 1.0)
 	}
+
 	pub const fn purple() -> Self {
 		Self::new(0.659, 0.333, 0.969, 1.0)
 	}
+
 	pub const fn cyan() -> Self {
 		Self::new(0.133, 0.827, 0.933, 1.0)
 	}
+
 	pub const fn pink() -> Self {
 		Self::new(0.925, 0.282, 0.600, 1.0)
 	}
+
 	pub const fn yellow() -> Self {
 		Self::warning()
 	}
+
 	pub const fn text_primary() -> Self {
 		Self::new(0.961, 0.961, 0.961, 1.0)
 	}
@@ -127,12 +137,14 @@ impl Mul<f32> for Color {
 		Self::new(self.r * rhs, self.g * rhs, self.b * rhs, self.a * rhs)
 	}
 }
+
 impl Mul<Color> for f32 {
 	type Output = Color;
 	fn mul(self, rhs: Color) -> Color {
 		rhs * self
 	}
 }
+
 impl Div<f32> for Color {
 	type Output = Self;
 	fn div(self, rhs: f32) -> Self {
@@ -147,6 +159,7 @@ macro_rules! assign_op {
 		}
 	};
 }
+
 assign_op!(AddAssign, add_assign, +, Color);
 assign_op!(SubAssign, sub_assign, -, Color);
 assign_op!(MulAssign, mul_assign, *, Color);

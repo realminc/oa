@@ -120,6 +120,13 @@ impl UiStyle {
 	pub fn viewer_dark() -> Self {
 		super::style_gen::ui_style_viewer_dark()
 	}
+
+	/// Realm editor scene palette — the `editor_dark` derived preset, the
+	/// VS Code Dark Modern theme the editor application applies to its
+	/// docking panels.
+	pub fn editor_dark() -> Self {
+		super::style_gen::ui_style_editor_dark()
+	}
 }
 
 // ── Layout primitives ─────────────────────────────────────────────────────────
@@ -280,6 +287,7 @@ impl UiTreeRowConfig {
 			open: false,
 			selected: false,
 			enabled: true,
+			icon: UiIcon::None,
 		}
 	}
 }
@@ -999,7 +1007,9 @@ impl Default for UiPlotConfig {
 /// Donor: `oa::UiIcon`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UiIcon {
+	/// No icon; used by widgets where the leading icon is optional.
 	#[default]
+	None,
 	Previous,
 	Next,
 	Play,
@@ -1014,6 +1024,20 @@ pub enum UiIcon {
 	Volume,
 	Muted,
 	Settings,
+	/// Wireframe-triangle node kind.
+	Mesh,
+	/// Hierarchy/group node kind.
+	Group,
+	/// Plain transform/null node kind.
+	Node,
+	/// Camera node kind.
+	Camera,
+	/// Light node kind.
+	Light,
+	/// Visibility-on eye toggle.
+	Eye,
+	/// Visibility-off eye toggle.
+	EyeOff,
 }
 
 /// Display style for an icon button.

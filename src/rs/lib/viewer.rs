@@ -28,8 +28,10 @@
 mod audio_mode;
 mod audio_view;
 mod decoration;
+mod environment;
 mod image_mode;
 mod live_mode;
+mod model_mode;
 mod overlay;
 mod timeline;
 mod training_source;
@@ -101,6 +103,22 @@ impl<'src> Viewer<'src> {
 	/// Open `path` in a new window, creating a presentation-capable runtime.
 	pub fn preview(path: &str) -> Result<()> {
 		Self::preview_with_config(path, ViewerConfig::default())
+	}
+
+	/// Save a fixed-camera base-color screenshot of a static GLB without opening a window.
+	///
+	/// # Errors
+	///
+	/// Returns an error for an invalid asset or extent, rendering failure, or
+	/// an unsupported output path or image encoding failure.
+	pub fn save_model_screenshot(
+		path: impl AsRef<std::path::Path>,
+		output: impl AsRef<std::path::Path>,
+		width: u32,
+		height: u32,
+	) -> Result<()> {
+		let runtime = Runtime::current()?;
+		model_mode::screenshot(&runtime, path.as_ref(), output.as_ref(), width, height)
 	}
 
 	pub fn preview_with_config(path: &str, config: ViewerConfig) -> Result<()> {
@@ -262,9 +280,6 @@ impl<'src> Viewer<'src> {
 		window: SdlWindow,
 		borrowed_texture: Option<&Texture>,
 	) -> Result<()> {
-		if self.config.show_help {
-			runtime.log(crate::LogLevel::Info, crate::LogComponent::UI, "Viewer: wheel/drag pan, Ctrl+wheel or right-drag zoom, +/- zoom, 0 fit, 9 actual size, 1–5 channels, B background, G grid, Ctrl+O open file, F11 fullscreen, Space play/pause, arrows seek, W/S/M audio views, Q/Esc close")?;
-		}
 		// Resolve initial drawable extent.
 		let [w, h] = window.drawable_extent();
 		if w == 0 || h == 0 {
@@ -292,7 +307,21 @@ impl<'src> Viewer<'src> {
 		let mut ui = Ui::init_with_style(runtime, w, h, style)?;
 
 		// Open the media source.
-		let mut media = MediaState::open(runtime, &self.config, borrowed_texture)?;
+		let initial_scale = window_pixel_scale(&window.window);
+		let mut media = MediaState::open(
+			runtime,
+			&self.config,
+			borrowed_texture,
+			model_mode::content_rect(w, h, (initial_scale.0 + initial_scale.1) * 0.5),
+		)?;
+		if self.config.show_help {
+			let help = if matches!(media, MediaState::Model(_)) {
+				"Viewer: left-drag orbit, middle-drag or Shift+left-drag pan, wheel or horizontal right-drag dolly, 0 frame all, F frame selection, Shift+0 reset, H visibility, B canvas, G grid, 4 wireframe, 5 shaded, 6 textured, 7 rendered (again toggles post FX, also P), camera presets in the window menu, Ctrl+O open, F11 fullscreen, Q/Esc close"
+			} else {
+				"Viewer: wheel/drag pan, Ctrl+wheel or right-drag zoom, +/- zoom, 0 fit, 9 actual size, 1–5 channels, B background, G grid, Ctrl+O open file, F11 fullscreen, Space play/pause, arrows seek, W/S/M audio views, Q/Esc close"
+			};
+			runtime.log(crate::LogLevel::Info, crate::LogComponent::UI, help)?;
+		}
 
 		// Navigation — fitted to content.
 		let mut nav = Navigation::new();
@@ -327,7 +356,8 @@ impl<'src> Viewer<'src> {
 			let mut ime_active = false;
 			let mut controls_idle_ms = 0.0_f32;
 			let mut last_instant = Instant::now();
-			let (mut sx, mut sy) = window_pixel_scale(&window.window);
+			let (mut sx, mut sy) = initial_scale;
+			let mut minimized = false;
 
 			while running {
 				let now = Instant::now();
@@ -342,12 +372,39 @@ impl<'src> Viewer<'src> {
 							running = false;
 						}
 						sdl3::event::Event::Window {
+							win_event: sdl3::event::WindowEvent::Minimized,
+							..
+						} => minimized = true,
+						sdl3::event::Event::Window {
+							win_event: sdl3::event::WindowEvent::Restored | sdl3::event::WindowEvent::Shown,
+							..
+						} => {
+							minimized = false;
+							(sx, sy) = window_pixel_scale(&window.window);
+						}
+						sdl3::event::Event::DropFile {
+							filename,
+							window_id,
+							..
+						} if *window_id == window.window.id() && self.live_source.is_none() => {
+							let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
+							let viewport = model_mode::content_rect(cw, ch, (sx + sy) * 0.5);
+							self.open_media_path(
+								runtime,
+								&mut media,
+								&mut nav,
+								&mut timeline_state,
+								std::path::Path::new(filename),
+								viewport,
+							)?;
+							continue;
+						}
+						sdl3::event::Event::Window {
 							win_event: sdl3::event::WindowEvent::PixelSizeChanged(pw, ph),
 							..
 						} => {
-							let pw = *pw as u32;
-							let ph = *ph as u32;
-							if pw > 0 && ph > 0 {
+							if *pw > 0 && *ph > 0 {
+								let (pw, ph) = (*pw as u32, *ph as u32);
 								presenter.notify_pixel_size_changed(pw, ph);
 								ui.resize(pw, ph)?;
 								nav.set_viewport_size(pw as f32, ph as f32)?;
@@ -379,8 +436,20 @@ impl<'src> Viewer<'src> {
 					}
 					if let Some(ui_ev) = convert_sdl_event(&sdl_ev, sx, sy) {
 						controls_idle_ms = 0.0;
+						let editing_model_path = matches!(media, MediaState::Model(_)) && ui.wants_text_input();
+						if editing_model_path
+							&& ui_ev.kind == InputEventKind::KeyDown
+							&& ui_ev.ctrl()
+							&& ui_ev.key == Key::V
+							&& let MediaState::Model(model) = &mut media
+							&& let Ok(path) = window.window.subsystem().clipboard().clipboard_text()
+						{
+							model.paste_environment_path(&path);
+							continue;
+						}
 						// Quit shortcut.
 						if ui_ev.kind == InputEventKind::KeyDown
+							&& !editing_model_path
 							&& (ui_ev.key == self.config.key_quit || ui_ev.key == self.config.key_quit_q)
 						{
 							running = false;
@@ -414,7 +483,8 @@ impl<'src> Viewer<'src> {
 							continue;
 						}
 
-						if ui_ev.kind == InputEventKind::KeyDown && !ui_ev.key_repeat {
+						if ui_ev.kind == InputEventKind::KeyDown && !ui_ev.key_repeat && !ui.wants_text_input()
+						{
 							if matches!(media, MediaState::Audio { .. }) {
 								match ui_ev.key {
 									Key::W => self.config.audio_view = ViewerAudioView::Waveform,
@@ -481,11 +551,15 @@ impl<'src> Viewer<'src> {
 									.canvas_controls_rect(cw, ch, (sx + sy) * 0.5)
 									.is_some_and(|rect| rect.contains(ui_ev.mouse_x, ui_ev.mouse_y))
 							});
-						let nav_consumed = !chrome_pointer && !source_controls && nav.handle_event(&ui_ev);
-
-						// Image view shortcuts.
-						if !nav_consumed {
-							media.handle_event(&ui_ev, &self.config)?;
+						if let MediaState::Model(model) = &mut media {
+							if ui_ev.kind != InputEventKind::KeyDown || !editing_model_path {
+								model.handle_event(&ui_ev, !chrome_pointer && !source_controls)?;
+							}
+						} else {
+							let nav_consumed = !chrome_pointer && !source_controls && nav.handle_event(&ui_ev);
+							if !nav_consumed {
+								media.handle_event(&ui_ev, &self.config)?;
+							}
 						}
 
 						// Route to UI widgets.
@@ -499,7 +573,16 @@ impl<'src> Viewer<'src> {
 					match result {
 						Ok(paths) => {
 							if let Some(path) = paths.into_iter().next() {
-								self.open_media_path(runtime, &mut media, &mut nav, &mut timeline_state, &path)?;
+								let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
+								let viewport = model_mode::content_rect(cw, ch, (sx + sy) * 0.5);
+								self.open_media_path(
+									runtime,
+									&mut media,
+									&mut nav,
+									&mut timeline_state,
+									&path,
+									viewport,
+								)?;
 							}
 						}
 						Err(sdl3::dialog::DialogError::Canceled) => {}
@@ -511,6 +594,14 @@ impl<'src> Viewer<'src> {
 							)?;
 						}
 					}
+				}
+
+				if minimized && matches!(media, MediaState::Model(_)) {
+					if !running {
+						break;
+					}
+					std::thread::sleep(std::time::Duration::from_millis(16));
+					continue;
 				}
 
 				// Recreate the swapchain after a resize.
@@ -642,19 +733,20 @@ impl<'src> Viewer<'src> {
 	/// Replace the open media with the file at `path`, keeping the window,
 	/// runtime, and presenter alive. A failed open keeps the current media and
 	/// is logged rather than propagated.
-	fn open_media_path(
+	fn open_media_path<'runtime>(
 		&mut self,
-		runtime: &Runtime,
-		media: &mut MediaState,
+		runtime: &'runtime Runtime,
+		media: &mut MediaState<'runtime>,
 		nav: &mut Navigation,
 		timeline_state: &mut timeline::TransportState,
 		path: &std::path::Path,
+		model_viewport: PixelRect,
 	) -> Result<()> {
 		let config = ViewerConfig {
 			path: path.to_string_lossy().into_owned(),
 			..self.config.clone()
 		};
-		let new_media = match MediaState::open(runtime, &config, None) {
+		let mut new_media = match MediaState::open(runtime, &config, None, model_viewport) {
 			Ok(media) => media,
 			Err(error) => {
 				runtime.log(
@@ -665,6 +757,9 @@ impl<'src> Viewer<'src> {
 				return Ok(());
 			}
 		};
+		if let (MediaState::Model(previous), MediaState::Model(next)) = (&*media, &mut new_media) {
+			next.inherit_preview(previous);
+		}
 		let mut previous = std::mem::replace(media, new_media);
 		previous.close()?;
 		self.config = config;
@@ -707,7 +802,7 @@ impl OpenFileRequest {
 		const FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
 			sdl3::dialog::DialogFileFilter {
 				name: "Media",
-				pattern: "png;jpg;jpeg;bmp;tga;gif;webp;mp4;mkv;webm;avi;mov;mpg;mpeg;mp3;wav;flac;ogg;opus;m4a",
+				pattern: "glb;gltf;png;jpg;jpeg;bmp;tga;gif;webp;mp4;mkv;webm;avi;mov;mpg;mpeg;mp3;wav;flac;ogg;opus;m4a",
 			},
 			sdl3::dialog::DialogFileFilter {
 				name: "All files",
@@ -765,7 +860,7 @@ fn render_frame(
 			ui,
 			full_rect,
 			destination,
-			nav,
+			nav.zoom(),
 			content_scale,
 			media.has_visual_content(),
 			config,
@@ -780,6 +875,14 @@ fn render_frame(
 		} => {
 			let tex_ref: Option<&Texture> = texture.as_ref().as_ref();
 			image_mode::render(ui, tex_ref, nav, channel_mode, full_rect, config)?;
+		}
+		MediaState::Model(model) => {
+			model.render(
+				ui,
+				model_mode::content_rect(w, h, content_scale),
+				content_scale,
+				config,
+			)?;
 		}
 		MediaState::Video { player } => {
 			video_mode::render(ui, player.as_mut().as_mut(), nav)?;
@@ -815,7 +918,9 @@ fn render_frame(
 		let title_top = bar.y - (34.0 * ui.content_scale()).round().max(1.0) as i32;
 		hud_inset = (full_rect.h as i32 - title_top).max(0) as f32;
 	}
-	overlay::draw_hud(ui, full_rect, nav, media.mode_name(), hud_inset, config)?;
+	if !matches!(media, MediaState::Model(_)) {
+		overlay::draw_hud(ui, full_rect, nav, media.mode_name(), hud_inset, config)?;
+	}
 
 	Ok(())
 }
@@ -823,11 +928,12 @@ fn render_frame(
 // ── Media state ───────────────────────────────────────────────────────────────
 
 #[allow(dead_code)]
-pub(crate) enum MediaState {
+enum MediaState<'runtime> {
 	Image {
 		texture: Box<Option<Texture>>,
 		channel_mode: image_mode::ChannelMode,
 	},
+	Model(Box<model_mode::ModelMode<'runtime>>),
 	Video {
 		player: Box<Option<crate::MediaPlayer>>,
 	},
@@ -843,8 +949,13 @@ pub(crate) enum MediaState {
 	Empty,
 }
 
-impl MediaState {
-	fn open(runtime: &Runtime, config: &ViewerConfig, borrowed: Option<&Texture>) -> Result<Self> {
+impl<'runtime> MediaState<'runtime> {
+	fn open(
+		runtime: &'runtime Runtime,
+		config: &ViewerConfig,
+		borrowed: Option<&Texture>,
+		model_viewport: PixelRect,
+	) -> Result<Self> {
 		match config.mode {
 			ViewerMode::Image => {
 				let texture = if let Some(t) = borrowed {
@@ -887,6 +998,14 @@ impl MediaState {
 				channel_mode: image_mode::ChannelMode::Rgb,
 			}),
 			ViewerMode::Workspace => Ok(Self::Workspace),
+			ViewerMode::Auto if model_mode::is_glb(std::path::Path::new(&config.path)) => {
+				Ok(Self::Model(Box::new(model_mode::ModelMode::open(
+					runtime,
+					std::path::Path::new(&config.path),
+					model_viewport,
+					crate::input::CameraNavigationConfig::preset(config.camera_preset),
+				)?)))
+			}
 			ViewerMode::Auto => {
 				// Try image → video → audio in donor order.
 				if let Ok(texture) = image_mode::load_texture(runtime, &config.path) {
@@ -937,6 +1056,7 @@ impl MediaState {
 	fn mode_name(&self) -> &'static str {
 		match self {
 			Self::Image { .. } => "Image",
+			Self::Model(_) => "Model",
 			Self::Video { .. } => "Video",
 			Self::Audio { .. } => "Audio",
 			Self::Live { .. } => "Live",
@@ -1017,6 +1137,7 @@ impl MediaState {
 
 	fn close(&mut self) -> Result<()> {
 		match self {
+			Self::Model(model) => model.close(),
 			Self::Video { player } => player
 				.as_mut()
 				.as_mut()

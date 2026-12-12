@@ -12,7 +12,9 @@ import sys
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from python_env import ROOT, cargo_env
+
 BIN_ROOT = ROOT / "bin"
 
 
@@ -82,6 +84,7 @@ def cargo_test_executables(
 		command,
 		cwd=ROOT,
 		check=True,
+		env=cargo_env(),
 		stdout=subprocess.PIPE,
 		text=True,
 	)

@@ -97,25 +97,35 @@ impl TimestampPair {
 		self.inner.device.same_as(device)
 	}
 
+	/// Read a completed pair's duration, waiting for query availability.
+	///
+	/// Callers must first establish that the submission writing both queries has
+	/// completed on the device timeline; `WAIT_BIT` resolves the Vulkan driver
+	/// window where a timeline semaphore signals slightly before query-pool
+	/// availability becomes visible to the host.
 	pub(in crate::runtime) fn duration(&self) -> Result<Duration> {
 		self.duration_until(self)
 	}
 
-	/// Span from this submission's start through the last chunk's end.
+	/// Read a completed pair's duration without waiting. Returns `Ok(None)` when
+	/// Vulkan still reports `VK_NOT_READY`.
+	pub(in crate::runtime) fn try_duration(&self) -> Result<Option<Duration>> {
+		self.try_duration_until(self)
+	}
+
+	/// Span from this submission's start through the last chunk's end, waiting
+	/// for query availability after submission completion.
 	pub(in crate::runtime) fn duration_until(&self, last: &Self) -> Result<Duration> {
-		if !self.inner.device.same_as(&last.inner.device)
-			|| self.inner.valid_bits != last.inner.valid_bits
-			|| self.inner.period_ns != last.inner.period_ns
-		{
-			return Err(Error::invalid_argument(
-				"timestamp span belongs to different clock domains",
-			));
-		}
-		let start = self.read_ticks()?;
+		self.check_same_domain(last)?;
+		let start = self
+			.read_ticks(true)?
+			.ok_or_else(|| Error::not_ready("device timestamp results are not ready"))?;
 		let end = if Arc::ptr_eq(&self.inner, &last.inner) {
 			start
 		} else {
-			last.read_ticks()?
+			last
+				.read_ticks(true)?
+				.ok_or_else(|| Error::not_ready("device timestamp results are not ready"))?
 		};
 		duration_from_ticks(
 			start[START_QUERY as usize],
@@ -125,11 +135,52 @@ impl TimestampPair {
 		)
 	}
 
-	fn read_ticks(&self) -> Result<[u64; QUERY_COUNT as usize]> {
+	/// Non-waiting span from this submission's start through the last chunk's end.
+	pub(in crate::runtime) fn try_duration_until(&self, last: &Self) -> Result<Option<Duration>> {
+		self.check_same_domain(last)?;
+		let Some(start) = self.read_ticks(false)? else {
+			return Ok(None);
+		};
+		let end = if Arc::ptr_eq(&self.inner, &last.inner) {
+			start
+		} else {
+			let Some(end) = last.read_ticks(false)? else {
+				return Ok(None);
+			};
+			end
+		};
+		duration_from_ticks(
+			start[START_QUERY as usize],
+			end[END_QUERY as usize],
+			self.inner.valid_bits,
+			self.inner.period_ns,
+		)
+		.map(Some)
+	}
+
+	fn check_same_domain(&self, last: &Self) -> Result<()> {
+		if !self.inner.device.same_as(&last.inner.device)
+			|| self.inner.valid_bits != last.inner.valid_bits
+			|| self.inner.period_ns != last.inner.period_ns
+		{
+			return Err(Error::invalid_argument(
+				"timestamp span belongs to different clock domains",
+			));
+		}
+		Ok(())
+	}
+
+	fn read_ticks(&self, wait: bool) -> Result<Option<[u64; QUERY_COUNT as usize]>> {
 		let mut results = [0_u64; QUERY_COUNT as usize];
+		let flags = if wait {
+			vk::QueryResultFlagBits::_64_BIT | vk::QueryResultFlagBits::WAIT_BIT
+		} else {
+			vk::QueryResultFlagBits::_64_BIT
+		};
 		// SAFETY: the result slice has one aligned u64 per query. The pool remains
-		// live through `self`; callers establish completion before this non-waiting
-		// read, and no query is ever reset or reused.
+		// live through `self`. Waiting callers first establish submission completion
+		// so both timestamp queries were submitted and `WAIT_BIT` cannot deadlock;
+		// non-waiting callers omit `WAIT_BIT` and observe `Ok(None)` on `NOT_READY`.
 		match unsafe {
 			self.inner.device.get_query_pool_results(
 				self.inner.pool,
@@ -140,11 +191,11 @@ impl TimestampPair {
 					results.len() * std::mem::size_of::<u64>(),
 				),
 				std::mem::size_of::<u64>() as vk::DeviceSize,
-				vk::QueryResultFlagBits::_64_BIT,
+				flags,
 			)
 		} {
-			Ok(vk::Result::SUCCESS) => Ok(results),
-			Ok(vk::Result::NOT_READY) => Err(Error::not_ready("device timestamp results are not ready")),
+			Ok(vk::Result::SUCCESS) => Ok(Some(results)),
+			Ok(vk::Result::NOT_READY) => Ok(None),
 			result => Err(Error::backend_dispatch_failure(
 				"Vulkan",
 				"timestamp readback",

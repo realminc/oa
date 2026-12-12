@@ -15,6 +15,8 @@ use super::{
 };
 pub use crate::ml::types::TrainingConfig;
 
+#[path = "distributed_fit.rs"]
+mod distributed_fit;
 #[path = "fit.rs"]
 mod fit;
 pub use fit::{EvaluationReport, TrainingEpoch, TrainingFitOptions, TrainingHistory};

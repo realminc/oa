@@ -237,10 +237,17 @@ pub struct SurfaceMaterial {
 	/// Alpha cutoff threshold for `AlphaMode::AlphaTest`. Default `0.5`.
 	pub alpha_cutoff: f32,
 
+	// ── Shading model ─────────────────────────────────────────────────────────
+	/// Bypass lighting entirely: output is `base + emission`. Default `false`.
+	pub unlit: bool,
+
 	// ── UV transform (shared across all maps) ─────────────────────────────────
 	/// UV scale applied before sampling all maps. Default `[1, 1]`.
 	pub uv_scale: [f32; 2],
-	/// UV offset applied after scaling. Default `[0, 0]`.
+	/// UV rotation in radians applied after scaling and before the offset.
+	/// Default `0.0`.
+	pub uv_rotation: f32,
+	/// UV offset applied after scaling and rotation. Default `[0, 0]`.
 	pub uv_offset: [f32; 2],
 }
 
@@ -276,7 +283,9 @@ impl Default for SurfaceMaterial {
 			opacity_texture: None,
 			alpha_mode: AlphaMode::Opaque,
 			alpha_cutoff: 0.5,
+			unlit: false,
 			uv_scale: [1.0, 1.0],
+			uv_rotation: 0.0,
 			uv_offset: [0.0, 0.0],
 		}
 	}
@@ -324,6 +333,7 @@ impl SurfaceMaterial {
 			|| !in_unit(self.opacity)
 			|| !in_unit(self.alpha_cutoff)
 			|| !finite2(self.uv_scale)
+			|| !self.uv_rotation.is_finite()
 			|| !finite2(self.uv_offset)
 		{
 			return Err(Error::invalid_argument(

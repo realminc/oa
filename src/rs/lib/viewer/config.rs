@@ -1,13 +1,13 @@
 //! Viewer configuration types. Donor: `ViewerConfig`, `ViewerMode`, etc.
 
-use crate::input::{Key, MotionSpeed};
+use crate::input::{CameraPreset, Key, MotionSpeed};
 use crate::ui::types::UiStyle;
 pub use crate::viewer::types::ViewerConfig;
 
 /// Media source mode for the Viewer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewerMode {
-	/// Probe path as image → video → audio.
+	/// Open GLB models by extension, or probe image → video → audio.
 	#[default]
 	Auto,
 	Image,
@@ -77,6 +77,7 @@ impl Default for ViewerConfig {
 			key_zoom_100: Key::Num9,
 			key_canvas_background: Key::B,
 			key_canvas_grid: Key::G,
+			camera_preset: CameraPreset::Oa,
 		}
 	}
 }

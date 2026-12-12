@@ -365,7 +365,7 @@ pub(crate) fn texture_from_matrix(data: Matrix, width: usize, height: usize) -> 
 		.map_err(|_| Error::out_of_range("texture height exceeds Vulkan limits"))?;
 	let native = data
 		.runtime()
-		.upload_native_rgba_image(data.storage(), w32, h32)?;
+		.upload_native_rgba_image(data.storage(), w32, h32, false)?;
 	let semantic = Rc::new(TextureSemantic::new()?);
 	// Keep value metadata on the Texture itself. Like Matrix constructors,
 	// construction does not add an unused external value to the eager graph.

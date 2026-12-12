@@ -30,6 +30,7 @@ use std::cell::{Cell, RefCell};
 use sdl3::event::Event as SdlEvent;
 
 mod actions;
+pub mod camera_navigation;
 pub mod navigation;
 pub mod sdl_events;
 #[path = "input/type.gen.rs"]
@@ -38,6 +39,7 @@ mod type_gen;
 pub mod types;
 
 pub use actions::{InputContext, InputSystem, KeyAction, KeyBinding};
+pub use camera_navigation::{CameraDollyAxis, CameraGesture, CameraNavigationConfig, CameraPreset};
 pub use navigation::{Navigation, NavigationConfig};
 pub use types::{
 	GAMEPAD_AXIS_LEFT_TRIGGER, GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y, GAMEPAD_AXIS_RIGHT_TRIGGER,

@@ -195,7 +195,7 @@ impl Event {
 
 	/// Return the complete device duration without waiting.
 	///
-	/// Returns `Ok(None)` while this event is incomplete.
+	/// Returns `Ok(None)` while this event or its timestamp results are not yet ready.
 	///
 	/// # Errors
 	///
@@ -210,10 +210,10 @@ impl Event {
 		if !self.is_complete()? {
 			return Ok(None);
 		}
-		Ok(Some(self.timing_start.as_ref().map_or_else(
-			|| timing.duration(),
-			|start| start.duration_until(timing),
-		)?))
+		self.timing_start.as_ref().map_or_else(
+			|| timing.try_duration(),
+			|start| start.try_duration_until(timing),
+		)
 	}
 
 	/// Wait for this event and return its complete device duration.

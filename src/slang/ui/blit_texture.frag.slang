@@ -17,7 +17,7 @@
 //   offset  8 : int2  dst_origin
 //   offset 16 : uint2 dst_size
 //   offset 24 : uint  channel — 0 = RGBA; 1..4 select one channel to RGB
-//   offset 28 : uint  filter  — 0 = nearest, 1 = bilinear
+//   offset 28 : uint  flags — bit 0 selects bilinear, bit 1 marks premultiplied RGB
 
 struct PushConstants {
 	uint src_w;
@@ -27,7 +27,7 @@ struct PushConstants {
 	uint dst_w;
 	uint dst_h;
 	uint channel;
-	uint filter;
+	uint flags;
 };
 
 [[vk::push_constant]] PushConstants pc;
@@ -42,7 +42,7 @@ float4 main(float4 position : SV_Position) : SV_Target0 {
 	}
 
 	float2 uv;
-	if (pc.filter == 0u) {
+	if ((pc.flags & 1u) == 0u) {
 		uint sx = min(x * pc.src_w / pc.dst_w, pc.src_w - 1);
 		uint sy = min(y * pc.src_h / pc.dst_h, pc.src_h - 1);
 		uv = (float2(float(sx), float(sy)) + 0.5)
@@ -58,5 +58,5 @@ float4 main(float4 position : SV_Position) : SV_Target0 {
 			? src.r : pc.channel == 2u ? src.g : pc.channel == 3u ? src.b : src.a;
 		src = float4(selected, selected, selected, 1.0);
 	}
-	return float4(src.rgb * src.a, src.a);
+	return (pc.flags & 2u) != 0u ? src : float4(src.rgb * src.a, src.a);
 }

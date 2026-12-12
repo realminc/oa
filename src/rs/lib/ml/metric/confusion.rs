@@ -255,4 +255,16 @@ impl ConfusionCounts {
 	pub fn reset(&mut self) {
 		self.counts.fill(0);
 	}
+
+	pub(crate) fn from_table(classes: usize, counts: Vec<u64>) -> Result<Self> {
+		let expected = classes
+			.checked_mul(classes)
+			.ok_or_else(|| Error::out_of_range("confusion table size overflows usize"))?;
+		if counts.len() != expected {
+			return Err(Error::invalid_argument(
+				"confusion table length does not match classes * classes",
+			));
+		}
+		Ok(Self { counts, classes })
+	}
 }

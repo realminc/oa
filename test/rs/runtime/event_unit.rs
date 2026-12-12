@@ -25,3 +25,18 @@ fn timed_chunk_span_retains_first_query_and_final_completion() -> Result<()> {
 	assert_eq!(last.device_duration()?, duration);
 	Ok(())
 }
+
+#[test]
+#[ignore = "requires a timestamp-capable Vulkan compute device"]
+fn rapid_timed_replays_do_not_fail_with_not_ready_after_wait() -> Result<()> {
+	let runtime = Runtime::new()?;
+	Runtime::set_default(runtime.clone());
+	let zero = matrix::full([16, 16], 0.0)?;
+	let (plan, _output) = runtime.capture(|| matrix::matmul(&zero, &zero))?;
+	for _ in 0..256 {
+		let event = runtime.submit_timed(&plan)?;
+		let duration = event.device_duration()?;
+		assert_eq!(event.try_device_duration()?, Some(duration));
+	}
+	Ok(())
+}

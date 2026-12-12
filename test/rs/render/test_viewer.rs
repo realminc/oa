@@ -111,3 +111,21 @@ fn viewer_previews_embedded_movie_and_closes() -> Result<(), Box<dyn std::error:
 		..Default::default()
 	})
 }
+
+#[test]
+#[ignore = "requires Vulkan presentation and a live SDL display"]
+fn viewer_previews_glb_and_closes() -> Result<(), Box<dyn std::error::Error>> {
+	let path = std::env::var("OA_TEST_GLB_PATH").unwrap_or_else(|_| {
+		concat!(
+			env!("CARGO_MANIFEST_DIR"),
+			"/test/fixtures/render/static-inspection.glb"
+		)
+		.to_owned()
+	});
+	preview_until_quit(ViewerConfig {
+		path,
+		width: 820,
+		height: 600,
+		..Default::default()
+	})
+}

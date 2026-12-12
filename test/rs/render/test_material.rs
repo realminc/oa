@@ -175,7 +175,9 @@ fn surface_validate_accepts_fully_populated_material() {
 		opacity_texture: Some(TextureHandle(6)),
 		alpha_mode: AlphaMode::Blend,
 		alpha_cutoff: 0.5,
+		unlit: false,
 		uv_scale: [2.0, 2.0],
+		uv_rotation: 0.25,
 		uv_offset: [0.1, 0.1],
 	};
 	assert!(m.validate().is_ok());

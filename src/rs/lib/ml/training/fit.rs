@@ -103,10 +103,10 @@ impl TrainingFitOptions<'_, '_> {
 	}
 }
 
-struct ManagedStep {
-	loss: Matrix,
-	correct: Option<Matrix>,
-	prediction: Option<Matrix>,
+pub(super) struct ManagedStep {
+	pub(super) loss: Matrix,
+	pub(super) correct: Option<Matrix>,
+	pub(super) prediction: Option<Matrix>,
 }
 
 impl Training<'_, '_> {
@@ -766,7 +766,7 @@ impl Training<'_, '_> {
 	}
 }
 
-fn checkpoint_optimizer<'a>(
+pub(super) fn checkpoint_optimizer<'a>(
 	optimizer: &'a mut TrainingOptimizer<'_>,
 ) -> Result<&'a mut dyn crate::ml::CheckpointOptimizer> {
 	match optimizer {
@@ -778,7 +778,7 @@ fn checkpoint_optimizer<'a>(
 	}
 }
 
-fn count_correct(counts: &[Matrix]) -> Result<u64> {
+pub(super) fn count_correct(counts: &[Matrix]) -> Result<u64> {
 	// Combine the device counts in bounded groups for host observation.
 	let mut total = 0;
 	for group in counts.chunks(128) {
@@ -788,7 +788,7 @@ fn count_correct(counts: &[Matrix]) -> Result<u64> {
 	Ok(total)
 }
 
-fn supervised_step(
+pub(super) fn supervised_step(
 	batch: &Batch,
 	forward: impl FnOnce(&Matrix) -> Result<Matrix>,
 	loss: impl FnOnce(&Matrix, &Matrix) -> Result<Matrix>,
@@ -817,7 +817,7 @@ fn supervised_step(
 	})
 }
 
-fn batch_samples(batch: &Batch) -> Result<u64> {
+pub(super) fn batch_samples(batch: &Batch) -> Result<u64> {
 	let count = batch.x.shape().first().copied().unwrap_or(0);
 	if count == 0 {
 		return Err(Error::invalid_argument(
@@ -834,7 +834,7 @@ fn batch_samples(batch: &Batch) -> Result<u64> {
 	Ok(count as u64)
 }
 
-fn validate_loss(batch: &Batch, loss: &Matrix) -> Result<()> {
+pub(super) fn validate_loss(batch: &Batch, loss: &Matrix) -> Result<()> {
 	if loss.dtype() != DType::F32 || !loss.shape().is_empty() {
 		return Err(Error::invalid_argument("batch loss must be an FP32 scalar"));
 	}
@@ -846,7 +846,7 @@ fn validate_loss(batch: &Batch, loss: &Matrix) -> Result<()> {
 	Ok(())
 }
 
-fn without_active_tape() -> Result<()> {
+pub(super) fn without_active_tape() -> Result<()> {
 	if recording_active() {
 		return Err(Error::failed_precondition(
 			"managed training and evaluation require no active GradientTape",

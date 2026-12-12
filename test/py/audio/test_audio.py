@@ -111,6 +111,50 @@ class AudioDspTest(unittest.TestCase):
 		result = oa.audio.normalize(loud, target_db=-3.0, mode="peak")
 		self.assertIsInstance(result, oa.Audio)
 
+	def test_convolve_matches_host_reference_and_rejects_mismatches(self) -> None:
+		x = oa.Audio.new_from_planar_f32(
+			[1.0, 2.0, 3.0, 4.0],
+			channels=1,
+			sample_rate=8000,
+			layout="mono",
+			runtime=self.runtime,
+		)
+		h = oa.Audio.new_from_planar_f32(
+			[0.5, -1.0, 0.25],
+			channels=1,
+			sample_rate=8000,
+			layout="mono",
+			runtime=self.runtime,
+		)
+		y = oa.audio.convolve(x, h)
+		self.assertEqual(y.channels, 1)
+		self.assertEqual(y.samples, 6)
+		self.assertEqual(y.sample_rate, 8000)
+		expected = [0.5, 0.0, -0.25, -0.5, -3.25, 1.0]
+		for actual, exp in zip(y.as_matrix().read_f32(), expected):
+			self.assertAlmostEqual(actual, exp, places=5)
+
+		stereo = oa.Audio.new_from_planar_f32(
+			[1.0, 2.0, 3.0, 4.0, -1.0, 0.0, 1.0, 2.0],
+			channels=2,
+			sample_rate=8000,
+			layout="stereo",
+			runtime=self.runtime,
+		)
+		stereo_out = oa.audio.convolve(stereo, h)
+		self.assertEqual(stereo_out.channels, 2)
+		self.assertEqual(stereo_out.samples, 6)
+
+		wrong_rate = oa.Audio.new_from_planar_f32(
+			[0.5, -1.0, 0.25],
+			channels=1,
+			sample_rate=16000,
+			layout="mono",
+			runtime=self.runtime,
+		)
+		with self.assertRaises(Exception):
+			oa.audio.convolve(x, wrong_rate)
+
 
 class AudioFeatureTest(unittest.TestCase):
 	@classmethod
@@ -222,9 +266,6 @@ class AudioCodecTest(unittest.TestCase):
 		self.assertTrue(encoded[:4] == b"RIFF")
 
 
-if __name__ == "__main__":
-	unittest.main()
-
 class StftComplexIstftTest(unittest.TestCase):
 	"""GPU complex STFT and inverse STFT round trip."""
 
@@ -269,6 +310,71 @@ class StftComplexIstftTest(unittest.TestCase):
 		bad = oa.Matrix.new_from_f32([1, 4, 8, 2], [0.0] * 64, runtime=self.runtime)
 		with self.assertRaises(Exception):
 			oa.audio.istft(bad, fft_size=16)
+
+	def test_istft_autograd_matches_finite_difference(self) -> None:
+		samples = [
+			0.5 * math.sin(2 * math.pi * i / 13.0) + 0.2 * math.cos(i * 0.31)
+			for i in range(64)
+		]
+		clip = oa.Audio.new_from_planar_f32(
+			samples, channels=1, sample_rate=16_000, layout="mono", runtime=self.runtime
+		)
+		spec = oa.audio.stft_complex(
+			clip, fft_size=16, hop_size=4, win_size=16, window="hann", center=True
+		)
+		mask_vals = [0.5 + 0.1 * ((i % 7) - 3) for i in range(spec.num_elements)]
+		target = oa.Matrix.new_from_f32(
+			[1, 64], [0.25 * math.sin(i * 0.23) for i in range(64)], runtime=self.runtime
+		)
+
+		def eval_loss(vals: list[float]) -> float:
+			mask_mat = oa.Matrix.new_from_f32(spec.shape, vals, runtime=self.runtime)
+			masked = oa.matrix.mul(spec, mask_mat)
+			rebuilt = oa.audio.istft(
+				masked,
+				fft_size=16,
+				hop_size=4,
+				win_size=16,
+				window="hann",
+				center=True,
+				sample_rate=16_000,
+			)
+			loss = oa.ml.loss.mse(rebuilt.as_matrix(), target)
+			return loss.read_f32()[0]
+
+		mask = oa.ml.Parameter(
+			"mask", oa.Matrix.new_from_f32(spec.shape, mask_vals, runtime=self.runtime)
+		)
+		with oa.ml.GradientTape() as tape:
+			tape.watch(mask)
+			masked = oa.matrix.mul(spec, mask.data())
+			rebuilt = oa.audio.istft(
+				masked,
+				fft_size=16,
+				hop_size=4,
+				win_size=16,
+				window="hann",
+				center=True,
+				sample_rate=16_000,
+			)
+			loss = oa.ml.loss.mse(rebuilt.as_matrix(), target)
+			tape.backward(loss)
+
+		grad_mat = mask.gradient()
+		self.assertIsNotNone(grad_mat)
+		self.assertEqual(grad_mat.shape, spec.shape)
+		grad = grad_mat.read_f32()
+
+		eps = 1e-3
+		check_indices = [4 * 18 + 2, 8 * 18 + 5, 12 * 18 + 8]
+		for idx in check_indices:
+			plus = list(mask_vals)
+			plus[idx] += eps
+			minus = list(mask_vals)
+			minus[idx] -= eps
+			fd = (eval_loss(plus) - eval_loss(minus)) / (2.0 * eps)
+			self.assertLess(abs(grad[idx] - fd), 2e-3)
+		self.assertTrue(any(abs(grad[idx]) > 1e-3 for idx in check_indices))
 
 
 class AudioAugmentationTest(unittest.TestCase):
@@ -428,3 +534,7 @@ class AudioAugmentationTest(unittest.TestCase):
 			oa.audio.stack([clip_a, clip_b])
 		with self.assertRaises(Exception):
 			oa.audio.length_mask(batch, [3])
+
+
+if __name__ == "__main__":
+	unittest.main()

@@ -21,6 +21,7 @@ PYTHON_ROUTES: dict[tuple[str, ...], str] = {
 	("gen", "donor"): "gen/fn/extract_donor_contracts.py",
 	("gen", "drift"): "gen/checkDrift.py",
 	("build",): "build/workflow.py",
+	("cargo",): "build/cargo.py",
 	("stage",): "build/stage.py",
 	("audit", "crate"): "build/audit_crate.py",
 	("profile", "bench"): "profiling/bench.py",
@@ -61,6 +62,7 @@ generation
 
 build
   build [--profile debug|release] [args]     build workflow
+  cargo <cargo args>                         cargo under the repo Python env
   stage [args]                               staging
   audit crate <crate-file> <version>         crate audit
 

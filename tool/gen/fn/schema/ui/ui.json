@@ -58,7 +58,7 @@
       "stable_id": 679, "name": "blit_texture", "fusion_class": "opaque", "kernel_id": "UiBlitTexture",
       "source": "src/slang/ui/blit_texture.frag.slang",
       "stage": "fragment",
-      "push_fields": [["src_w", "uint32"],["src_h", "uint32"],["dst_x", "int32"],["dst_y", "int32"],["dst_w", "uint32"],["dst_h", "uint32"],["channel", "uint32"],["filter", "uint32"]]
+      "push_fields": [["src_w", "uint32"],["src_h", "uint32"],["dst_x", "int32"],["dst_y", "int32"],["dst_w", "uint32"],["dst_h", "uint32"],["channel", "uint32"],["flags", "uint32"]]
     },
     {
       "stable_id": 718, "name": "blit_yuv", "fusion_class": "opaque", "kernel_id": "UiBlitYuv",

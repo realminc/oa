@@ -2,20 +2,27 @@ use std::sync::Arc;
 
 use crate::{Error, Result};
 
-use super::pipeline::render::{RENDER_COLOR_FORMAT, RENDER_DEPTH_FORMAT};
+use super::pipeline::render::{RENDER_COLOR_FORMAT, RENDER_DEPTH_FORMAT, RENDER_HDR_FORMAT};
 use crate::runtime::Device;
 
-/// One render target slot: device-local color (R8G8B8A8_UNORM + SAMPLED) and
-/// depth (D32_SFLOAT) images with their views, plus a host-visible readback
+pub(crate) const SCENE_SHADOW_SIZE: u32 = 1024;
+
+/// One render target slot: device-local color (R8G8B8A8_UNORM + SAMPLED), a
+/// linear HDR intermediate (R16G16B16A16_SFLOAT) that scene frames render
+/// into before the post resolve writes the display image, and depth
+/// (D32_SFLOAT) images with their views, plus a host-visible readback
 /// buffer for explicit color readback.
 ///
 /// Donor: oacpp/source/cpp/lib/oa/render/renderer3d.cpp `RenderTarget` /
-/// `createTarget`, single-sample (no MSAA) path only for this first slice.
+/// `createTarget`, adapted to retain single-sample HDR and depth resolves.
 pub(crate) struct RenderTarget {
 	device: Arc<Device>,
 	pub(crate) color_image: vk::Image,
 	pub(crate) color_view: vk::ImageView,
 	color_allocation: Option<vk::mem::Allocation>,
+	pub(crate) hdr_image: vk::Image,
+	pub(crate) hdr_view: vk::ImageView,
+	hdr_allocation: Option<vk::mem::Allocation>,
 	pub(crate) depth_image: vk::Image,
 	pub(crate) depth_view: vk::ImageView,
 	depth_allocation: Option<vk::mem::Allocation>,
@@ -27,16 +34,35 @@ pub(crate) struct RenderTarget {
 	/// Tracks the current Vulkan image layout so barriers can derive the correct
 	/// `old_layout` on the next frame without assuming UNDEFINED every time.
 	pub(crate) color_layout: vk::ImageLayout,
+	/// Same tracking for the HDR intermediate.
+	pub(crate) hdr_layout: vk::ImageLayout,
+	pub(crate) shadow: Option<RenderAttachment>,
+	pub(crate) msaa: Option<[RenderAttachment; 2]>,
 }
 
 impl RenderTarget {
 	pub(in crate::runtime) fn new(device: &Arc<Device>, width: u32, height: u32) -> Result<Self> {
+		if !device.optimal_format_supports(
+			RENDER_DEPTH_FORMAT,
+			vk::FormatFeatureFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT
+				| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_BIT,
+		) {
+			return Err(Error::missing_capability(
+				"sampleable D32 scene depth is required",
+			));
+		}
 		// Color: R8G8B8A8_UNORM — color attachment, transfer src, sampled
 		let color_usage = vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT
 			| vk::ImageUsageFlagBits::TRANSFER_SRC_BIT
 			| vk::ImageUsageFlagBits::SAMPLED_BIT;
-		let (color_image, mut color_alloc) =
-			alloc_image(device, width, height, RENDER_COLOR_FORMAT, color_usage)?;
+		let (color_image, mut color_alloc) = alloc_image(
+			device,
+			width,
+			height,
+			RENDER_COLOR_FORMAT,
+			color_usage,
+			vk::SampleCountFlagBits::_1_BIT,
+		)?;
 		let color_view = match create_view(
 			device.raw(),
 			color_image,
@@ -54,22 +80,29 @@ impl RenderTarget {
 			}
 		};
 
-		// Depth: D32_SFLOAT — depth-stencil attachment + transfer src for readback
+		// D32_SFLOAT is sampled with texel loads by the post resolve.
 		let depth_usage = vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT
-			| vk::ImageUsageFlagBits::TRANSFER_SRC_BIT;
-		let (depth_image, mut depth_alloc) =
-			match alloc_image(device, width, height, RENDER_DEPTH_FORMAT, depth_usage) {
-				Ok(pair) => pair,
-				Err(e) => {
-					unsafe {
-						device.destroy_image_view(color_view, None)?;
-						device
-							.allocator()
-							.with_allocator(|a| a.destroy_image(color_image, &mut color_alloc))??;
-					}
-					return Err(e);
+			| vk::ImageUsageFlagBits::TRANSFER_SRC_BIT
+			| vk::ImageUsageFlagBits::SAMPLED_BIT;
+		let (depth_image, mut depth_alloc) = match alloc_image(
+			device,
+			width,
+			height,
+			RENDER_DEPTH_FORMAT,
+			depth_usage,
+			vk::SampleCountFlagBits::_1_BIT,
+		) {
+			Ok(pair) => pair,
+			Err(e) => {
+				unsafe {
+					device.destroy_image_view(color_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(color_image, &mut color_alloc))??;
 				}
-			};
+				return Err(e);
+			}
+		};
 		let depth_view = match create_view(
 			device.raw(),
 			depth_image,
@@ -104,7 +137,7 @@ impl RenderTarget {
 			.set_usage(vk::mem::MemoryUsage::PreferHost)
 			.set_host_access(vk::mem::HostAccess::Random)
 			.set_required_flags(vk::MemoryPropertyFlagBits::HOST_VISIBLE_BIT);
-		let (readback, readback_alloc) = match unsafe {
+		let (readback, mut readback_alloc) = match unsafe {
 			device
 				.allocator()
 				.with_allocator(|a| a.create_buffer_with_options(&buf_info, &alloc_info))
@@ -129,11 +162,73 @@ impl RenderTarget {
 			}
 		};
 
+		// HDR intermediate: R16G16B16A16_SFLOAT — scene color attachment, sampled
+		// by the post resolve. Allocated eagerly so post descriptor sets can be
+		// written once at slot setup.
+		let hdr_usage =
+			vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT;
+		let (hdr_image, mut hdr_alloc) = match alloc_image(
+			device,
+			width,
+			height,
+			RENDER_HDR_FORMAT,
+			hdr_usage,
+			vk::SampleCountFlagBits::_1_BIT,
+		) {
+			Ok(pair) => pair,
+			Err(e) => {
+				unsafe {
+					device.destroy_image_view(depth_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(depth_image, &mut depth_alloc))??;
+					device.destroy_image_view(color_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(color_image, &mut color_alloc))??;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_buffer(readback, &mut readback_alloc))??;
+				}
+				return Err(e);
+			}
+		};
+		let hdr_view = match create_view(
+			device.raw(),
+			hdr_image,
+			RENDER_HDR_FORMAT,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		) {
+			Ok(v) => v,
+			Err(e) => {
+				unsafe {
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(hdr_image, &mut hdr_alloc))??;
+					device.destroy_image_view(depth_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(depth_image, &mut depth_alloc))??;
+					device.destroy_image_view(color_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(color_image, &mut color_alloc))??;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_buffer(readback, &mut readback_alloc))??;
+				}
+				return Err(e);
+			}
+		};
+
 		Ok(Self {
 			device: device.clone(),
 			color_image,
 			color_view,
 			color_allocation: Some(color_alloc),
+			hdr_image,
+			hdr_view,
+			hdr_allocation: Some(hdr_alloc),
 			depth_image,
 			depth_view,
 			depth_allocation: Some(depth_alloc),
@@ -142,7 +237,53 @@ impl RenderTarget {
 			width,
 			height,
 			color_layout: vk::ImageLayout::UNDEFINED,
+			hdr_layout: vk::ImageLayout::UNDEFINED,
+			msaa: None,
+			shadow: None,
 		})
+	}
+
+	pub(in crate::runtime) fn ensure_multisample(
+		&mut self,
+		samples: vk::SampleCountFlags,
+	) -> Result<()> {
+		if self.msaa.is_none() {
+			let color = RenderAttachment::new(
+				&self.device,
+				[self.width, self.height],
+				samples,
+				RENDER_HDR_FORMAT,
+				vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT,
+				vk::ImageAspectFlagBits::COLOR_BIT,
+			)?;
+			let depth = RenderAttachment::new(
+				&self.device,
+				[self.width, self.height],
+				samples,
+				RENDER_DEPTH_FORMAT,
+				vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT,
+				vk::ImageAspectFlagBits::DEPTH_BIT,
+			)?;
+			self.msaa = Some([color, depth]);
+		}
+		Ok(())
+	}
+
+	pub(crate) fn ensure_shadow_map(&mut self) -> Result<vk::ImageView> {
+		if let Some(map) = &self.shadow {
+			return Ok(map.view);
+		}
+		let map = RenderAttachment::new(
+			&self.device,
+			[SCENE_SHADOW_SIZE; 2],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_DEPTH_FORMAT,
+			vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT,
+			vk::ImageAspectFlagBits::DEPTH_BIT,
+		)?;
+		let view = map.view;
+		self.shadow = Some(map);
+		Ok(view)
 	}
 
 	/// Read back the color buffer into a host `Vec<u8>` after the producer event
@@ -195,6 +336,13 @@ impl Drop for RenderTarget {
 					.allocator()
 					.with_allocator(|a| a.destroy_image(self.color_image, &mut alloc));
 			}
+			let _ = self.device.destroy_image_view(self.hdr_view, None);
+			if let Some(mut alloc) = self.hdr_allocation.take() {
+				let _ = self
+					.device
+					.allocator()
+					.with_allocator(|a| a.destroy_image(self.hdr_image, &mut alloc));
+			}
 			if let Some(mut alloc) = self.readback_allocation.take() {
 				let _ = self
 					.device
@@ -205,12 +353,62 @@ impl Drop for RenderTarget {
 	}
 }
 
+pub(crate) struct RenderAttachment {
+	device: Arc<Device>,
+	pub(crate) image: vk::Image,
+	pub(crate) view: vk::ImageView,
+	allocation: vk::mem::Allocation,
+}
+
+impl RenderAttachment {
+	fn new(
+		device: &Arc<Device>,
+		[width, height]: [u32; 2],
+		samples: vk::SampleCountFlags,
+		format: vk::Format,
+		usage: vk::ImageUsageFlags,
+		aspect: vk::ImageAspectFlags,
+	) -> Result<Self> {
+		let (image, mut allocation) = alloc_image(device, width, height, format, usage, samples)?;
+		match create_view(device.raw(), image, format, aspect) {
+			Ok(view) => Ok(Self {
+				device: device.clone(),
+				image,
+				view,
+				allocation,
+			}),
+			Err(error) => {
+				unsafe {
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(image, &mut allocation))
+				}??;
+				Err(error)
+			}
+		}
+	}
+}
+
+impl Drop for RenderAttachment {
+	fn drop(&mut self) {
+		// Target leases retain these attachments until the exact producer retires.
+		unsafe {
+			let _ = self.device.destroy_image_view(self.view, None);
+			let _ = self
+				.device
+				.allocator()
+				.with_allocator(|a| a.destroy_image(self.image, &mut self.allocation));
+		}
+	}
+}
+
 fn alloc_image(
 	device: &Arc<Device>,
 	width: u32,
 	height: u32,
 	format: vk::Format,
 	usage: vk::ImageUsageFlags,
+	samples: vk::SampleCountFlags,
 ) -> Result<(vk::Image, vk::mem::Allocation)> {
 	let info = vk::ImageCreateInfo::new()
 		.set_image_type(vk::ImageType::_2D)
@@ -222,7 +420,7 @@ fn alloc_image(
 		})
 		.set_mip_levels(1)
 		.set_array_layers(1)
-		.set_samples(vk::SampleCountFlagBits::_1_BIT)
+		.set_samples(samples)
 		.set_tiling(vk::ImageTiling::OPTIMAL)
 		.set_usage(usage)
 		.set_sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -265,19 +463,40 @@ pub(crate) struct NativeRgbaImage {
 	allocation: Option<vk::mem::Allocation>,
 	pub(in crate::runtime) width: u32,
 	pub(in crate::runtime) height: u32,
+	pub(crate) mip_levels: u32,
 }
 
 impl NativeRgbaImage {
-	pub(in crate::runtime) fn new(device: &Arc<Device>, width: u32, height: u32) -> Result<Self> {
+	pub(in crate::runtime) fn new(
+		device: &Arc<Device>,
+		width: u32,
+		height: u32,
+		format: vk::Format,
+		mip_levels: u32,
+	) -> Result<Self> {
+		if matches!(
+			format,
+			vk::Format::R8G8B8A8_SRGB | vk::Format::R16G16B16A16_SFLOAT
+		) && !device.optimal_format_supports(
+			format,
+			vk::FormatFeatureFlagBits::SAMPLED_IMAGE_BIT
+				| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT
+				| vk::FormatFeatureFlagBits::TRANSFER_SRC_BIT
+				| vk::FormatFeatureFlagBits::TRANSFER_DST_BIT,
+		) {
+			return Err(Error::missing_capability(
+				"Vulkan device lacks filterable sampled image support for the requested color format",
+			));
+		}
 		let info = vk::ImageCreateInfo::new()
 			.set_image_type(vk::ImageType::_2D)
-			.set_format(vk::Format::R8G8B8A8_UNORM)
+			.set_format(format)
 			.set_extent(vk::Extent3D {
 				width,
 				height,
 				depth: 1,
 			})
-			.set_mip_levels(1)
+			.set_mip_levels(mip_levels)
 			.set_array_layers(1)
 			.set_samples(vk::SampleCountFlagBits::_1_BIT)
 			.set_tiling(vk::ImageTiling::OPTIMAL)
@@ -300,12 +519,12 @@ impl NativeRgbaImage {
 		.map_err(|source| Error::backend_failure("Vulkan", "RGBA texture-image allocation", source))?;
 		let range = vk::ImageSubresourceRange::new()
 			.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-			.set_level_count(1)
+			.set_level_count(mip_levels)
 			.set_layer_count(1);
 		let view_info = vk::ImageViewCreateInfo::new()
 			.set_image(handle)
 			.set_view_type(vk::ImageViewType::_2D)
-			.set_format(vk::Format::R8G8B8A8_UNORM)
+			.set_format(format)
 			.set_subresource_range(range);
 		let view = match unsafe { device.create_image_view(&view_info, None) } {
 			Ok(view) => view,
@@ -330,6 +549,142 @@ impl NativeRgbaImage {
 			allocation: Some(allocation),
 			width,
 			height,
+			mip_levels,
+		})
+	}
+
+	/// Record the level-zero copy and the optional chain of filtered blits.
+	pub(in crate::runtime) fn record_upload(
+		&self,
+		buffer: vk::Buffer,
+	) -> Result<crate::runtime::RecordedCommandBuffer> {
+		let handle = self.handle;
+		let Self {
+			width,
+			height,
+			mip_levels,
+			..
+		} = *self;
+		self.device.record_compute_commands(|command| {
+			let range = vk::ImageSubresourceRange::new()
+				.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+				.set_level_count(mip_levels)
+				.set_layer_count(1);
+			let transfer_stages = if mip_levels > 1 {
+				vk::PipelineStageFlagBits2::COPY_BIT | vk::PipelineStageFlagBits2::BLIT_BIT
+			} else {
+				vk::PipelineStageFlagBits2::COPY_BIT
+			};
+			let record_barriers = |barriers: &[vk::ImageMemoryBarrier2]| unsafe {
+				self.device.pipeline_barrier(
+					command,
+					&vk::DependencyInfo::new()
+						.set_image_memory_barriers(barriers)
+						.map_err(Error::from)?,
+				)
+			};
+			let to_transfer = vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::NONE)
+				.set_dst_stage_mask(transfer_stages)
+				.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+				.set_old_layout(vk::ImageLayout::UNDEFINED)
+				.set_new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+				.set_image(handle)
+				.set_subresource_range(range);
+			record_barriers(&[to_transfer])?;
+			let copy = vk::BufferImageCopy::new()
+				.set_image_subresource(
+					vk::ImageSubresourceLayers::new()
+						.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+						.set_layer_count(1),
+				)
+				.set_image_extent(vk::Extent3D {
+					width,
+					height,
+					depth: 1,
+				});
+			unsafe {
+				self.device.cmd_copy_buffer_to_image(
+					command,
+					buffer,
+					handle,
+					vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+					&[copy],
+				)
+			}?;
+
+			let layer = |level| {
+				vk::ImageSubresourceLayers::new()
+					.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+					.set_mip_level(level)
+					.set_layer_count(1)
+			};
+			let offsets = |level: u32| {
+				[
+					vk::Offset3D::new(),
+					vk::Offset3D {
+						x: (width >> level).max(1) as i32,
+						y: (height >> level).max(1) as i32,
+						z: 1,
+					},
+				]
+			};
+			for level in 1..mip_levels {
+				let source_level = level - 1;
+				let source_ready = vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(transfer_stages)
+					.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::BLIT_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+					.set_old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+					.set_new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+					.set_image(handle)
+					.set_subresource_range(range.set_base_mip_level(source_level).set_level_count(1));
+				record_barriers(&[source_ready])?;
+				let blit = vk::ImageBlit::new()
+					.set_src_subresource(layer(source_level))
+					.set_src_offsets(offsets(source_level))
+					.set_dst_subresource(layer(level))
+					.set_dst_offsets(offsets(level));
+				unsafe {
+					self.device.cmd_blit_image(
+						command,
+						handle,
+						vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+						handle,
+						vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+						&[blit],
+						vk::Filter::LINEAR,
+					)
+				}?;
+			}
+			let to_read = |old_layout, range| {
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(transfer_stages)
+					.set_src_access_mask(
+						vk::AccessFlagBits2::TRANSFER_WRITE_BIT | vk::AccessFlagBits2::TRANSFER_READ_BIT,
+					)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+					.set_old_layout(old_layout)
+					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+					.set_image(handle)
+					.set_subresource_range(range)
+			};
+			let last = to_read(
+				vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+				range.set_base_mip_level(mip_levels - 1).set_level_count(1),
+			);
+			if mip_levels > 1 {
+				let sources = to_read(
+					vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+					range.set_level_count(mip_levels - 1),
+				);
+				record_barriers(&[sources, last])?;
+			} else {
+				record_barriers(&[last])?;
+			}
+			Ok(())
 		})
 	}
 

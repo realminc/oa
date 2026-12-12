@@ -291,6 +291,7 @@ impl GradNode {
 			Self::LinearAttention(node) => node.output.value_id(),
 			Self::Operation(node) => node.output_id(),
 			Self::Matrix(node) => node.output_id(),
+			#[cfg(feature = "audio")]
 			Self::Audio(node) => node.output_id(),
 			Self::FlowLinearState { output_id, .. }
 			| Self::FlowLinearVelocity { output_id, .. }

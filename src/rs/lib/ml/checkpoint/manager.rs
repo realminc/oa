@@ -388,7 +388,9 @@ impl<'runtime> CheckpointManager<'runtime> {
 		});
 		while self.saved.len() > self.config.max_keep {
 			let removed = self.saved.pop().expect("retention excess exists");
-			if let Err(source) = fs::remove_file(&removed.path) {
+			if let Err(source) = fs::remove_file(&removed.path)
+				&& source.kind() != std::io::ErrorKind::NotFound
+			{
 				self.saved.push(removed);
 				return Err(Error::io("remove rotated checkpoint", source));
 			}

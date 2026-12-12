@@ -24,6 +24,8 @@
 //   offset 88 : float2 fade_radii           inner, outer
 //   offset 96 : uint   flags — 1 background · 2 axes · 4 grid · 8 fade · 16 dither
 
+#include "../render/spatial_dither.slang"
+
 struct PushConstants {
 	int dst_x;
 	int dst_y;
@@ -78,16 +80,6 @@ float line_coverage(float distance_to_line, float thickness) {
 		max(0.0, thickness * 0.5 - 0.75),
 		thickness * 0.5 + 0.75,
 		distance_to_line);
-}
-
-float spatial_dither(uint2 coordinate) {
-	uint value = coordinate.x + coordinate.y * 65537U;
-	value = (value ^ 61U) ^ (value >> 16U);
-	value *= 9U;
-	value ^= value >> 4U;
-	value *= 0x27d4eb2dU;
-	value ^= value >> 15U;
-	return float(value & 255U) / 255.0 - 0.5;
 }
 
 [shader("fragment")]

@@ -28,9 +28,9 @@ pub use ohlcv::{OhlcvDataset, OhlcvView, OhlcvWindows, UnixTimeUnit};
 pub use types::{Batch, DataLoaderConfig, OhlcvWindowConfig, SplitResult};
 
 pub use dataset::{
-	DataLoader, Dataset, HostBatch, HostDataset, HostSample, HostTensor, HostTensorDataset,
-	HostValues, MatrixDataset, PrefetchDataLoader, Sample, Subset, collate, collate_host,
-	random_split, shuffle,
+	DataLoader, Dataset, DistributedShard, HostBatch, HostDataset, HostSample, HostTensor,
+	HostTensorDataset, HostValues, MatrixDataset, PrefetchDataLoader, Sample, ShardedBatch,
+	ShardedHostBatch, Subset, collate, collate_host, random_split, shard_step_indices, shuffle,
 };
 
 #[path = "data/parity.gen.rs"]

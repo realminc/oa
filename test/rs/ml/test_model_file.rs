@@ -592,6 +592,55 @@ test_vk!(
 );
 
 test_vk!(
+	checkpoint_manager_rotation_tolerates_external_removal,
+	runtime,
+	{
+		let directory = std::env::temp_dir().join(format!(
+			"oars-checkpoint-external-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(SystemTime::UNIX_EPOCH)
+				.expect("system clock predates Unix epoch")
+				.as_nanos()
+		));
+		let config = oa::ml::CheckpointManagerConfig {
+			directory: directory.clone(),
+			model_name: "Tiny".to_owned(),
+			context: "train".to_owned(),
+			max_keep: 1,
+			save_best: false,
+			metric_name: "loss".to_owned(),
+			lower_is_better: true,
+		};
+		let source = CheckpointModule::new(&runtime, 4.0, 9, 0)?;
+		let mut optimizer = AdamW::new(source.all_parameters()?, 0.01)?;
+		let mut manager = oa::ml::CheckpointManager::new(&runtime, config)?;
+		optimizer.step()?;
+		let first = manager.save_incremental(
+			&source,
+			&optimizer,
+			u64::from(optimizer.step_count()),
+			1.0,
+			None,
+		)?;
+		// An outside actor (manual cleanup, another tool) evicts the retained
+		// checkpoint before the next commit triggers rotation.
+		std::fs::remove_file(&first).expect("evict first checkpoint externally");
+		optimizer.step()?;
+		// Rotation must treat an already-absent path as satisfied, not fatal.
+		manager.save_incremental(
+			&source,
+			&optimizer,
+			u64::from(optimizer.step_count()),
+			0.5,
+			None,
+		)?;
+		std::fs::remove_dir_all(&directory).expect("remove checkpoint directory");
+		Ok(())
+	}
+);
+
+test_vk!(
 	checkpoint_manager_tracks_best_latest_and_rotation,
 	runtime,
 	{

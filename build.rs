@@ -134,14 +134,21 @@ const RENDER_VERT: &str = "src/slang/render/vertex_color_lit.vert.slang";
 const RENDER_FRAG: &str = "src/slang/render/vertex_color_lit.frag.slang";
 const RENDER_MATERIAL_COMMON: &str = "src/slang/render/material_common.slang";
 const RENDER_BRDF: &str = "src/slang/render/brdf.slang";
+const RENDER_KEY_SHADOW: &str = "src/slang/render/key_shadow.slang";
 const RENDER_LIGHTS: &str = "src/slang/render/lights.slang";
 const RENDER_FLAT_COLOR_VERT: &str = "src/slang/render/flat_color.vert.slang";
 const RENDER_FLAT_COLOR_FRAG: &str = "src/slang/render/flat_color.frag.slang";
 const RENDER_UNLIT_VERT: &str = "src/slang/render/unlit.vert.slang";
 const RENDER_UNLIT_FRAG: &str = "src/slang/render/unlit.frag.slang";
 const RENDER_SURFACE_VERT: &str = "src/slang/render/surface.vert.slang";
+const RENDER_SCENE_GRID_VERT: &str = "src/slang/render/scene_grid.vert.slang";
+const RENDER_SCENE_GRID_FRAG: &str = "src/slang/render/scene_grid.frag.slang";
+const RENDER_SCENE_POST_VERT: &str = "src/slang/render/scene_post.vert.slang";
+const RENDER_SCENE_POST_FRAG: &str = "src/slang/render/scene_post.frag.slang";
 const UI_CANVAS_GRID_VERT: &str = "src/slang/ui/canvas_grid.vert.slang";
 const UI_CANVAS_GRID_FRAG: &str = "src/slang/ui/canvas_grid.frag.slang";
+const RENDER_SURFACE_MATERIAL: &str = "src/slang/render/surface_material.slang";
+const RENDER_SCENE_SHADOW_FRAG: &str = "src/slang/render/scene_shadow.frag.slang";
 const RENDER_SURFACE_FRAG: &str = "src/slang/render/surface.frag.slang";
 
 const UI_RASTER_FULLSCREEN_VERT: &str = "src/slang/ui/fullscreen.vert.slang";
@@ -226,12 +233,20 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		RENDER_MATERIAL_COMMON,
 		RENDER_BRDF,
 		RENDER_LIGHTS,
+		RENDER_KEY_SHADOW,
 		RENDER_FLAT_COLOR_VERT,
 		RENDER_FLAT_COLOR_FRAG,
 		RENDER_UNLIT_VERT,
 		RENDER_UNLIT_FRAG,
 		RENDER_SURFACE_VERT,
+		RENDER_SURFACE_MATERIAL,
+		RENDER_SCENE_SHADOW_FRAG,
 		RENDER_SURFACE_FRAG,
+		RENDER_SCENE_GRID_VERT,
+		RENDER_SCENE_GRID_FRAG,
+		RENDER_SCENE_POST_VERT,
+		RENDER_SCENE_POST_FRAG,
+		"src/slang/render/spatial_dither.slang",
 		UI_CANVAS_GRID_VERT,
 		UI_CANVAS_GRID_FRAG,
 		UI_COMPOSITOR_COMMON,
@@ -675,6 +690,36 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 	build_graphics_shader(
 		"surface_frag",
 		RENDER_SURFACE_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_shadow_frag",
+		RENDER_SCENE_SHADOW_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_grid_vert",
+		RENDER_SCENE_GRID_VERT,
+		"vertex",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_grid_frag",
+		RENDER_SCENE_GRID_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_post_vert",
+		RENDER_SCENE_POST_VERT,
+		"vertex",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_post_frag",
+		RENDER_SCENE_POST_FRAG,
 		"fragment",
 		&render_build,
 	)?;

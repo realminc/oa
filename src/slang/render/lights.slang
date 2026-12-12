@@ -6,7 +6,7 @@
 //
 // Donor: oacpp/source/cpp/lib/oa/render/shader/graphics/lights.slang
 // Adaptation: spot angle support stubbed (cone_angle = 0 → omnidirectional);
-// shadow maps not yet connected (always unshadowed).
+// the GLB studio key accepts filtered shadow visibility.
 
 #ifndef OA_LIGHTS_SLANG
 #define OA_LIGHTS_SLANG
@@ -39,6 +39,9 @@ struct SceneLights {
 	float            ambient_scale;  // flat ambient intensity when IBL is off
 	float3           ambient_color;  // flat ambient color
 	int              use_ibl;        // 1 = use IBL, 0 = use flat ambient
+	float3           camera_position; // world-space GLB preview eye
+	int              use_key_shadow;
+	row_major float4x4 key_view_projection;
 };
 
 // ── Distance attenuation ──────────────────────────────────────────────────────
@@ -117,7 +120,8 @@ float3 evaluate_all_lights(
 	float3      base_color,
 	float3      f0,
 	float       alpha,
-	float       metalness
+	float       metalness,
+	float       key_visibility = 1.0
 ) {
 	float3 radiance = float3(0.0, 0.0, 0.0);
 
@@ -126,7 +130,7 @@ float3 evaluate_all_lights(
 		radiance += evaluate_directional(
 			lights.directional[i], normal, view_dir,
 			base_color, f0, alpha, metalness
-		);
+		) * (i == 0 ? key_visibility : 1.0);
 	}
 
 	int num_pt = clamp(lights.point_count, 0, MAX_POINT_LIGHTS);

@@ -118,6 +118,82 @@ impl Matrix {
 		self.runtime().same_as(other.runtime())
 	}
 
+	/// Transfer this matrix onto `target`, preserving shape and dtype.
+	///
+	/// When `target` already owns `self`, returns a cheap handle sharing the
+	/// same storage and pending execution readiness without copying. Across
+	/// distinct runtimes, submits any pending producer work on the source
+	/// runtime, waits for exact completion, and uploads the exact logical
+	/// contents onto `target`.
+	///
+	/// # Errors
+	///
+	/// Returns an error when pending work on the source runtime fails, readback
+	/// fails, or destination storage allocation/upload fails.
+	pub fn to_runtime(&self, target: &Runtime) -> Result<Self> {
+		if self.runtime().same_as(&target.handle()) {
+			return Ok(self.clone());
+		}
+		let bytes = self.read_logical_bytes()?;
+		Self::from_logical_bytes_handle(&target.handle(), self.shape.clone(), self.dtype, &bytes)
+	}
+
+	pub(crate) fn read_logical_bytes(&self) -> Result<Vec<u8>> {
+		if self.storage.needs_flush() {
+			self.runtime.flush()?;
+		}
+		self.storage.wait_ready()?;
+		let byte_len = self
+			.element_count
+			.checked_mul(self.dtype.size_bytes())
+			.ok_or_else(|| Error::invalid_argument("matrix byte size overflows usize"))?;
+		let mut bytes = vec![0_u8; byte_len];
+		self.storage.read_prefix(&mut bytes)?;
+		Ok(bytes)
+	}
+
+	pub(crate) fn from_logical_bytes_handle(
+		runtime: &RuntimeHandle,
+		shape: Vec<usize>,
+		dtype: DType,
+		bytes: &[u8],
+	) -> Result<Self> {
+		let element_count = checked_element_count(&shape)?;
+		let byte_len = element_count
+			.checked_mul(dtype.size_bytes())
+			.ok_or_else(|| Error::invalid_argument("matrix byte size overflows usize"))?;
+		if bytes.len() != byte_len {
+			return Err(Error::invalid_argument(format!(
+				"matrix byte length {} does not match expected {byte_len}",
+				bytes.len()
+			)));
+		}
+		let storage = if byte_len == 0 {
+			runtime.create_storage(&[])?
+		} else if dtype == DType::U8 || dtype == DType::F16 {
+			let padded_len = byte_storage_len(byte_len, dtype)?;
+			if padded_len == byte_len {
+				runtime.create_storage(bytes)?
+			} else {
+				let mut padded = vec![0_u8; padded_len];
+				padded[..byte_len].copy_from_slice(bytes);
+				runtime.create_storage(&padded)?
+			}
+		} else {
+			runtime.create_storage(bytes)?
+		};
+		let semantic = matrix_semantic(&shape, dtype, None)?;
+		Ok(Self {
+			runtime: runtime.clone(),
+			storage,
+			shape,
+			dtype,
+			element_count,
+			semantic,
+			_not_send_sync: PhantomData,
+		})
+	}
+
 	pub(crate) fn new_from_slice_handle<T: Element>(
 		runtime: &RuntimeHandle,
 		shape: Vec<usize>,

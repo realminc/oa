@@ -834,17 +834,43 @@ impl<'runtime> Ui<'runtime> {
 
 	/// Checkbox.  Returns `true` when the value changes.
 	pub fn checkbox(&mut self, label: &str, value: &mut bool) -> bool {
+		self.checkbox_impl(label, label, None, value)
+	}
+
+	#[cfg(feature = "viewer")]
+	pub(crate) fn checkbox_field(&mut self, id: &str, rect: PixelRect, value: &mut bool) -> bool {
+		self.checkbox_impl(id, if *value { "On" } else { "Off" }, Some(rect), value)
+	}
+
+	fn checkbox_impl(
+		&mut self,
+		id: &str,
+		label: &str,
+		field: Option<PixelRect>,
+		value: &mut bool,
+	) -> bool {
 		let Some(state) = self.state.as_mut() else {
 			return false;
 		};
 		let style = Self::current_style_ref(state).clone();
-		let id = widget_hash(label, state.layout.top().map(|s| s.outer));
+		let id = widget_hash(id, state.layout.top().map(|s| s.outer));
 
-		let (rect, clip) = allocate_widget(state, style.padding);
+		let (rect, clip) = if let Some(rect) = field {
+			let clip = Self::compose_clip(state, rect);
+			if clip.w == 0 || clip.h == 0 {
+				return false;
+			}
+			(clip, clip)
+		} else {
+			allocate_widget(state, style.padding)
+		};
 		state.focusables.push(id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered && state.input.l_pressed {
 			state.focused = id;
+			if field.is_some() {
+				state.pressed = id;
+			}
 		}
 		let activated = (hovered && was_pressed_and_released(state, id)) || take_activate(state, id);
 		if activated {
@@ -883,6 +909,34 @@ impl<'runtime> Ui<'runtime> {
 
 	/// F32 slider.  Returns `true` when the value changes.
 	pub fn slider_f32(&mut self, label: &str, value: &mut f32, min: f32, max: f32) -> bool {
+		self.slider_f32_impl(label, None, value, min, max)
+	}
+
+	/// A compact value field with a slider thumb and an external label.
+	pub(crate) fn slider_f32_field(&mut self, id: &str, rect: PixelRect, value: &mut f32) -> bool {
+		self.slider_f32_impl(id, Some(rect), value, 0.0, 1.0)
+	}
+
+	#[cfg(feature = "viewer")]
+	pub(crate) fn slider_f32_field_range(
+		&mut self,
+		id: &str,
+		rect: PixelRect,
+		value: &mut f32,
+		min: f32,
+		max: f32,
+	) -> bool {
+		self.slider_f32_impl(id, Some(rect), value, min, max)
+	}
+
+	fn slider_f32_impl(
+		&mut self,
+		label: &str,
+		field: Option<PixelRect>,
+		value: &mut f32,
+		min: f32,
+		max: f32,
+	) -> bool {
 		if min >= max {
 			return false;
 		}
@@ -892,15 +946,28 @@ impl<'runtime> Ui<'runtime> {
 		let style = Self::current_style_ref(state).clone();
 		let id = widget_hash(label, state.layout.top().map(|s| s.outer));
 
-		let (rect, clip) = allocate_widget(state, style.padding);
+		let (rect, clip) = if let Some(rect) = field {
+			let clip = Self::compose_clip(state, rect);
+			if clip.w == 0 || clip.h == 0 {
+				return false;
+			}
+			(clip, clip)
+		} else {
+			allocate_widget(state, style.padding)
+		};
 		state.focusables.push(id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered {
 			state.hovered = id;
 		}
 
+		let field_clicked = field.is_some() && hovered && state.input.l_pressed;
+		if field_clicked {
+			state.pressed = id;
+			state.focused = id;
+		}
 		let mut changed = false;
-		if state.pressed == id && state.input.pointer_down {
+		if field_clicked || (state.pressed == id && state.input.pointer_down) {
 			let fraction =
 				((state.input.pointer_x - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
 			let new_val = min + fraction * (max - min);
@@ -909,7 +976,7 @@ impl<'runtime> Ui<'runtime> {
 				changed = true;
 			}
 		}
-		if hovered && state.input.pointer_down {
+		if field.is_none() && hovered && state.input.pointer_down {
 			state.pressed = id;
 			state.focused = id;
 		}
@@ -922,14 +989,39 @@ impl<'runtime> Ui<'runtime> {
 		// Track background.
 		state.cmds.push(UiCmd::Rect {
 			rect,
-			color: style.surface,
+			color: if field.is_some() && (hovered || state.pressed == id) {
+				style.surface_hover
+			} else {
+				style.surface
+			},
 			clip,
 			corner_radius: style.corner_radius,
 		});
 		// Fill.
 		let fraction = ((*value - min) / (max - min)).clamp(0.0, 1.0);
 		let fill_w = (rect.w as f32 * fraction) as u32;
-		if fill_w > 0 {
+		if field.is_some() {
+			let grab_w = ((6.0 * state.content_scale).round() as u32)
+				.max(1)
+				.min(rect.w);
+			let inset = (2.0 * state.content_scale).round() as u32;
+			let grab = PixelRect::new(
+				rect.x + ((rect.w - grab_w) as f32 * fraction).round() as i32,
+				rect.y + inset as i32,
+				grab_w,
+				rect.h.saturating_sub(2 * inset),
+			);
+			state.cmds.push(UiCmd::Rect {
+				rect: grab,
+				color: if state.pressed == id {
+					style.accent_hover
+				} else {
+					style.accent
+				},
+				clip,
+				corner_radius: style.corner_radius,
+			});
+		} else if fill_w > 0 {
 			let fill_rect = PixelRect {
 				x: rect.x,
 				y: rect.y,
@@ -952,7 +1044,11 @@ impl<'runtime> Ui<'runtime> {
 				corner_radius: style.corner_radius,
 			});
 		}
-		let text = format!("{label}: {:.3}", *value);
+		let text = if field.is_some() {
+			format!("{value:.3}")
+		} else {
+			format!("{label}: {value:.3}")
+		};
 		let text_config = TextLayoutConfig {
 			font: FontId::Mono,
 			size: style.font_size - 1.0,
@@ -1124,13 +1220,35 @@ impl<'runtime> Ui<'runtime> {
 	///
 	/// Donor: `oa::Ui::inputText`.
 	pub fn input_text(&mut self, label: &str, value: &mut String) -> bool {
+		self.input_text_impl(label, None, value).0
+	}
+
+	#[cfg(feature = "viewer")]
+	pub(crate) fn input_path_field(&mut self, id: &str, rect: PixelRect, value: &mut String) -> bool {
+		self.input_text_impl(id, Some(rect), value).1
+	}
+
+	fn input_text_impl(
+		&mut self,
+		label: &str,
+		field: Option<PixelRect>,
+		value: &mut String,
+	) -> (bool, bool) {
 		let Some(state) = self.state.as_mut() else {
-			return false;
+			return (false, false);
 		};
 		let style = Self::current_style_ref(state).clone();
 		let id = widget_hash(label, state.layout.top().map(|s| s.outer));
 
-		let (rect, clip) = allocate_widget(state, style.padding);
+		let (rect, clip) = if let Some(rect) = field {
+			let clip = Self::compose_clip(state, rect);
+			if clip.w == 0 || clip.h == 0 {
+				return (false, false);
+			}
+			(clip, clip)
+		} else {
+			allocate_widget(state, style.padding)
+		};
 		state.focusables.push(id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered && state.input.l_pressed {
@@ -1192,9 +1310,11 @@ impl<'runtime> Ui<'runtime> {
 		// Accumulate text input when focused — single-line fields drop the
 		// '\n' that Return queues for multi-line consumers.
 		let mut changed = false;
+		let mut submitted = false;
 		if focused {
 			for ch in state.input_pending_chars.drain(..) {
 				if ch == '\n' {
+					submitted |= field.is_some();
 					continue;
 				}
 				value.push(ch);
@@ -1208,7 +1328,10 @@ impl<'runtime> Ui<'runtime> {
 			}
 			state.input_pending_backspace = 0;
 		}
-		changed
+		if submitted {
+			let _ = take_activate(state, id);
+		}
+		(changed, submitted)
 	}
 
 	/// Multi-line text input — a focusable editable area `rows` lines tall.
@@ -1774,25 +1897,13 @@ impl<'runtime> Ui<'runtime> {
 		};
 
 		if config.has_children {
-			// Render a simple solid triangle as a small rect (GPU text support for
-			// actual ▶/▼ glyphs not yet available in coverage atlas).
-			let arrow_rect = PixelRect {
-				x: disc_x + 4,
-				y: rect.y + rect.h as i32 / 2 - 4,
-				w: 8,
-				h: 8,
-			};
-			let arrow_color = if config.open {
-				style.text
-			} else {
-				style.text_secondary
-			};
-			state.cmds.push(UiCmd::Rect {
-				rect: arrow_rect,
-				color: arrow_color,
+			push_disclosure(
+				&mut state.cmds,
+				disc_rect,
+				config.open,
+				style.text_secondary,
 				clip,
-				corner_radius: 1.0,
-			});
+			);
 
 			// Clicking the disclosure area toggles open.
 			if clicked && point_in_rect(state.input.pointer_x, state.input.pointer_y, disc_rect) {
@@ -1802,8 +1913,31 @@ impl<'runtime> Ui<'runtime> {
 		}
 		result.disclosure = disc_rect;
 
+		// Optional node-kind icon between the disclosure and the label.
+		let icon_w = if config.icon == UiIcon::None {
+			0
+		} else {
+			let side = (rect.h as i32 - 6).max(4) as u32;
+			let icon_rect = PixelRect {
+				x: disc_x + disc_w as i32,
+				y: rect.y + (rect.h - side) as i32 / 2,
+				w: side,
+				h: side,
+			};
+			icons::draw(
+				&mut state.cmds,
+				icon_rect,
+				clip,
+				config.icon,
+				1.0,
+				false,
+				[style.text_secondary, style.text_secondary],
+			);
+			icon_rect.w as i32 + 4
+		};
+
 		// Label text.
-		let label_x = disc_x + disc_w as i32;
+		let label_x = disc_x + disc_w as i32 + icon_w;
 		let label_rect = PixelRect {
 			x: label_x,
 			y: rect.y,
@@ -1824,6 +1958,70 @@ impl<'runtime> Ui<'runtime> {
 		Self::emit_text_or_record(state, label, label_rect, text_color, cfg);
 
 		result
+	}
+
+	/// Collapsing section header — a Maya attribute-editor style band with a
+	/// disclosure triangle and a semibold title.  Clicking toggles and returns
+	/// the open state; the caller owns the persisted flag and skips drawing the
+	/// section body when it returns `false`.  Does not participate in panel
+	/// flow (explicit `rect`).
+	pub fn collapsing_header(&mut self, id: &str, rect: PixelRect, title: &str, open: bool) -> bool {
+		let Some(state) = self.state.as_mut() else {
+			return open;
+		};
+		let style = Self::current_style_ref(state).clone();
+		let clip = rect;
+		let widget_id = widget_hash(id, Some(rect));
+
+		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
+		if hovered {
+			state.hovered = widget_id;
+		}
+		if hovered && state.input.l_pressed {
+			state.pressed = widget_id;
+		}
+		let clicked = hovered && was_pressed_and_released(state, widget_id);
+		let open = if clicked { !open } else { open };
+
+		// Band background — slightly lifted surface, brighter on hover.
+		let lift = if hovered { 1.35 } else { 1.12 };
+		state.cmds.push(UiCmd::Rect {
+			rect,
+			color: Color::new(
+				(style.surface.r * lift).min(1.0),
+				(style.surface.g * lift).min(1.0),
+				(style.surface.b * lift).min(1.0),
+				1.0,
+			),
+			clip,
+			corner_radius: 0.0,
+		});
+
+		// Disclosure triangle.
+		let disc_w = (rect.h as i32 - 4).clamp(8, 18);
+		let disc_rect = PixelRect {
+			x: rect.x + 2,
+			y: rect.y,
+			w: disc_w as u32,
+			h: rect.h,
+		};
+		push_disclosure(&mut state.cmds, disc_rect, open, style.text_secondary, clip);
+
+		// Title.
+		let title_rect = PixelRect {
+			x: disc_rect.x + disc_w + 4,
+			y: rect.y,
+			w: (rect.x + rect.w as i32 - disc_rect.x - disc_w - 4).max(0) as u32,
+			h: rect.h,
+		};
+		let cfg = TextLayoutConfig {
+			font: FontId::SansSemibold,
+			size: style.font_size - 1.0,
+			..TextLayoutConfig::default()
+		};
+		Self::emit_text_or_record(state, title, title_rect, style.text, cfg);
+
+		open
 	}
 
 	/// Node-graph canvas background grid.
@@ -2236,9 +2434,18 @@ impl<'runtime> Ui<'runtime> {
 		Ok(())
 	}
 
-	/// Blit one packed buffer-backed RGBA8 Texture into the compose image.
+	/// Blit one sampled RGBA8 Texture into the compose image.
 	pub fn image_at(&mut self, texture: &crate::Texture, rect: PixelRect) -> Result<()> {
 		self.image_at_channel(texture, rect, 0)
+	}
+
+	#[cfg(feature = "viewer")]
+	pub(crate) fn premultiplied_image_at(
+		&mut self,
+		texture: &crate::Texture,
+		rect: PixelRect,
+	) -> Result<()> {
+		self.record_image_at(texture, rect, 0, true)
 	}
 
 	#[cfg(feature = "video")]
@@ -2288,14 +2495,24 @@ impl<'runtime> Ui<'runtime> {
 	/// grayscale.
 	///
 	/// The bound sampler is linear when the destination downscales the source
-	/// on either axis and exact nearest otherwise. Render-target-backed
-	/// textures are not admitted: they sit in `COLOR_ATTACHMENT_OPTIMAL`, and
-	/// sampling them would need a layout transition owned by the render frame.
+	/// on either axis and exact nearest otherwise. Renderer outputs enter the
+	/// graphics queue in shader-read layout, and the frame texture alias keeps
+	/// the target leased through the UI submission's completion.
 	pub(crate) fn image_at_channel(
 		&mut self,
 		texture: &crate::Texture,
 		rect: PixelRect,
 		channel: u32,
+	) -> Result<()> {
+		self.record_image_at(texture, rect, channel, false)
+	}
+
+	fn record_image_at(
+		&mut self,
+		texture: &crate::Texture,
+		rect: PixelRect,
+		channel: u32,
+		premultiplied: bool,
 	) -> Result<()> {
 		if channel > 4 {
 			return Err(Error::invalid_argument("UI image channel must be in 0..=4"));
@@ -2313,7 +2530,8 @@ impl<'runtime> Ui<'runtime> {
 		let view = texture
 			.native()
 			.map(|native| native.view())
-			.ok_or_else(|| Error::failed_precondition("UI image requires a buffer-backed Texture"))?;
+			.or_else(|| texture.render_target_image().map(|(_, view, ..)| view))
+			.ok_or_else(|| Error::failed_precondition("UI image requires a sampled Texture"))?;
 		let src_w = u32::try_from(texture.width())
 			.map_err(|_| Error::out_of_range("Texture width exceeds UI ABI"))?;
 		let src_h = u32::try_from(texture.height())
@@ -2338,6 +2556,7 @@ impl<'runtime> Ui<'runtime> {
 			},
 			channel,
 			linear: rect.w < src_w || rect.h < src_h,
+			premultiplied,
 		});
 		state.frame_textures.push(texture.clone());
 		Ok(())
@@ -4874,19 +5093,23 @@ impl<'runtime> Ui<'runtime> {
 		let minor = if light {
 			Color::new(0.0, 0.0, 0.0, 0.045)
 		} else {
-			Color::new(1.0, 1.0, 1.0, 0.045)
+			crate::render::renderer::DARK_GRID_MINOR
 		};
 		let major = if light {
 			Color::new(0.0, 0.0, 0.0, 0.14)
 		} else {
-			Color::new(0.78, 0.80, 0.82, 0.16)
+			crate::render::renderer::DARK_GRID_MAJOR
 		};
 		let super_major = if light {
 			Color::new(0.12, 0.12, 0.12, 0.24)
 		} else {
 			Color::new(0.03, 0.03, 0.03, 0.62)
 		};
-		let axis = Color::new(0.0, 0.0, 0.0, if light { 0.60 } else { 0.82 });
+		let axis = if light {
+			Color::new(0.0, 0.0, 0.0, 0.60)
+		} else {
+			crate::render::renderer::DARK_GRID_AXIS
+		};
 		let flags = u32::from(config.fill_background)
 			| (u32::from(config.draw_axes) << 1)
 			| (u32::from(config.draw_grid) << 2)
@@ -5954,6 +6177,7 @@ impl<'runtime> Ui<'runtime> {
 				clip,
 				channel,
 				linear,
+				premultiplied,
 				..
 			} => {
 				let mut push = [0u8; 32];
@@ -5964,7 +6188,11 @@ impl<'runtime> Ui<'runtime> {
 				write_u32(&mut push, 16, *dst_w);
 				write_u32(&mut push, 20, *dst_h);
 				write_u32(&mut push, 24, *channel);
-				write_u32(&mut push, 28, u32::from(*linear));
+				write_u32(
+					&mut push,
+					28,
+					u32::from(*linear) | (u32::from(*premultiplied) << 1),
+				);
 				let region = PixelRect::new(*dst_x, *dst_y, *dst_w, *dst_h);
 				unsafe {
 					Self::record_draw(
@@ -6354,6 +6582,38 @@ fn animate_hover(state: &mut UiState, widget_id: u64, hovered: bool) -> f32 {
 	let inverse = 1.0 - fraction;
 	motion.current = motion.start + (target - motion.start) * (1.0 - inverse * inverse * inverse);
 	motion.current
+}
+
+/// Push a Maya-style disclosure triangle — right-pointing when `open` is
+/// false, down-pointing when true.
+fn push_disclosure(
+	commands: &mut UiCmdList,
+	rect: PixelRect,
+	open: bool,
+	color: Color,
+	clip: PixelRect,
+) {
+	let side = (rect.w.min(rect.h) as f32 * 0.5 - 2.0).max(2.0);
+	let cx = rect.x as f32 + rect.w as f32 * 0.5;
+	let cy = rect.y as f32 + rect.h as f32 * 0.5;
+	let points = if open {
+		[
+			[cx - side, cy - side * 0.55],
+			[cx + side, cy - side * 0.55],
+			[cx, cy + side * 0.55],
+		]
+	} else {
+		[
+			[cx - side * 0.55, cy - side],
+			[cx + side * 0.55, cy],
+			[cx - side * 0.55, cy + side],
+		]
+	};
+	commands.push(UiCmd::Triangle {
+		points,
+		color,
+		bounds: clip,
+	});
 }
 
 fn allocate_widget(state: &mut UiState, padding: f32) -> (PixelRect, PixelRect) {

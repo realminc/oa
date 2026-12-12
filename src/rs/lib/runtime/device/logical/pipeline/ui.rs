@@ -244,10 +244,12 @@ fn ui_raster_pipeline(
 			fragment_spv: frag_spv,
 			layout: GraphicsLayoutSource::External(layout),
 			vertex: GraphicsVertexInput::Vertexless,
+			topology: vk::PrimitiveTopology::TRIANGLE_LIST,
 			depth: GraphicsDepth::Disabled,
 			blend,
 			color_format: vk::Format::R8G8B8A8_UNORM,
 			depth_format: vk::Format::UNDEFINED,
+			samples: vk::SampleCountFlagBits::_1_BIT,
 		},
 	)
 }

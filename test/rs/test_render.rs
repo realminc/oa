@@ -4,6 +4,9 @@
 #[path = "support/test_vk.rs"]
 mod test_vk_fixture;
 
+#[path = "render/test_glb.rs"]
+mod glb;
+
 #[path = "render/test_material.rs"]
 mod material;
 

@@ -84,7 +84,6 @@ pub(crate) use window::decoration as window_decoration;
 
 pub(crate) use device::Device;
 pub(in crate::runtime) use device::DevicePhysical;
-pub(crate) use device::logical::SceneDrawCmd;
 pub(in crate::runtime) use device::logical::buffer::Buffer;
 pub(crate) use device::logical::buffer::MeshBuffer;
 pub(in crate::runtime) use device::logical::command::{
@@ -104,12 +103,14 @@ pub(in crate::runtime) use device::logical::timestamp::TimestampPair;
 pub(crate) use device::logical::video::NativeDecodedFrame;
 #[cfg(feature = "video")]
 pub(in crate::runtime) use device::logical::video::{DecodeSession, EncodeSession};
+pub(crate) use device::logical::{SceneDrawCmd, SceneGridDraw, ScenePostDraw, SceneShadowDraw};
 pub(in crate::runtime) use instance::Instance;
 #[cfg(feature = "window")]
 pub use presentation::PresentationSurface;
 
 pub(crate) use device::logical::pipeline::render::{
-	SurfaceDescriptorArena, SurfaceDescriptorLayouts, UnlitDescriptorArena, UnlitDescriptorLayouts,
+	MaterialMipFilter, SurfaceDescriptorArena, SurfaceDescriptorLayouts, UnlitDescriptorArena,
+	UnlitDescriptorLayouts,
 };
 #[allow(unused_imports)]
 pub(crate) use device::logical::pipeline::ui::{UiLayouts, UiPipelines};

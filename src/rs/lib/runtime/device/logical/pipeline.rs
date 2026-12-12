@@ -95,6 +95,8 @@ pub(crate) struct GraphicsPipelineDesc {
 	pub(crate) layout: GraphicsLayoutSource,
 	/// Vertex-fetch state.
 	pub(crate) vertex: GraphicsVertexInput,
+	/// Mesh assembly before rasterization.
+	pub(crate) topology: vk::PrimitiveTopology,
 	/// Depth test/write behavior.
 	pub(crate) depth: GraphicsDepth,
 	/// Color-attachment blend state.
@@ -103,6 +105,7 @@ pub(crate) struct GraphicsPipelineDesc {
 	pub(crate) color_format: vk::Format,
 	/// Depth attachment format; `UNDEFINED` when the pass has no depth target.
 	pub(crate) depth_format: vk::Format,
+	pub(crate) samples: vk::SampleCountFlags,
 }
 
 // ── Graphics pipeline ─────────────────────────────────────────────────────────
@@ -115,7 +118,7 @@ pub(crate) struct GraphicsPipelineDesc {
 ///
 /// Uses Vulkan 1.3 dynamic rendering (no render-pass object), dynamic
 /// viewport and scissor, triangle-list assembly, fill rasterization with no
-/// culling, single-sampled output, and one color attachment.
+/// culling, and one color attachment.
 pub(crate) struct GraphicsPipeline {
 	handle: vk::Pipeline,
 	layout: vk::PipelineLayout,
@@ -283,8 +286,7 @@ fn create_graphics_pipeline_handle(
 			.map_err(Error::from)?
 	};
 
-	let assembly = vk::PipelineInputAssemblyStateCreateInfo::new()
-		.set_topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+	let assembly = vk::PipelineInputAssemblyStateCreateInfo::new().set_topology(desc.topology);
 	let viewport_state = vk::PipelineViewportStateCreateInfo::new()
 		.set_viewport_count(1)
 		.set_scissor_count(1);
@@ -293,8 +295,8 @@ fn create_graphics_pipeline_handle(
 		.set_cull_mode(vk::CullModeFlagBits::NONE)
 		.set_front_face(vk::FrontFace::COUNTER_CLOCKWISE)
 		.set_line_width(1.0);
-	let multisample = vk::PipelineMultisampleStateCreateInfo::new()
-		.set_rasterization_samples(vk::SampleCountFlagBits::_1_BIT);
+	let multisample =
+		vk::PipelineMultisampleStateCreateInfo::new().set_rasterization_samples(desc.samples);
 
 	let depth_stencil = match desc.depth {
 		GraphicsDepth::Disabled => vk::PipelineDepthStencilStateCreateInfo::new(),
@@ -348,8 +350,10 @@ fn create_graphics_pipeline_handle(
 			.set_alpha_blend_op(vk::BlendOp::ADD)
 			.set_color_write_mask(write_mask),
 	};
+	let color_count = usize::from(desc.color_format != vk::Format::UNDEFINED);
+	let blend_attachments = [blend_attachment];
 	let color_blend = vk::PipelineColorBlendStateCreateInfo::new()
-		.set_attachments(std::slice::from_ref(&blend_attachment))
+		.set_attachments(&blend_attachments[..color_count])
 		.map_err(Error::from)?;
 
 	let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -358,7 +362,7 @@ fn create_graphics_pipeline_handle(
 		.map_err(Error::from)?;
 	let color_formats = [desc.color_format];
 	let mut rendering = vk::PipelineRenderingCreateInfo::new()
-		.set_color_attachment_formats(&color_formats)
+		.set_color_attachment_formats(&color_formats[..color_count])
 		.map_err(Error::from)?
 		.set_depth_attachment_format(desc.depth_format);
 	let pipeline_info = vk::GraphicsPipelineCreateInfo::new()

@@ -13,9 +13,8 @@ import time
 import venv
 from pathlib import Path
 
-
-ROOT = Path(__file__).resolve().parents[2]
-VENV = ROOT / ".venv"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from python_env import ROOT, VENV, cargo_env, venv_python
 
 
 def run(*command: str, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
@@ -70,10 +69,6 @@ def stop_staged_processes(profile: str) -> None:
 			pass
 
 
-def venv_python() -> Path:
-	return VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-
-
 def install_python(profile: str, clean: bool) -> None:
 	if clean and VENV.exists():
 		shutil.rmtree(VENV)
@@ -115,12 +110,15 @@ def build(
 		return
 	stop_staged_processes(profile)
 	if clean:
-		run("cargo", "clean", "--profile", "dev" if profile == "debug" else "release")
+		run(
+			"cargo", "clean", "--profile", "dev" if profile == "debug" else "release",
+			env=cargo_env(),
+		)
 		run(sys.executable, "tool/build/stage.py", "--clean", "--profile", profile)
 	command = ["cargo", "build", "--workspace", "--all-targets", "--all-features"]
 	if profile == "release":
 		command.insert(2, "--release")
-	run(*command)
+	run(*command, env=cargo_env())
 	package_scope: list[str] = []
 	if not clean:
 		run(
@@ -147,7 +145,7 @@ def build(
 def clean_all() -> None:
 	for profile in ("debug", "release"):
 		stop_staged_processes(profile)
-	run("cargo", "clean")
+	run("cargo", "clean", env=cargo_env())
 	run(sys.executable, "tool/build/stage.py", "--clean")
 	if VENV.exists():
 		shutil.rmtree(VENV)

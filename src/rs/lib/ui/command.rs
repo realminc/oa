@@ -72,6 +72,8 @@ pub(crate) enum UiCmd {
 		/// Bilinear sampling when the destination downscales the source;
 		/// exact nearest otherwise.
 		linear: bool,
+		/// The source channels already contain RGB multiplied by alpha.
+		premultiplied: bool,
 	},
 	/// Draw one bounded, independently retained YUV plane buffer.
 	BlitYuv {

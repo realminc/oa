@@ -98,6 +98,30 @@
 				"corner_radius": 15.0,
 				"font_size": 15.0
 			}
+		},
+		{
+			"name": "editor_dark",
+			"extends": "realm_dark",
+			"doc": "Realm editor scene theme — the VS Code Dark Modern palette and geometry used by the editor application's panels, applied to the 3-D model workspace.",
+			"values": {
+				"background": "0x1F1F1FFF",
+				"surface": "0x313131FF",
+				"surface_hover": "0x3C3C3CFF",
+				"surface_active": "0x3C3C3CFF",
+				"border": "0x2B2B2BFF",
+				"border_strong": "0x3C3C3CFF",
+				"text": "0xCCCCCCFF",
+				"text_secondary": "0x9D9D9DFF",
+				"text_disabled": "0x6E7681FF",
+				"accent": "0x0078D4FF",
+				"accent_hover": "0x026EC1FF",
+				"plot_background": "0x202020FF",
+				"plot_surface": "0x1F1F1FFF",
+				"plot_grid": "0x2B2B2BFF",
+				"plot_border": "0x3C3C3CFF",
+				"corner_radius": 3.0,
+				"font_size": 14.0
+			}
 		}
 	]
 }

@@ -4,7 +4,7 @@
 	"family": "viewer_types",
 	"imports": [
 		"use super::config::{ViewerAudioView, ViewerCanvasBackground, ViewerMode};",
-		"use crate::input::{Key, MotionSpeed};",
+		"use crate::input::{CameraPreset, Key, MotionSpeed};",
 		"use crate::ui::UiStyle;"
 	],
 	"types": [
@@ -240,6 +240,12 @@
 					"type": "Key",
 					"visibility": "pub",
 					"doc": ""
+				},
+				{
+					"name": "camera_preset",
+					"type": "CameraPreset",
+					"visibility": "pub",
+					"doc": "Named 3-D camera navigation scheme applied to model viewports."
 				}
 			],
 			"variants": [],

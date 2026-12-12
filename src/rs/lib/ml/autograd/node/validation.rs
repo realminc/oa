@@ -215,7 +215,6 @@ impl GradNode {
 				}
 			}
 			GradNode::LinearAttention(_)
-			| GradNode::Audio(_)
 			| GradNode::Matrix(_)
 			| GradNode::Operation(_)
 			| GradNode::FlowLinearState { .. }
@@ -238,6 +237,8 @@ impl GradNode {
 			| GradNode::Mamba3Preprocess(_)
 			| GradNode::Mamba3Siso(_)
 			| GradNode::Mamba3Mimo(_) => {}
+			#[cfg(feature = "audio")]
+			GradNode::Audio(_) => {}
 		}
 		Ok(())
 	}

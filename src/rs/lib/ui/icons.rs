@@ -57,6 +57,118 @@ pub(super) fn draw(
 		};
 	}
 	match kind {
+		UiIcon::None => {}
+		UiIcon::Mesh => {
+			let left = cx - span;
+			let right = cx + span;
+			let top = cy - span * 0.82;
+			let bottom = cy + span * 0.82;
+			line!(left, bottom, cx, top);
+			line!(cx, top, right, bottom);
+			line!(right, bottom, left, bottom);
+			line!(left, bottom, cx, cy + span * 0.1);
+			line!(cx, cy + span * 0.1, right, bottom);
+			line!(cx, top, cx, cy + span * 0.1);
+		}
+		UiIcon::Group => {
+			let half = (span * 0.38).round().max(2.0) as u32;
+			let root = PixelRect::new(
+				cx.round() as i32 - half as i32,
+				(cy - span).round() as i32,
+				half * 2,
+				half * 2,
+			);
+			outline!(root.x, root.y, root.w, root.h, 0.0);
+			let leaf_y = cy + span * 0.55;
+			for x in [cx - span * 0.55, cx + span * 0.55] {
+				let leaf = PixelRect::new(
+					x.round() as i32 - half as i32,
+					leaf_y.round() as i32 - half as i32,
+					half * 2,
+					half * 2,
+				);
+				outline!(leaf.x, leaf.y, leaf.w, leaf.h, 0.0);
+				let mid_x = (x + cx) * 0.5;
+				line!(cx, cy - span * 0.24, cx, mid_x);
+				line!(x, mid_x, x, leaf_y - half as f32);
+				line!(cx, mid_x, x, mid_x);
+			}
+		}
+		UiIcon::Node => {
+			let half = (span * 0.62).round().max(2.0) as u32;
+			outline!(
+				cx.round() as i32 - half as i32,
+				cy.round() as i32 - half as i32,
+				half * 2,
+				half * 2,
+				0.0
+			);
+		}
+		UiIcon::Camera => {
+			let body = PixelRect::new(
+				(cx - span).round() as i32,
+				(cy - span * 0.55).round() as i32,
+				(span * 1.35).round().max(3.0) as u32,
+				(span * 1.1).round().max(3.0) as u32,
+			);
+			outline!(body.x, body.y, body.w, body.h, 0.0);
+			let right = body.x as f32 + body.w as f32;
+			line!(right, cy - span * 0.3, cx + span, cy - span * 0.7);
+			line!(cx + span, cy - span * 0.7, cx + span, cy + span * 0.7);
+			line!(cx + span, cy + span * 0.7, right, cy + span * 0.3);
+		}
+		UiIcon::Light => {
+			let r = (span * 0.5).round().max(2.0);
+			let diameter = (r * 2.0).round() as u32;
+			outline!(
+				cx.round() as i32 - r as i32,
+				(cy + span * 0.1).round() as i32 - r as i32,
+				diameter,
+				diameter,
+				r
+			);
+			line!(cx, cy - span, cx, cy - span * 0.55);
+			line!(
+				cx - span * 0.72,
+				cy - span * 0.72,
+				cx - span * 0.4,
+				cy - span * 0.4
+			);
+			line!(
+				cx + span * 0.72,
+				cy - span * 0.72,
+				cx + span * 0.4,
+				cy - span * 0.4
+			);
+		}
+		UiIcon::Eye | UiIcon::EyeOff => {
+			let left = cx - span;
+			let right = cx + span;
+			line!(left, cy, cx, cy - span * 0.62);
+			line!(cx, cy - span * 0.62, right, cy);
+			line!(right, cy, cx, cy + span * 0.62);
+			line!(cx, cy + span * 0.62, left, cy);
+			let pupil = (span * 0.42).round().max(2.0) as u32;
+			commands.push(UiCmd::Rect {
+				rect: PixelRect::new(
+					cx.round() as i32 - pupil as i32 / 2,
+					cy.round() as i32 - pupil as i32 / 2,
+					pupil,
+					pupil,
+				),
+				color: icon,
+				clip: bounds,
+				corner_radius: pupil as f32 * 0.5,
+			});
+			if kind == UiIcon::EyeOff {
+				line!(
+					cx - span * 1.05,
+					cy + span * 0.8,
+					cx + span * 1.05,
+					cy - span * 0.8
+				);
+			}
+		}
 		UiIcon::Previous | UiIcon::Next => {
 			let direction = if kind == UiIcon::Previous { -1.0 } else { 1.0 };
 			let tail = cx - direction * span;

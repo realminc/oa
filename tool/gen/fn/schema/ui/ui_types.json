@@ -3,7 +3,7 @@
 	"domain": "ui",
 	"family": "ui_types",
 	"imports": [
-		"use super::{FontId, PixelRect, UiDirection};",
+		"use super::{FontId, PixelRect, UiDirection, UiIcon};",
 		"use crate::Color;"
 	],
 	"types": [
@@ -137,6 +137,12 @@
 					"type": "bool",
 					"visibility": "pub",
 					"doc": "False to render greyed out."
+				},
+				{
+					"name": "icon",
+					"type": "UiIcon",
+					"visibility": "pub",
+					"doc": "Optional leading node-kind icon (`UiIcon::None` hides it)."
 				}
 			],
 			"variants": [],

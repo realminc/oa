@@ -1,9 +1,13 @@
 //! Donor viewerApplication.cpp header geometry and popup actions.
 //! Mechanical port; SDL requests borrow the window retained by Presenter.
 
-use super::{MediaState, OpenFileRequest, ViewerAudioView, ViewerCanvasBackground, ViewerConfig};
+use super::{
+	MediaState, OpenFileRequest, ViewerAudioView, ViewerCanvasBackground, ViewerConfig,
+	model_mode::DISPLAY_MODES,
+};
 use crate::Result;
-use crate::input::Navigation;
+use crate::input::{CameraPreset, Navigation};
+use crate::render::GlbDisplayMode;
 use crate::runtime::{SdlWindow, window_decoration as metrics};
 use crate::ui::{PixelRect, Ui, UiIcon, UiIconButtonStyle, UiPopupConfig};
 
@@ -85,8 +89,12 @@ pub(super) fn render(
 		);
 	}
 	let visual = media.has_visual_content();
+	let model_mode = matches!(media, MediaState::Model(_));
 	let audio = matches!(media, MediaState::Audio { .. });
-	let count = 8 + usize::from(visual) * 3 + usize::from(audio) * 3;
+	let count = 8
+		+ usize::from(visual || model_mode) * 3
+		+ usize::from(model_mode) * (CameraPreset::ALL.len() + DISPLAY_MODES.len() + 1)
+		+ usize::from(audio) * 3;
 	let scale = (scale[0] + scale[1]) * 0.5;
 	if ui.begin_popup(
 		"viewer-window-menu",
@@ -142,7 +150,7 @@ pub(super) fn render(
 		) {
 			config.motion_speed = config.motion_speed.next();
 		}
-		if visual {
+		if visual || model_mode {
 			if ui.menu_item(
 				"Dark Canvas (B)",
 				config.canvas_background == ViewerCanvasBackground::Dark,
@@ -159,6 +167,30 @@ pub(super) fn render(
 			}
 			if ui.menu_item("Grid (G)", config.show_canvas_grid, true) {
 				config.show_canvas_grid = !config.show_canvas_grid;
+			}
+		}
+		if let MediaState::Model(model) = media {
+			for (_, mode, _, label) in DISPLAY_MODES {
+				if ui.menu_item(label, model.display_mode() == mode, true) {
+					model.set_display_mode(mode);
+				}
+			}
+			if ui.menu_item(
+				"Post FX (P)",
+				model.post_enabled(),
+				model.display_mode() == GlbDisplayMode::Rendered,
+			) {
+				model.toggle_post();
+			}
+			for preset in CameraPreset::ALL {
+				if ui.menu_item(
+					&format!("Camera: {}", preset.label()),
+					config.camera_preset == preset,
+					true,
+				) {
+					config.camera_preset = preset;
+					model.set_camera_preset(preset);
+				}
 			}
 		}
 		if let MediaState::Audio {

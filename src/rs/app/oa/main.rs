@@ -13,6 +13,7 @@ mod tune;
 #[derive(Default)]
 struct Args {
 	path: String,
+	screenshot: String,
 	layout: String,
 	camera: u32,
 	window: bool,
@@ -25,12 +26,12 @@ struct Args {
 fn main() -> Result<(), Box<dyn Error>> {
 	let mut cli: Cli<Args> = Cli::new("oa", "OA GPU compute runtime");
 	{
-		let view = cli.add_subcommand("view", "open an image, video, or audio file in the viewer");
-		view.add_positional(
-			"path",
-			|a: &mut Args| &mut a.path,
-			"media file to open",
-			true,
+		let view = cli.add_subcommand("view", "open a GLB model, image, video, or audio file");
+		view.add_positional("path", |a: &mut Args| &mut a.path, "file to open", true);
+		view.add_option(
+			"--screenshot",
+			|a: &mut Args| &mut a.screenshot,
+			"save a headless 1280×720 GLB screenshot to this image path",
 		);
 	}
 	{
@@ -105,6 +106,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 		return Err("invalid command line (see `oa --help`)".into());
 	}
 	match cli.active_subcommand() {
+		"view" if !cli.config().screenshot.is_empty() => Ok(Viewer::save_model_screenshot(
+			&cli.config().path,
+			&cli.config().screenshot,
+			1280,
+			720,
+		)?),
 		"view" => Ok(Viewer::preview(&cli.config().path)?),
 		"record" => Ok(record::run(cli.config().camera)?),
 		"capture" => Ok(record::capture(

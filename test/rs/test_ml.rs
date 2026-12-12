@@ -99,3 +99,6 @@ mod onnx;
 
 #[path = "ml/test_trading.rs"]
 mod trading;
+
+#[path = "ml/test_distributed.rs"]
+mod distributed;

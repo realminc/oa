@@ -7,11 +7,14 @@ use crate::{Color, Result};
 
 /// Preserve the donor's image-space guide geometry and background composition.
 /// Donor: `oa::Viewer::renderVisualWorkspace` (mechanical Rust adaptation).
+///
+/// `zoom` is the content scale factor driving decimal grid spacing; the 3-D
+/// model viewport passes `1.0` for screen-space parity at rest.
 pub fn draw_canvas_background(
 	ui: &mut Ui<'_>,
 	rect: PixelRect,
 	destination: PixelRect,
-	navigation: &Navigation,
+	zoom: f32,
 	content_scale: f32,
 	allow_grid: bool,
 	config: &ViewerConfig,
@@ -21,7 +24,7 @@ pub fn draw_canvas_background(
 	if !gradient && !draw_grid {
 		return Ok(());
 	}
-	let mut minor_spacing = 100.0 * navigation.zoom();
+	let mut minor_spacing = 100.0 * zoom;
 	for _ in 0..8 {
 		if minor_spacing >= 8.0 {
 			break;

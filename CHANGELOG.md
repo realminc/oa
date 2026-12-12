@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.23.0
+
+- Add `.gltf` document loading with `data:` URI and relative-file resource
+  resolution beside the existing GLB path, and admit
+  `KHR_materials_unlit`, `KHR_materials_emissive_strength`, and
+  `KHR_texture_transform` plus additional vertex streams (`TEXCOORD_1`,
+  vertex colors, skinning attributes, custom attributes) so real-world
+  exports load in the model viewer.
+- Add a linear half-float HDR post chain for the rendered model view —
+  exposure, Khronos PBR Neutral tone mapping, chromatic aberration,
+  corner vignette, and spatial dither resolved in a dedicated pass and
+  toggled with `7`; exposure, vignette and chroma are tunable from the
+  persp camera panel.
+- Add Vulkan MSAA (4x/2x with single-sample fallback), depth-only SSAO
+  with strength and radius controls, and filtered key-light shadows for
+  opaque and cutout geometry with a toggleable ground receiver.
+- Add EXR studio lighting: a 2:1 OpenEXR panorama decodes through
+  `oiiotool` and drives the rendered dome, with a procedural dome
+  fallback.
+- Generate Vulkan mip chains for glTF samplers, fit texture previews to
+  the residency budget, reuse packed geometry across display modes, and
+  keep large scenes responsive while loading.
+- Remove the scene-relative camera dolly cap in model mode; near/far
+  planes rescale with the live orbit distance so arbitrarily large
+  scenes stay navigable.
+
 ## 0.22.0
 
 - Add per-module Cargo feature flags (`ml`, `audio`, `audio-io`, `crypto`,

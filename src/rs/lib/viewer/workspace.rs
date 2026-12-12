@@ -246,9 +246,6 @@ impl<T: WorkspaceItem> WorkspaceItem for SharedItem<T> {
 pub struct Workspace {
 	root: WorkspaceNode,
 	items: Vec<Box<dyn WorkspaceItem>>,
-	/// (item id, leaf rect) pairs from the last rendered frame; pointer events
-	/// are routed to the leaf whose rect contains the cursor.
-	hits: Vec<(String, PixelRect)>,
 	/// Leaf geometry from the current render pass; tab drops resolve against
 	/// these rects once the dock walk completes.
 	panes: Vec<PaneHit>,
@@ -257,6 +254,12 @@ pub struct Workspace {
 	drops: Vec<(String, i32, i32)>,
 	/// Item that owns key/text events; set when a pane is clicked.
 	focused: Option<String>,
+	/// Leaf that owns the in-flight pointer drag; set on `MouseDown`, cleared
+	/// on `MouseUp`, so drags keep routing across pane boundaries.
+	pointer_capture: Option<String>,
+	/// (item id, content rect) pairs from the last rendered frame — the leaf
+	/// rect minus its tab bar.
+	content_rects: Vec<(String, PixelRect)>,
 }
 
 /// One rendered leaf pane's geometry.
@@ -275,10 +278,11 @@ impl Workspace {
 		Self {
 			root,
 			items: Vec::new(),
-			hits: Vec::new(),
 			panes: Vec::new(),
 			drops: Vec::new(),
 			focused: None,
+			pointer_capture: None,
+			content_rects: Vec::new(),
 		}
 	}
 
@@ -346,6 +350,22 @@ impl Workspace {
 		self.items.iter().map(|i| i.id())
 	}
 
+	/// Content rect (leaf minus tab bar) that `id`'s pane received during the
+	/// last [`Workspace::render`] call.
+	#[must_use]
+	pub fn item_rect(&self, id: &str) -> Option<PixelRect> {
+		self
+			.content_rects
+			.iter()
+			.find(|(item_id, _)| item_id == id)
+			.map(|(_, rect)| *rect)
+	}
+
+	/// Move key/text focus to `id` without a pointer press.
+	pub fn focus(&mut self, id: &str) {
+		self.focused = Some(id.to_owned());
+	}
+
 	/// Serialize the dock tree (no item content) to a JSON document.
 	pub fn to_json(&self) -> Result<String> {
 		let document = serde_json::json!({
@@ -377,18 +397,18 @@ impl Workspace {
 	/// Record one frame: walk the dock tree over `rect`, driving `split_pane`
 	/// and `tab_bar`, then render each leaf's selected item.
 	pub fn render(&mut self, ui: &mut Ui<'_>, rect: PixelRect) -> Result<()> {
-		self.hits.clear();
 		self.panes.clear();
 		self.drops.clear();
+		self.content_rects.clear();
 		let pointer = [ui.input().pointer_x, ui.input().pointer_y];
 		let tab_drag_active = tab_drag_active(&self.root);
 		render_node(
 			&mut self.root,
 			&mut DockFrame {
 				items: &mut self.items,
-				hits: &mut self.hits,
 				panes: &mut self.panes,
 				drops: &mut self.drops,
+				content_rects: &mut self.content_rects,
 				tab_drag_active,
 				pointer,
 			},
@@ -500,8 +520,9 @@ impl Workspace {
 	}
 
 	/// Route a UI-space input event: pointer events go to the leaf under the
-	/// cursor (and move focus there on press); key and text events go to the
-	/// focused leaf.
+	/// cursor (and move focus there on press); while a drag is in flight the
+	/// leaf that received the press keeps the events across pane boundaries;
+	/// key and text events go to the focused leaf.
 	pub fn route_event(&mut self, event: &InputEvent) -> Result<()> {
 		let is_pointer = matches!(
 			event.kind,
@@ -511,8 +532,10 @@ impl Workspace {
 				| InputEventKind::MouseScroll
 		);
 		let target = if is_pointer {
+			// Hit-test content rects (leaf minus tab bar) so presses on a tab
+			// are owned by the tab_bar widget and do not reach the item.
 			let hit = self
-				.hits
+				.content_rects
 				.iter()
 				.find(|(_, rect)| {
 					let px = event.mouse_x as i32;
@@ -520,13 +543,26 @@ impl Workspace {
 					px >= rect.x && py >= rect.y && px < rect.x + rect.w as i32 && py < rect.y + rect.h as i32
 				})
 				.map(|(id, _)| id.clone());
-			if matches!(event.kind, InputEventKind::MouseDown)
-				&& event.button == 1
-				&& let Some(id) = &hit
-			{
-				self.focused = Some(id.clone());
+			match event.kind {
+				InputEventKind::MouseDown => {
+					self.pointer_capture = hit.clone();
+					if event.button == 1
+						&& let Some(id) = &hit
+					{
+						self.focused = Some(id.clone());
+					}
+					hit.or_else(|| self.focused.clone())
+				}
+				InputEventKind::MouseUp => {
+					let target = self.pointer_capture.take().or(hit);
+					target.or_else(|| self.focused.clone())
+				}
+				_ => self
+					.pointer_capture
+					.clone()
+					.or(hit)
+					.or_else(|| self.focused.clone()),
 			}
-			hit.or_else(|| self.focused.clone())
 		} else {
 			self.focused.clone()
 		};
@@ -581,9 +617,10 @@ impl ViewerLiveSource for Workspace {
 /// Per-frame out-params threaded through the dock walk.
 struct DockFrame<'a> {
 	items: &'a mut [Box<dyn WorkspaceItem>],
-	hits: &'a mut Vec<(String, PixelRect)>,
 	panes: &'a mut Vec<PaneHit>,
 	drops: &'a mut Vec<(String, i32, i32)>,
+	/// (item id, content rect) for each rendered leaf this frame.
+	content_rects: &'a mut Vec<(String, PixelRect)>,
 	/// Whether a tab is held anywhere in the dock; drives the drop-zone
 	/// preview on leaves other than the drag source.
 	tab_drag_active: bool,
@@ -738,7 +775,7 @@ fn render_node(
 			}
 			let selected = state.selected.clamp(0, tabs.len().saturating_sub(1) as i32);
 			if let Some(tab_id) = tabs.get(selected.max(0) as usize).cloned() {
-				frame.hits.push((tab_id.clone(), rect));
+				frame.content_rects.push((tab_id.clone(), content_rect));
 				if let Some(item) = frame.items.iter_mut().find(|i| i.id() == tab_id) {
 					ui.begin_panel(&format!("{path}/pane"), content_rect);
 					let result = item.render(ui, content_rect);

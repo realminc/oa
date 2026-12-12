@@ -85,6 +85,96 @@
 			"variants": [],
 			"defaults": null,
 			"default_variant": null
+		},
+		{
+			"class": "config",
+			"name": "CameraNavigationConfig",
+			"kind": "struct",
+			"visibility": "pub",
+			"derive": [
+				"Clone",
+				"Copy",
+				"Debug",
+				"PartialEq"
+			],
+			"doc": "3-D viewport camera navigation bindings and sensitivities.",
+			"fields": [
+				{
+					"name": "orbit_button",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "Mouse button starting an orbit drag; 1 = left, 2 = middle, 3 = right."
+				},
+				{
+					"name": "orbit_modifiers",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "InputModifiers bits that must be held while orbit_button is pressed."
+				},
+				{
+					"name": "pan_button",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "Mouse button starting a pan (track) drag."
+				},
+				{
+					"name": "pan_modifiers",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "InputModifiers bits required with pan_button."
+				},
+				{
+					"name": "pan_alternate_button",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "Optional second pan binding (for example Shift+LMB); 0 disables it."
+				},
+				{
+					"name": "pan_alternate_modifiers",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "InputModifiers bits required with pan_alternate_button."
+				},
+				{
+					"name": "dolly_button",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "Mouse button starting a dolly drag."
+				},
+				{
+					"name": "dolly_modifiers",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "InputModifiers bits required with dolly_button."
+				},
+				{
+					"name": "dolly_axis",
+					"type": "u32",
+					"visibility": "pub",
+					"doc": "Dolly drag axis: 0 = vertical (Max/Blender), 1 = horizontal (Maya)."
+				},
+				{
+					"name": "dolly_drag_scale",
+					"type": "f32",
+					"visibility": "pub",
+					"doc": "Signed log-distance change per full viewport-span drag; positive axis deltas dolly out when this is positive."
+				},
+				{
+					"name": "wheel_dolly_scale",
+					"type": "f32",
+					"visibility": "pub",
+					"doc": "Signed log-distance change per wheel scroll_y unit; negative values dolly in on scroll-up."
+				},
+				{
+					"name": "orbit_degrees_per_viewport",
+					"type": "f32",
+					"visibility": "pub",
+					"doc": "Yaw/pitch degrees mapped to one viewport-height drag."
+				}
+			],
+			"variants": [],
+			"defaults": null,
+			"default_variant": null
 		}
 	]
 }

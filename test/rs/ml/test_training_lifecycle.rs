@@ -851,6 +851,47 @@ test_vk!(
 		);
 		assert!(validation_loss.result() < evaluated.loss);
 		assert_eq!(validation.last_result().samples, 5);
+
+		let custom_model = Linear::new_with_seed(1, 1, 0)?;
+		let mut custom_optimizer = Sgd::new(custom_model.all_parameters()?, 0.05, 0.0, 0.0)?;
+		let mut batch_order = Vec::new();
+		let custom_history =
+			Training::new_eager(&runtime, &mut custom_optimizer, TrainingConfig::default())?.fit_with(
+				2,
+				3,
+				|epoch, index| {
+					batch_order.push((epoch, index));
+					if index == 0 {
+						loader.reset_epoch(epoch)?;
+					}
+					loader
+						.next_batch()?
+						.ok_or_else(|| oa::Error::internal("missing regression batch"))
+				},
+				|batch| {
+					let target = batch
+						.y
+						.as_ref()
+						.ok_or_else(|| oa::Error::internal("missing regression target"))?;
+					loss::mse(&custom_model.forward(&batch.x)?, target)
+				},
+			)?;
+		assert_eq!(
+			batch_order,
+			[(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)]
+		);
+		assert_eq!(
+			custom_history.snapshot.step_count(),
+			history.snapshot.step_count()
+		);
+		assert_eq!(
+			custom_history.snapshot.total_samples(),
+			history.snapshot.total_samples()
+		);
+		assert_eq!(
+			custom_model.forward(dataset.x())?.read_f32()?,
+			model.forward(dataset.x())?.read_f32()?
+		);
 		Ok(())
 	}
 );

@@ -3,6 +3,7 @@
 mod autograd;
 pub mod byte;
 mod checkpoint;
+pub mod distributed;
 pub mod flow;
 pub mod loss;
 pub mod matrix;
@@ -37,6 +38,9 @@ pub use checkpoint::{
 	DenseArtifactTensor, ModuleArtifact, ModuleArtifactMetadata, save_dense_artifact,
 	save_module_artifact,
 };
+pub use distributed::{InProcessGroup, ProcessGroup, ReduceOp};
+#[cfg(feature = "net")]
+pub use distributed::{TcpProcessGroup, TcpRendezvous};
 pub use matrix::{QuantMatrix, Quantization, UpsampleMode};
 #[cfg(feature = "net")]
 pub use mcp_training::{McpTraining, McpTrainingConfig};

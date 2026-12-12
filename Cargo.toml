@@ -1,6 +1,6 @@
 [package]
 name = "oarust"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 rust-version = "1.98"
 autotests = false
@@ -141,13 +141,13 @@ net = ["dep:socket2", "dep:getrandom"]
 anim = []
 window = ["dep:sdl3"]
 bundled-sdl = ["sdl3?/build-from-source-static"]
-render = ["image", "dep:image-codec"]
+render = ["image", "dep:image-codec", "dep:serde"]
 video = ["audio", "render"]
 media = ["video", "audio-io"]
 vision = ["image"]
 ui = ["window", "render", "dep:rustybuzz", "dep:image-codec"]
 plot = ["ui", "render", "image"]
-viewer = ["ui", "window", "render", "audio-io", "media", "ml"]
+viewer = ["ui", "window", "render", "audio-io", "media", "ml", "dep:tempfile"]
 
 [package.metadata.docs.rs]
 # docs.rs has no PipeWire/libspa headers; the vendored SDL3 build is
@@ -162,6 +162,7 @@ sdl3 = { version = "0.20", features = ["use-pkg-config"], optional = true }
 bitflags = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 smallvec = "1"
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
 unicode-normalization = "0.1"
 unicode-general-category = "1"
@@ -188,6 +189,7 @@ ml-dsa = { version = "0.1.1", default-features = false, optional = true, feature
 socket2 = { version = "0.5.10", optional = true }
 rustybuzz = { version = "0.20.1", optional = true }
 libloading = "0.8.9"
+tempfile = { version = "3.27.0", optional = true }
 
 [build-dependencies]
 serde_json = "1"

@@ -21,9 +21,9 @@ use super::{
 	Buffer, BufferBinding, ClockCalibration, ComputeDispatch, DeferredRetirement, Device,
 	DevicePhysical, Event, ExecutionPlan, GraphicsPipeline, Instance, MeshBuffer, NativeRgbaImage,
 	OptionalSemanticDispatch, PushConstant, RecordedCommandBuffer, RenderTarget, RetirementService,
-	RetirementTicket, SceneDrawCmd, SecretBuffer, SecretErasure, SemanticDispatch, Storage,
-	SurfaceDescriptorArena, SurfaceDescriptorLayouts, Timer, UnlitDescriptorArena,
-	UnlitDescriptorLayouts,
+	RetirementTicket, SceneDrawCmd, SceneGridDraw, ScenePostDraw, SecretBuffer, SecretErasure,
+	SemanticDispatch, Storage, SurfaceDescriptorArena, SurfaceDescriptorLayouts, Timer,
+	UnlitDescriptorArena, UnlitDescriptorLayouts,
 	device::logical::command::RecordedBatch,
 	log::{LogSelection, Logger},
 	session::ExecutionSession,
@@ -2284,85 +2284,97 @@ impl RuntimeHandle {
 		storage: &Storage,
 		width: u32,
 		height: u32,
+		srgb: bool,
 	) -> Result<Rc<NativeRgbaImage>> {
-		// A new host-written capture buffer has no GPU producer. Do not wait
-		// unrelated encode/preview work before uploading it. Device-produced
-		// buffers still flush and wait for their exact producing event.
+		self.upload_native_rgba_texture(storage, width, height, srgb, false)
+	}
+
+	pub(crate) fn upload_native_rgba_texture(
+		&self,
+		storage: &Storage,
+		width: u32,
+		height: u32,
+		srgb: bool,
+		mipmapped: bool,
+	) -> Result<Rc<NativeRgbaImage>> {
+		let format = if srgb {
+			vk::Format::R8G8B8A8_SRGB
+		} else {
+			vk::Format::R8G8B8A8_UNORM
+		};
+		self.upload_native_image(storage, width, height, format, mipmapped)
+	}
+
+	#[cfg(feature = "viewer")]
+	pub(crate) fn upload_native_hdr_image(
+		&self,
+		storage: &Storage,
+		width: u32,
+		height: u32,
+	) -> Result<Rc<NativeRgbaImage>> {
+		self.upload_native_image(
+			storage,
+			width,
+			height,
+			vk::Format::R16G16B16A16_SFLOAT,
+			false,
+		)
+	}
+
+	fn upload_native_image(
+		&self,
+		storage: &Storage,
+		width: u32,
+		height: u32,
+		format: vk::Format,
+		mipmapped: bool,
+	) -> Result<Rc<NativeRgbaImage>> {
+		// Host-written storage has no GPU producer. Device-produced storage
+		// still flushes and waits for its exact producing event.
 		if storage.needs_flush() {
 			self.flush()?;
 		}
 		storage.wait_ready()?;
 		let mut state = self.state.borrow_mut();
-		let image = Rc::new(NativeRgbaImage::new(&state.device, width, height)?);
+		if format != vk::Format::R8G8B8A8_UNORM {
+			let physical = state.device.physical();
+			if physical.graphics_queue_family != Some(physical.compute_queue_family)
+				|| !state.device.has_graphics_queue()
+			{
+				return Err(Error::missing_capability(
+					"sampled color image requires one shared compute and graphics queue",
+				));
+			}
+		}
+		let can_blit = mipmapped
+			&& state.device.has_graphics_queue()
+			&& state.device.physical().graphics_queue_family
+				== Some(state.device.physical().compute_queue_family)
+			&& state.device.optimal_format_supports(
+				format,
+				vk::FormatFeatureFlagBits::BLIT_SRC_BIT
+					| vk::FormatFeatureFlagBits::BLIT_DST_BIT
+					| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+			);
+		let mip_levels = if can_blit {
+			width.max(height).ilog2() + 1
+		} else {
+			1
+		};
+		let image = Rc::new(NativeRgbaImage::new(
+			&state.device,
+			width,
+			height,
+			format,
+			mip_levels,
+		)?);
 		let buffer = storage
 			.buffer()
 			.ok_or_else(|| {
 				Error::failed_precondition("native Texture upload requires non-empty storage")
 			})?
 			.raw();
-		let handle = image.handle;
-		let command = state.device.record_compute_commands(|command| {
-			let range = vk::ImageSubresourceRange::new()
-				.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-				.set_level_count(1)
-				.set_layer_count(1);
-			let to_transfer = vk::ImageMemoryBarrier2::new()
-				.set_src_stage_mask(vk::PipelineStageFlagBits2::NONE)
-				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
-				.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
-				.set_old_layout(vk::ImageLayout::UNDEFINED)
-				.set_new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-				.set_image(handle)
-				.set_subresource_range(range);
-			let barriers = [to_transfer];
-			unsafe {
-				state.device.pipeline_barrier(
-					command,
-					&(vk::DependencyInfo::new()
-						.set_image_memory_barriers(&barriers)
-						.map_err(Error::from)?),
-				)?;
-			}
-			let copy = vk::BufferImageCopy::new()
-				.set_image_subresource(
-					vk::ImageSubresourceLayers::new()
-						.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-						.set_layer_count(1),
-				)
-				.set_image_extent(vk::Extent3D {
-					width,
-					height,
-					depth: 1,
-				});
-			unsafe {
-				state.device.cmd_copy_buffer_to_image(
-					command,
-					buffer,
-					handle,
-					vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-					&[copy],
-				)
-			}?;
-			let to_read = vk::ImageMemoryBarrier2::new()
-				.set_src_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
-				.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
-				.set_dst_stage_mask(vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT)
-				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
-				.set_old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-				.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-				.set_image(handle)
-				.set_subresource_range(range);
-			let barriers = [to_read];
-			unsafe {
-				state.device.pipeline_barrier(
-					command,
-					&(vk::DependencyInfo::new()
-						.set_image_memory_barriers(&barriers)
-						.map_err(Error::from)?),
-				)?;
-			}
-			Ok(())
-		})?;
+		let command = image.record_upload(buffer)?;
 		let event = submit_recorded(&mut state, command)?;
 		drop(state);
 		event.wait()?;
@@ -2728,6 +2740,8 @@ impl RuntimeHandle {
 		pipeline_layout: vk::PipelineLayout,
 		scene_set: vk::DescriptorSet,
 		draws: &[SceneDrawCmd],
+		grid: Option<&SceneGridDraw>,
+		post: &ScenePostDraw,
 	) -> Result<Event> {
 		let mut state = self.state.borrow_mut();
 		let command = state.device.record_scene_frame(
@@ -2741,6 +2755,8 @@ impl RuntimeHandle {
 			pipeline_layout,
 			scene_set,
 			draws,
+			grid,
+			post,
 		)?;
 		submit_recorded(&mut state, command)
 	}
@@ -2755,21 +2771,47 @@ impl RuntimeHandle {
 		self.state.borrow().device.create_canvas_grid_pipeline()
 	}
 
+	/// Create the world-space ground-grid Vulkan pipeline for scene frames.
+	pub(crate) fn create_scene_grid_pipeline(&self) -> Result<GraphicsPipeline> {
+		self.state.borrow().device.create_scene_grid_pipeline()
+	}
+
+	/// Create the HDR → display resolve Vulkan pipeline for scene frames.
+	pub(crate) fn create_scene_post_pipeline(
+		&self,
+		sampler_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_post_pipeline(sampler_layout, scene_layout)
+	}
+
 	/// Create the owned descriptor set layouts for the unlit pipeline.
-	pub(crate) fn create_unlit_descriptor_layouts(&self) -> Result<UnlitDescriptorLayouts> {
-		self.state.borrow().device.create_unlit_descriptor_layouts()
+	pub(crate) fn create_unlit_descriptor_layouts(
+		&self,
+		with_depth: bool,
+	) -> Result<UnlitDescriptorLayouts> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_unlit_descriptor_layouts(with_depth)
 	}
 
 	pub(crate) fn create_unlit_descriptor_arena(
 		&self,
 		layout: vk::DescriptorSetLayout,
 		set_count: u32,
+		with_depth: bool,
 	) -> Result<UnlitDescriptorArena> {
 		self
 			.state
 			.borrow()
 			.device
-			.create_unlit_descriptor_arena(layout, set_count)
+			.create_unlit_descriptor_arena(layout, set_count, with_depth)
 	}
 
 	/// Create the owned descriptor set layouts for the Surface pipeline.
@@ -2821,10 +2863,32 @@ impl RuntimeHandle {
 			.create_surface_pipeline(scene_layout, material_layout)
 	}
 
+	pub(crate) fn create_surface_wire_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_surface_wire_pipeline(layout)
+	}
+
 	/// Create the Surface transparent-blend pipeline, borrowing the device.
 	///
 	/// Reuses the `layout` from the opaque Surface pipeline so the
 	/// descriptor sets remain compatible.
+	pub(crate) fn create_scene_shadow_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_shadow_pipeline(layout)
+	}
+
 	pub(crate) fn create_surface_blend_pipeline(
 		&self,
 		layout: vk::PipelineLayout,
@@ -2834,6 +2898,27 @@ impl RuntimeHandle {
 			.borrow()
 			.device
 			.create_surface_blend_pipeline(layout)
+	}
+
+	pub(crate) fn scene_multisample(
+		&self,
+		width: u32,
+		height: u32,
+	) -> Option<(vk::SampleCountFlags, vk::ResolveModeFlags)> {
+		self.state.borrow().device.scene_multisample(width, height)
+	}
+
+	pub(crate) fn create_multisampled_surface_pipelines(
+		&self,
+		scene_layout: vk::DescriptorSetLayout,
+		material_layout: vk::DescriptorSetLayout,
+		samples: vk::SampleCountFlags,
+	) -> Result<[GraphicsPipeline; 3]> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_multisampled_surface_pipelines(scene_layout, material_layout, samples)
 	}
 
 	pub(crate) fn create_storage(&self, bytes: &[u8]) -> Result<Storage> {

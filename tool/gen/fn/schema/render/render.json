@@ -52,6 +52,36 @@
       "source": "src/slang/render/vertex_color_lit.frag.slang",
       "stage": "fragment",
       "push_fields": []
+    },
+    {
+      "stable_id": 697, "name": "scene_grid_vert", "fusion_class": "opaque", "kernel_id": "RenderSceneGridVert",
+      "source": "src/slang/render/scene_grid.vert.slang",
+      "stage": "vertex",
+      "push_fields": [["model_view_projection", "float4x4"],["grid", "float4"],["origin", "float4"],["colors", "uint4"]]
+    },
+    {
+      "stable_id": 698, "name": "scene_grid_frag", "fusion_class": "opaque", "kernel_id": "RenderSceneGridFrag",
+      "source": "src/slang/render/scene_grid.frag.slang",
+      "stage": "fragment",
+      "push_fields": [["model_view_projection", "float4x4"],["grid", "float4"],["origin", "float4"],["colors", "uint4"]]
+    },
+    {
+      "stable_id": 826, "name": "scene_post_vert", "fusion_class": "opaque", "kernel_id": "RenderScenePostVert",
+      "source": "src/slang/render/scene_post.vert.slang",
+      "stage": "vertex",
+      "push_fields": []
+    },
+    {
+      "stable_id": 827, "name": "scene_post_frag", "fusion_class": "opaque", "kernel_id": "RenderScenePostFrag",
+      "source": "src/slang/render/scene_post.frag.slang",
+      "stage": "fragment",
+      "push_fields": [["flags", "uint32"], ["exposure", "float32"], ["vignette", "float32"], ["chroma", "float32"], ["occlusion", "float32"], ["projection_x", "float32"], ["projection_y", "float32"], ["projection_zz", "float32"], ["projection_tz", "float32"], ["projection_zw", "float32"], ["projection_tw", "float32"], ["occlusion_radius", "float32"], ["inverse_view_projection", "float4x4"], ["ground", "float4"]]
+    },
+    {
+      "stable_id": 830, "name": "scene_shadow_frag", "fusion_class": "opaque", "kernel_id": "RenderSceneShadowFrag",
+      "source": "src/slang/render/scene_shadow.frag.slang",
+      "stage": "fragment",
+      "push_fields": []
     }
   ]
 }

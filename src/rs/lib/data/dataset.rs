@@ -247,6 +247,116 @@ impl Batch {
 	}
 }
 
+/// Rank and world-size descriptor for deterministic data-parallel sharding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DistributedShard {
+	rank: usize,
+	world_size: usize,
+}
+
+impl DistributedShard {
+	/// Create a validated shard descriptor (`0 <= rank < world_size`).
+	///
+	/// # Errors
+	///
+	/// Returns `InvalidArgument` when `world_size == 0` or `rank >= world_size`.
+	pub fn new(rank: usize, world_size: usize) -> Result<Self> {
+		if world_size == 0 || rank >= world_size {
+			return Err(Error::invalid_argument(format!(
+				"invalid distributed shard: rank {rank} for world_size {world_size}"
+			)));
+		}
+		Ok(Self { rank, world_size })
+	}
+
+	/// Zero-based rank index within the shard group.
+	#[must_use]
+	pub const fn rank(self) -> usize {
+		self.rank
+	}
+
+	/// Total number of ranks sharing the dataset.
+	#[must_use]
+	pub const fn world_size(self) -> usize {
+		self.world_size
+	}
+}
+
+/// One step produced by a sharded [`DataLoader`].
+pub enum ShardedBatch {
+	/// Non-empty batch assigned to this rank for the current step.
+	Samples(Batch),
+	/// Synchronized trailing step where fewer than `world_size` samples remain
+	/// and this rank receives zero samples while still participating in collectives.
+	EmptyTail,
+}
+
+/// One host-side step produced by a sharded [`PrefetchDataLoader`].
+pub enum ShardedHostBatch {
+	/// Non-empty host batch assigned to this rank for the current step.
+	Samples(HostBatch),
+	/// Synchronized trailing step where this rank receives zero samples.
+	EmptyTail,
+}
+
+/// Return the sample indices assigned to `shard` at global `step`, or `None`
+/// once the epoch is exhausted.
+///
+/// Full global steps assign `batch_size` contiguous indices per rank. A partial
+/// trailing step (`drop_last == false`) balances the remaining `M` samples
+/// across ranks (`M / W + 1` for the first `M % W` ranks, `M / W` for the rest)
+/// and returns `&[]` for ranks that receive zero samples when `M < W` so every
+/// rank observes the exact same step count.
+#[must_use]
+pub fn shard_step_indices(
+	indices: &[i64],
+	batch_size: usize,
+	drop_last: bool,
+	shard: DistributedShard,
+	step: usize,
+) -> Option<&[i64]> {
+	if batch_size == 0 {
+		return None;
+	}
+	let global_batch = batch_size.checked_mul(shard.world_size)?;
+	let num_steps = if drop_last {
+		indices.len() / global_batch
+	} else {
+		indices.len().div_ceil(global_batch)
+	};
+	if step >= num_steps {
+		return None;
+	}
+	let global_start = step * global_batch;
+	let global_end = (global_start + global_batch).min(indices.len());
+	let global = &indices[global_start..global_end];
+	if global.len() == global_batch {
+		let start = shard.rank * batch_size;
+		Some(&global[start..start + batch_size])
+	} else {
+		let remaining = global.len();
+		let base = remaining / shard.world_size;
+		let extra = remaining % shard.world_size;
+		let start = shard.rank * base + shard.rank.min(extra);
+		let len = base + usize::from(shard.rank < extra);
+		Some(&global[start..start + len])
+	}
+}
+
+fn checked_global_batch_i64(batch_size: i32, shard: Option<DistributedShard>) -> Result<i64> {
+	let local = i64::from(batch_size);
+	match shard {
+		None => Ok(local),
+		Some(shard) => {
+			let world = i64::try_from(shard.world_size)
+				.map_err(|_| Error::out_of_range("distributed world size overflows i64"))?;
+			local
+				.checked_mul(world)
+				.ok_or_else(|| Error::out_of_range("distributed global batch size overflows i64"))
+		}
+	}
+}
+
 /// Stateful batch iterator over a borrowed [`Dataset`].
 ///
 /// Corresponds to `oa::DataLoader`.
@@ -255,6 +365,7 @@ pub struct DataLoader<'ds> {
 	config: DataLoaderConfig,
 	indices: Vec<i64>,
 	current_batch: i64,
+	shard: Option<DistributedShard>,
 }
 
 enum DatasetSource<'ds> {
@@ -410,9 +521,32 @@ impl<'ds> DataLoader<'ds> {
 			config,
 			indices: Vec::new(),
 			current_batch: 0,
+			shard: None,
 		};
 		loader.reset()?;
 		Ok(loader)
+	}
+
+	/// Partition this loader's epoch steps across `shard` using deterministic
+	/// balanced-tail slicing, resetting the batch cursor to zero.
+	///
+	/// # Errors
+	///
+	/// Returns `OutOfRange` when `batch_size * shard.world_size` overflows.
+	pub fn with_shard(mut self, shard: DistributedShard) -> Result<Self> {
+		let _ = checked_global_batch_i64(self.config.batch_size, Some(shard))?;
+		let _ = (self.config.batch_size as usize)
+			.checked_mul(shard.world_size)
+			.ok_or_else(|| Error::out_of_range("distributed global batch size overflows usize"))?;
+		self.shard = Some(shard);
+		self.current_batch = 0;
+		Ok(self)
+	}
+
+	/// Return the active distributed shard descriptor, when sharded.
+	#[must_use]
+	pub const fn shard(&self) -> Option<DistributedShard> {
+		self.shard
 	}
 
 	/// Advance to the next batch; `None` means the epoch is exhausted.
@@ -421,7 +555,19 @@ impl<'ds> DataLoader<'ds> {
 	///
 	/// Sample and collation failures are propagated without dropping samples or
 	/// advancing the batch cursor. A caller may retry or explicitly reset.
+	/// On a sharded loader, returns `FailedPrecondition` if the synchronized
+	/// trailing step yielded zero samples for this rank (`ShardedBatch::EmptyTail`);
+	/// use [`Self::next_sharded_batch`] for sharded iteration.
 	pub fn next_batch(&mut self) -> Result<Option<Batch>> {
+		if self.shard.is_some() {
+			return match self.next_sharded_batch()? {
+				None => Ok(None),
+				Some(ShardedBatch::Samples(batch)) => Ok(Some(batch)),
+				Some(ShardedBatch::EmptyTail) => Err(Error::failed_precondition(
+					"sharded DataLoader reached an empty tail step; use next_sharded_batch",
+				)),
+			};
+		}
 		if self.current_batch >= self.num_batches() {
 			return Ok(None);
 		}
@@ -434,6 +580,36 @@ impl<'ds> DataLoader<'ds> {
 			.get_batch(&self.indices[start..start + count])?;
 		self.current_batch += 1;
 		Ok(Some(batch))
+	}
+
+	/// Advance to the next sharded step; `None` means the epoch is exhausted.
+	///
+	/// # Errors
+	///
+	/// Sample and collation failures are propagated without advancing the batch
+	/// cursor.
+	pub fn next_sharded_batch(&mut self) -> Result<Option<ShardedBatch>> {
+		let Some(shard) = self.shard else {
+			return Ok(self.next_batch()?.map(ShardedBatch::Samples));
+		};
+		let step = usize::try_from(self.current_batch)
+			.map_err(|_| Error::out_of_range("data loader cursor is negative"))?;
+		let Some(slice) = shard_step_indices(
+			&self.indices,
+			self.config.batch_size as usize,
+			self.config.drop_last,
+			shard,
+			step,
+		) else {
+			return Ok(None);
+		};
+		if slice.is_empty() {
+			self.current_batch += 1;
+			return Ok(Some(ShardedBatch::EmptyTail));
+		}
+		let batch = self.dataset.get().get_batch(slice)?;
+		self.current_batch += 1;
+		Ok(Some(ShardedBatch::Samples(batch)))
 	}
 
 	/// Reset the epoch, rebuilding its index order from the configured seed.
@@ -473,10 +649,11 @@ impl<'ds> DataLoader<'ds> {
 		Ok(())
 	}
 
-	/// Number of batches in the current epoch.
+	/// Number of batches (or synchronized global steps when sharded) in the current epoch.
 	pub fn num_batches(&self) -> i64 {
 		let n = self.indices.len() as i64;
-		let b = i64::from(self.config.batch_size);
+		let b = checked_global_batch_i64(self.config.batch_size, self.shard)
+			.expect("validated batch size and shard do not overflow i64");
 		n / b + i64::from(!self.config.drop_last && n % b != 0)
 	}
 
@@ -503,7 +680,7 @@ impl<'ds> DataLoader<'ds> {
 			shuffle(&mut indices, self.config.seed.wrapping_add(epoch))?;
 		}
 		let n = indices.len() as i64;
-		let b = i64::from(self.config.batch_size);
+		let b = checked_global_batch_i64(self.config.batch_size, self.shard)?;
 		let num_batches = n / b + i64::from(!self.config.drop_last && n % b != 0);
 		if cursor < 0 || cursor > num_batches {
 			return Err(Error::invalid_argument(
@@ -1100,10 +1277,11 @@ pub struct PrefetchDataLoader {
 	dataset: Arc<dyn HostDataset>,
 	config: DataLoaderConfig,
 	prefetch_batches: usize,
-	receiver: Option<mpsc::Receiver<Result<HostBatch>>>,
+	receiver: Option<mpsc::Receiver<Result<ShardedHostBatch>>>,
 	worker: Option<JoinHandle<()>>,
 	epoch: u64,
 	current_batch: i64,
+	shard: Option<DistributedShard>,
 }
 
 impl PrefetchDataLoader {
@@ -1118,6 +1296,29 @@ impl PrefetchDataLoader {
 		config: DataLoaderConfig,
 		prefetch_batches: usize,
 	) -> Result<Self> {
+		Self::new_inner(dataset, config, prefetch_batches, None)
+	}
+
+	/// Construct a sharded prefetching loader and start the epoch-0 worker.
+	///
+	/// # Errors
+	///
+	/// Returns the errors of [`Self::new`] plus global batch overflow errors.
+	pub fn new_sharded(
+		dataset: Arc<dyn HostDataset>,
+		config: DataLoaderConfig,
+		prefetch_batches: usize,
+		shard: DistributedShard,
+	) -> Result<Self> {
+		Self::new_inner(dataset, config, prefetch_batches, Some(shard))
+	}
+
+	fn new_inner(
+		dataset: Arc<dyn HostDataset>,
+		config: DataLoaderConfig,
+		prefetch_batches: usize,
+		shard: Option<DistributedShard>,
+	) -> Result<Self> {
 		if config.batch_size <= 0 {
 			return Err(Error::invalid_argument(
 				"prefetch data loader batch size must be positive",
@@ -1128,6 +1329,12 @@ impl PrefetchDataLoader {
 				"prefetch data loader requires at least one queued batch",
 			));
 		}
+		let _ = checked_global_batch_i64(config.batch_size, shard)?;
+		if let Some(shard) = shard {
+			let _ = (config.batch_size as usize)
+				.checked_mul(shard.world_size)
+				.ok_or_else(|| Error::out_of_range("distributed global batch size overflows usize"))?;
+		}
 		let mut loader = Self {
 			dataset,
 			config,
@@ -1136,9 +1343,16 @@ impl PrefetchDataLoader {
 			worker: None,
 			epoch: 0,
 			current_batch: 0,
+			shard,
 		};
 		loader.spawn_epoch_from(0, 0)?;
 		Ok(loader)
+	}
+
+	/// Return the active distributed shard descriptor, when sharded.
+	#[must_use]
+	pub const fn shard(&self) -> Option<DistributedShard> {
+		self.shard
 	}
 
 	/// Advance to the next host batch; `None` means the epoch is exhausted.
@@ -1149,8 +1363,25 @@ impl PrefetchDataLoader {
 	///
 	/// # Errors
 	///
-	/// Returns the first worker-side sample or collation error.
+	/// Returns the first worker-side sample or collation error, or
+	/// `FailedPrecondition` if called on a sharded loader that hits an empty
+	/// trailing step.
 	pub fn next_batch(&mut self) -> Result<Option<HostBatch>> {
+		match self.next_sharded_batch()? {
+			None => Ok(None),
+			Some(ShardedHostBatch::Samples(batch)) => Ok(Some(batch)),
+			Some(ShardedHostBatch::EmptyTail) => Err(Error::failed_precondition(
+				"sharded PrefetchDataLoader reached an empty tail step; use next_sharded_batch",
+			)),
+		}
+	}
+
+	/// Advance to the next sharded host step; `None` means the epoch is exhausted.
+	///
+	/// # Errors
+	///
+	/// Returns the first worker-side sample or collation error.
+	pub fn next_sharded_batch(&mut self) -> Result<Option<ShardedHostBatch>> {
 		let Some(receiver) = &self.receiver else {
 			return Ok(None);
 		};
@@ -1182,6 +1413,21 @@ impl PrefetchDataLoader {
 			.transpose()
 	}
 
+	/// Pop the next sharded step and upload non-empty batches to `runtime`.
+	///
+	/// # Errors
+	///
+	/// Returns worker errors plus upload failures.
+	pub fn next_sharded_batch_on(&mut self, runtime: &Runtime) -> Result<Option<ShardedBatch>> {
+		match self.next_sharded_batch()? {
+			None => Ok(None),
+			Some(ShardedHostBatch::EmptyTail) => Ok(Some(ShardedBatch::EmptyTail)),
+			Some(ShardedHostBatch::Samples(batch)) => {
+				Ok(Some(ShardedBatch::Samples(batch.upload_on(runtime)?)))
+			}
+		}
+	}
+
 	/// Reset for a new data pass, deriving the shuffle order from the
 	/// configured seed mixed with the epoch number — matching
 	/// [`DataLoader::reset_epoch`]. A new worker replaces the old one;
@@ -1194,10 +1440,11 @@ impl PrefetchDataLoader {
 		self.spawn_epoch_from(epoch, 0)
 	}
 
-	/// Number of batches in the current epoch.
+	/// Number of batches (or synchronized global steps when sharded) in the current epoch.
 	pub fn num_batches(&self) -> i64 {
 		let n = self.dataset.len().max(0);
-		let b = i64::from(self.config.batch_size);
+		let b = checked_global_batch_i64(self.config.batch_size, self.shard)
+			.expect("validated batch size and shard do not overflow i64");
 		n / b + i64::from(!self.config.drop_last && n % b != 0)
 	}
 
@@ -1224,7 +1471,7 @@ impl PrefetchDataLoader {
 			shuffle(&mut indices, self.config.seed.wrapping_add(epoch))?;
 		}
 		let n = indices.len() as i64;
-		let b = i64::from(self.config.batch_size);
+		let b = checked_global_batch_i64(self.config.batch_size, self.shard)?;
 		let num_batches = n / b + i64::from(!self.config.drop_last && n % b != 0);
 		if cursor < 0 || cursor > num_batches {
 			return Err(Error::invalid_argument(
@@ -1235,28 +1482,37 @@ impl PrefetchDataLoader {
 		let dataset = Arc::clone(&self.dataset);
 		let batch_size = usize::try_from(self.config.batch_size)
 			.map_err(|_| Error::invalid_argument("batch size must fit usize"))?;
-		let start_index = (cursor as usize)
-			.checked_mul(batch_size)
-			.ok_or_else(|| Error::invalid_argument("prefetch data loader seek offset overflow"))?;
 		let drop_last = self.config.drop_last;
+		let shard = self.shard;
+		let start_step = cursor as usize;
+		let total_steps = num_batches as usize;
 		self.receiver = Some(receiver);
 		self.worker = Some(std::thread::spawn(move || {
-			let mut start = start_index;
-			while start < indices.len() {
-				let count = batch_size.min(indices.len() - start);
-				if drop_last && count < batch_size {
-					break;
-				}
-				let produced = indices[start..start + count]
-					.iter()
-					.map(|&index| dataset.get_host_sample(index))
-					.collect::<Result<Vec<_>>>()
-					.and_then(|samples| collate_host(&samples));
+			for step in start_step..total_steps {
+				let slice = if let Some(shard) = shard {
+					let Some(slice) = shard_step_indices(&indices, batch_size, drop_last, shard, step) else {
+						break;
+					};
+					slice
+				} else {
+					let start = step * batch_size;
+					let end = (start + batch_size).min(indices.len());
+					&indices[start..end]
+				};
+				let produced = if slice.is_empty() {
+					Ok(ShardedHostBatch::EmptyTail)
+				} else {
+					slice
+						.iter()
+						.map(|&index| dataset.get_host_sample(index))
+						.collect::<Result<Vec<_>>>()
+						.and_then(|samples| collate_host(&samples))
+						.map(ShardedHostBatch::Samples)
+				};
 				let keep_going = produced.is_ok();
 				if sender.send(produced).is_err() || !keep_going {
 					return;
 				}
-				start += count;
 			}
 		}));
 		self.epoch = epoch;

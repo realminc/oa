@@ -26,6 +26,11 @@ pub(crate) const UNLIT_PUSH_SIZE: u32 = 96;
 pub(crate) const SURFACE_PUSH_SIZE: u32 = 128;
 /// Canvas-grid push size (100 bytes): grid parameters, fragment stage only.
 pub(crate) const CANVAS_GRID_PUSH_SIZE: u32 = 100;
+// Push size for scene-grid: 64 (MVP) + 16 (spacing/major/fade) + 16 (origin) +
+// 16 (packed colors) = 112 bytes, vertex+fragment stages.
+pub(crate) const SCENE_GRID_PUSH_SIZE: u32 = 112;
+// Scene post settings and inverse-projection coefficients, fragment stage only.
+pub(crate) const SCENE_POST_PUSH_SIZE: u32 = 128;
 
 /// Embedded SPIR-V for the vertex-color lit vertex shader.
 static RENDER_VERT_SPV: &[u8] = include_bytes!(concat!(
@@ -63,6 +68,28 @@ static SURFACE_VERT_SPV: &[u8] =
 static SURFACE_FRAG_SPV: &[u8] =
 	include_bytes!(concat!(env!("OA_SHADER_DIR"), "/render_surface_frag.spv"));
 
+/// Embedded SPIR-V for the scene-grid vertex shader.
+static SCENE_GRID_VERT_SPV: &[u8] = include_bytes!(concat!(
+	env!("OA_SHADER_DIR"),
+	"/render_scene_grid_vert.spv"
+));
+/// Embedded SPIR-V for the scene-grid fragment shader.
+static SCENE_GRID_FRAG_SPV: &[u8] = include_bytes!(concat!(
+	env!("OA_SHADER_DIR"),
+	"/render_scene_grid_frag.spv"
+));
+
+/// Embedded SPIR-V for the scene-post vertex shader.
+static SCENE_POST_VERT_SPV: &[u8] = include_bytes!(concat!(
+	env!("OA_SHADER_DIR"),
+	"/render_scene_post_vert.spv"
+));
+/// Embedded SPIR-V for the scene-post fragment shader.
+static SCENE_POST_FRAG_SPV: &[u8] = include_bytes!(concat!(
+	env!("OA_SHADER_DIR"),
+	"/render_scene_post_frag.spv"
+));
+
 /// Embedded SPIR-V for the UI canvas-grid vertex shader.
 pub(super) static CANVAS_GRID_VERT_SPV: &[u8] = include_bytes!(concat!(
 	env!("OA_SHADER_DIR"),
@@ -76,6 +103,9 @@ pub(super) static CANVAS_GRID_FRAG_SPV: &[u8] = include_bytes!(concat!(
 
 /// R8G8B8A8_UNORM color attachment format used by all render targets.
 pub(in crate::runtime) const RENDER_COLOR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+/// R16G16B16A16_SFLOAT linear intermediate: every scene-frame pipeline renders
+/// into it and the scene-post resolve encodes the display image from it.
+pub(in crate::runtime) const RENDER_HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// D32_SFLOAT depth attachment format used by all render targets.
 pub(in crate::runtime) const RENDER_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
@@ -95,10 +125,12 @@ pub(crate) fn lit_pipeline_desc() -> GraphicsPipelineDesc {
 			},
 		},
 		vertex: GraphicsVertexInput::MeshVertexLit,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
 		depth: GraphicsDepth::WriteAndTest,
 		blend: GraphicsBlend::Opaque,
 		color_format: RENDER_COLOR_FORMAT,
 		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
 	}
 }
 
@@ -118,10 +150,12 @@ pub(crate) fn flat_color_pipeline_desc() -> GraphicsPipelineDesc {
 			},
 		},
 		vertex: GraphicsVertexInput::MeshVertex,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
 		depth: GraphicsDepth::Disabled,
 		blend: GraphicsBlend::PremultipliedAlpha,
 		color_format: RENDER_COLOR_FORMAT,
 		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
 	}
 }
 
@@ -141,10 +175,12 @@ pub(crate) fn unlit_pipeline_desc(sampler_layout: vk::DescriptorSetLayout) -> Gr
 			},
 		},
 		vertex: GraphicsVertexInput::MeshVertex,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
 		depth: GraphicsDepth::Disabled,
 		blend: GraphicsBlend::PremultipliedAlpha,
 		color_format: RENDER_COLOR_FORMAT,
 		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
 	}
 }
 
@@ -164,16 +200,75 @@ pub(crate) fn canvas_grid_pipeline_desc() -> GraphicsPipelineDesc {
 			},
 		},
 		vertex: GraphicsVertexInput::Vertexless,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
 		depth: GraphicsDepth::Disabled,
 		blend: GraphicsBlend::PremultipliedAlpha,
 		color_format: RENDER_COLOR_FORMAT,
 		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
+	}
+}
+
+/// Vertexless ground quad with a 112-byte vertex and fragment push block,
+/// depth test and writes, and premultiplied alpha blending. It draws into
+/// the resolved UNORM display target in a third pass so the ScenePost FX
+/// chain never touches grid lines. Uncovered fragments discard before
+/// writing depth.
+pub(crate) fn scene_grid_pipeline_desc() -> GraphicsPipelineDesc {
+	GraphicsPipelineDesc {
+		name: "scene-grid",
+		vertex_spv: SCENE_GRID_VERT_SPV,
+		fragment_spv: SCENE_GRID_FRAG_SPV,
+		layout: GraphicsLayoutSource::Owned {
+			set_layouts: Vec::new(),
+			push: GraphicsPush {
+				size: SCENE_GRID_PUSH_SIZE,
+				stages: vk::ShaderStageFlagBits::VERTEX_BIT | vk::ShaderStageFlagBits::FRAGMENT_BIT,
+			},
+		},
+		vertex: GraphicsVertexInput::Vertexless,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+		depth: GraphicsDepth::WriteAndTest,
+		blend: GraphicsBlend::PremultipliedAlpha,
+		color_format: RENDER_COLOR_FORMAT,
+		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
+	}
+}
+
+/// Scene-post resolve pipeline: vertexless fullscreen triangle sampling the
+/// linear HDR and depth attachments into the UNORM display target.
+/// The fullscreen resolve has no depth attachment of its own.
+pub(crate) fn scene_post_pipeline_desc(
+	sampler_layout: vk::DescriptorSetLayout,
+	scene_layout: vk::DescriptorSetLayout,
+) -> GraphicsPipelineDesc {
+	GraphicsPipelineDesc {
+		name: "scene-post",
+		vertex_spv: SCENE_POST_VERT_SPV,
+		fragment_spv: SCENE_POST_FRAG_SPV,
+		layout: GraphicsLayoutSource::Owned {
+			set_layouts: vec![sampler_layout, scene_layout],
+			push: GraphicsPush {
+				size: SCENE_POST_PUSH_SIZE,
+				stages: vk::ShaderStageFlagBits::FRAGMENT_BIT,
+			},
+		},
+		vertex: GraphicsVertexInput::Vertexless,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+		depth: GraphicsDepth::Disabled,
+		blend: GraphicsBlend::Opaque,
+		color_format: RENDER_COLOR_FORMAT,
+		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
 	}
 }
 
 /// Surface PBR opaque pipeline (Tier 3): 128-byte vertex push block
 /// (MVP + model), set 0 scene-lights UBO, set 1 base-color/ORM/normal
-/// samplers + material-params UBO, depth test/write, opaque.
+/// samplers + material-params UBO, depth test/write, opaque. Writes linear
+/// radiance into the HDR intermediate; the scene-post resolve owns the
+/// display encode.
 pub(crate) fn surface_pipeline_desc(
 	scene_layout: vk::DescriptorSetLayout,
 	material_layout: vk::DescriptorSetLayout,
@@ -190,10 +285,27 @@ pub(crate) fn surface_pipeline_desc(
 			},
 		},
 		vertex: GraphicsVertexInput::MeshVertex,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
 		depth: GraphicsDepth::WriteAndTest,
 		blend: GraphicsBlend::Opaque,
-		color_format: RENDER_COLOR_FORMAT,
+		color_format: RENDER_HDR_FORMAT,
 		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
+	}
+}
+
+/// Depth-only cutout pass using the Surface vertex and material layout.
+pub(crate) fn scene_shadow_pipeline_desc(layout: vk::PipelineLayout) -> GraphicsPipelineDesc {
+	GraphicsPipelineDesc {
+		name: "scene-shadow",
+		fragment_spv: include_bytes!(concat!(
+			env!("OA_SHADER_DIR"),
+			"/render_scene_shadow_frag.spv"
+		)),
+		color_format: vk::Format::UNDEFINED,
+		depth: GraphicsDepth::WriteAndTest,
+		blend: GraphicsBlend::Opaque,
+		..surface_blend_pipeline_desc(layout)
 	}
 }
 
@@ -208,12 +320,31 @@ pub(crate) fn surface_blend_pipeline_desc(layout: vk::PipelineLayout) -> Graphic
 		fragment_spv: SURFACE_FRAG_SPV,
 		layout: GraphicsLayoutSource::External(layout),
 		vertex: GraphicsVertexInput::MeshVertex,
+		topology: vk::PrimitiveTopology::TRIANGLE_LIST,
 		depth: GraphicsDepth::TestOnly,
 		blend: GraphicsBlend::PremultipliedAlpha,
-		color_format: RENDER_COLOR_FORMAT,
+		color_format: RENDER_HDR_FORMAT,
 		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
 	}
 }
+/// Surface shader variant with portable indexed line assembly.
+pub(crate) fn surface_wire_pipeline_desc(layout: vk::PipelineLayout) -> GraphicsPipelineDesc {
+	GraphicsPipelineDesc {
+		name: "surface-wire",
+		vertex_spv: SURFACE_VERT_SPV,
+		fragment_spv: SURFACE_FRAG_SPV,
+		layout: GraphicsLayoutSource::External(layout),
+		vertex: GraphicsVertexInput::MeshVertex,
+		topology: vk::PrimitiveTopology::LINE_LIST,
+		depth: GraphicsDepth::WriteAndTest,
+		blend: GraphicsBlend::Opaque,
+		color_format: RENDER_HDR_FORMAT,
+		depth_format: RENDER_DEPTH_FORMAT,
+		samples: vk::SampleCountFlagBits::_1_BIT,
+	}
+}
+
 // ── Descriptor set layouts ────────────────────────────────────────────────────
 
 /// Owned descriptor set layout for the unlit textured pipeline (set 0).
@@ -226,14 +357,23 @@ pub(crate) struct UnlitDescriptorLayouts {
 }
 
 impl UnlitDescriptorLayouts {
-	pub(in crate::runtime) fn new(device: std::sync::Arc<vk::Device>) -> Result<Self> {
+	pub(in crate::runtime) fn new(
+		device: std::sync::Arc<vk::Device>,
+		with_depth: bool,
+	) -> Result<Self> {
 		let sampler_binding = vk::DescriptorSetLayoutBinding::new()
 			.set_binding(0)
 			.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
 			.set_descriptor_count(1)
 			.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT);
-		let bindings = [sampler_binding];
-		let info = vk::DescriptorSetLayoutCreateInfo::new().set_bindings(&bindings);
+		let depth_binding = vk::DescriptorSetLayoutBinding::new()
+			.set_binding(1)
+			.set_descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+			.set_descriptor_count(1)
+			.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT);
+		let bindings = [sampler_binding, depth_binding];
+		let bindings = &bindings[..1 + usize::from(with_depth)];
+		let info = vk::DescriptorSetLayoutCreateInfo::new().set_bindings(bindings);
 		let layout =
 			unsafe { device.create_descriptor_set_layout(&(info).map_err(Error::from)?, None) }
 				.map_err(|s| Error::backend_failure("Vulkan", "unlit descriptor-set-layout creation", s))?;
@@ -271,6 +411,7 @@ impl UnlitDescriptorArena {
 		device: std::sync::Arc<vk::Device>,
 		layout: vk::DescriptorSetLayout,
 		set_count: u32,
+		with_depth: bool,
 	) -> Result<Self> {
 		let sampler_info = vk::SamplerCreateInfo::new()
 			.set_mag_filter(vk::Filter::LINEAR)
@@ -286,9 +427,13 @@ impl UnlitDescriptorArena {
 		let pool_size = vk::DescriptorPoolSize::new()
 			.set_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
 			.set_descriptor_count(set_count);
+		let depth_pool_size = vk::DescriptorPoolSize::new()
+			.set_type(vk::DescriptorType::SAMPLED_IMAGE)
+			.set_descriptor_count(set_count);
+		let pool_sizes = [pool_size, depth_pool_size];
 		let pool_info = vk::DescriptorPoolCreateInfo::new()
 			.set_max_sets(set_count)
-			.set_pool_sizes(std::slice::from_ref(&pool_size));
+			.set_pool_sizes(&pool_sizes[..1 + usize::from(with_depth)]);
 		let pool =
 			match unsafe { device.create_descriptor_pool(&(pool_info).map_err(Error::from)?, None) } {
 				Ok(pool) => pool,
@@ -334,6 +479,24 @@ impl UnlitDescriptorArena {
 		set_index: usize,
 		view: vk::ImageView,
 	) -> Result<vk::DescriptorSet> {
+		self.write_images(set_index, view, None)
+	}
+
+	pub(crate) fn write_scene_post_images(
+		&self,
+		set_index: usize,
+		hdr: vk::ImageView,
+		depth: vk::ImageView,
+	) -> Result<vk::DescriptorSet> {
+		self.write_images(set_index, hdr, Some(depth))
+	}
+
+	fn write_images(
+		&self,
+		set_index: usize,
+		view: vk::ImageView,
+		depth: Option<vk::ImageView>,
+	) -> Result<vk::DescriptorSet> {
 		let set = *self
 			.sets
 			.get(set_index)
@@ -352,6 +515,21 @@ impl UnlitDescriptorArena {
 				.device
 				.update_descriptor_sets(&[(write).map_err(Error::from)?], &[])
 		}?;
+		if let Some(depth) = depth {
+			let depth = vk::DescriptorImageInfo::new()
+				.set_image_view(depth)
+				.set_image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+			let write = vk::WriteDescriptorSet::new()
+				.set_dst_set(set)
+				.set_dst_binding(1)
+				.set_descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+				.set_image_info(std::slice::from_ref(&depth));
+			unsafe {
+				self
+					.device
+					.update_descriptor_sets(&[write.map_err(Error::from)?], &[])
+			}?;
+		}
 		Ok(set)
 	}
 }
@@ -388,7 +566,17 @@ impl SurfaceDescriptorLayouts {
 			.set_descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
 			.set_descriptor_count(1)
 			.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT);
-		let scene_bindings = [scene_binding];
+		let environment_binding = vk::DescriptorSetLayoutBinding::new()
+			.set_binding(1)
+			.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+			.set_descriptor_count(1)
+			.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT);
+		let shadow_binding = vk::DescriptorSetLayoutBinding::new()
+			.set_binding(2)
+			.set_descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+			.set_descriptor_count(1)
+			.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT);
+		let scene_bindings = [scene_binding, environment_binding, shadow_binding];
 		let scene_info = vk::DescriptorSetLayoutCreateInfo::new().set_bindings(&scene_bindings);
 		let scene_layout =
 			unsafe { device.create_descriptor_set_layout(&(scene_info).map_err(Error::from)?, None) }
@@ -396,28 +584,24 @@ impl SurfaceDescriptorLayouts {
 					Error::backend_failure("Vulkan", "surface scene descriptor-set-layout creation", s)
 				})?;
 
-		// Set 1: base-color / ORM / normal samplers + material params UBO.
+		let sampled_binding = |binding| {
+			vk::DescriptorSetLayoutBinding::new()
+				.set_binding(binding)
+				.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+				.set_descriptor_count(1)
+				.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT)
+		};
 		let mat_bindings = [
-			vk::DescriptorSetLayoutBinding::new()
-				.set_binding(0)
-				.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-				.set_descriptor_count(1)
-				.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT),
-			vk::DescriptorSetLayoutBinding::new()
-				.set_binding(1)
-				.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-				.set_descriptor_count(1)
-				.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT),
-			vk::DescriptorSetLayoutBinding::new()
-				.set_binding(2)
-				.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-				.set_descriptor_count(1)
-				.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT),
+			sampled_binding(0),
+			sampled_binding(1),
+			sampled_binding(2),
 			vk::DescriptorSetLayoutBinding::new()
 				.set_binding(3)
 				.set_descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
 				.set_descriptor_count(1)
 				.set_stage_flags(vk::ShaderStageFlagBits::FRAGMENT_BIT),
+			sampled_binding(4),
+			sampled_binding(5),
 		];
 		let mat_info = vk::DescriptorSetLayoutCreateInfo::new().set_bindings(&mat_bindings);
 		let material_layout =
@@ -461,10 +645,19 @@ impl Drop for SurfaceDescriptorLayouts {
 /// `slot_count × max_materials_per_slot` material sets (set 1). Owns a shared
 /// linear sampler used for all texture bindings; callers supply a white-texture
 /// fallback view when a material has no texture assigned.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum MaterialMipFilter {
+	#[default]
+	Base,
+	Nearest,
+	Linear,
+}
+
 pub(crate) struct SurfaceDescriptorArena {
 	device: std::sync::Arc<vk::Device>,
 	pool: vk::DescriptorPool,
 	sampler: vk::Sampler,
+	mip_samplers: [vk::Sampler; 2],
 	scene_sets: Vec<vk::DescriptorSet>,
 	/// Flat `[slot_count × max_materials_per_slot]` material sets.
 	material_sets: Vec<vk::DescriptorSet>,
@@ -481,27 +674,33 @@ impl SurfaceDescriptorArena {
 		max_materials_per_slot: u32,
 	) -> Result<Self> {
 		let max_materials_per_slot = max_materials_per_slot.max(1);
-		let sampler_info = vk::SamplerCreateInfo::new()
-			.set_mag_filter(vk::Filter::LINEAR)
-			.set_min_filter(vk::Filter::LINEAR)
-			.set_mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-			.set_address_mode_u(vk::SamplerAddressMode::REPEAT)
-			.set_address_mode_v(vk::SamplerAddressMode::REPEAT)
-			.set_address_mode_w(vk::SamplerAddressMode::REPEAT)
-			.set_min_lod(0.0)
-			.set_max_lod(0.0);
-		let sampler = unsafe { device.create_sampler(&sampler_info, None) }
-			.map_err(|source| Error::backend_failure("Vulkan", "surface sampler creation", source))?;
+		let sampler_info = |mode, max_lod| {
+			vk::SamplerCreateInfo::new()
+				.set_mag_filter(vk::Filter::LINEAR)
+				.set_min_filter(vk::Filter::LINEAR)
+				.set_mipmap_mode(mode)
+				.set_address_mode_u(vk::SamplerAddressMode::REPEAT)
+				.set_address_mode_v(vk::SamplerAddressMode::REPEAT)
+				.set_address_mode_w(vk::SamplerAddressMode::REPEAT)
+				.set_min_lod(0.0)
+				.set_max_lod(max_lod)
+		};
+		let sampler =
+			unsafe { device.create_sampler(&sampler_info(vk::SamplerMipmapMode::NEAREST, 0.0), None) }
+				.map_err(|source| Error::backend_failure("Vulkan", "surface sampler creation", source))?;
 		let mat_set_total = set_count.saturating_mul(max_materials_per_slot);
 		let pool_sizes = [
+			vk::DescriptorPoolSize::new()
+				.set_type(vk::DescriptorType::SAMPLED_IMAGE)
+				.set_descriptor_count(set_count),
 			vk::DescriptorPoolSize::new()
 				.set_type(vk::DescriptorType::UNIFORM_BUFFER)
 				// 1 scene UBO per slot + 1 material UBO per material set
 				.set_descriptor_count(set_count.saturating_add(mat_set_total)),
 			vk::DescriptorPoolSize::new()
 				.set_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-				// 3 texture bindings per material set
-				.set_descriptor_count(mat_set_total.saturating_mul(3)),
+				// Base color, metallic-roughness, normal, occlusion and emission.
+				.set_descriptor_count(mat_set_total.saturating_mul(5).saturating_add(set_count)),
 		];
 		let pool_info = vk::DescriptorPoolCreateInfo::new()
 			.set_max_sets(set_count.saturating_add(mat_set_total))
@@ -556,14 +755,25 @@ impl SurfaceDescriptorArena {
 				));
 			}
 		};
-		Ok(Self {
+		let mut arena = Self {
 			device,
 			pool,
 			sampler,
+			mip_samplers: [vk::Sampler::default(); 2],
 			scene_sets,
 			material_sets,
 			max_materials: max_materials_per_slot as usize,
-		})
+		};
+		for (entry, mode) in arena.mip_samplers.iter_mut().zip([
+			vk::SamplerMipmapMode::NEAREST,
+			vk::SamplerMipmapMode::LINEAR,
+		]) {
+			let info = sampler_info(mode, vk::LOD_CLAMP_NONE);
+			*entry = unsafe { arena.device.create_sampler(&info, None) }.map_err(|source| {
+				Error::backend_failure("Vulkan", "surface mip sampler creation", source)
+			})?;
+		}
+		Ok(arena)
 	}
 
 	/// Write the scene-lights UBO into set 0 for `slot_index`.
@@ -572,6 +782,8 @@ impl SurfaceDescriptorArena {
 		slot_index: usize,
 		scene_buffer: vk::Buffer,
 		scene_size: u64,
+		environment_view: vk::ImageView,
+		shadow_view: vk::ImageView,
 	) -> Result<vk::DescriptorSet> {
 		let scene_set = *self
 			.scene_sets
@@ -580,26 +792,41 @@ impl SurfaceDescriptorArena {
 		let scene_info = vk::DescriptorBufferInfo::new()
 			.set_buffer(scene_buffer)
 			.set_range(scene_size);
-		let write = vk::WriteDescriptorSet::new()
+		let lights = vk::WriteDescriptorSet::new()
 			.set_dst_set(scene_set)
 			.set_dst_binding(0)
 			.set_descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
 			.set_buffer_info(std::slice::from_ref(&scene_info));
-		unsafe {
-			self
-				.device
-				.update_descriptor_sets(&[(write).map_err(Error::from)?], &[])
-		}?;
+		let environment_info = vk::DescriptorImageInfo::new()
+			.set_sampler(self.sampler)
+			.set_image_view(environment_view)
+			.set_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+		let environment = vk::WriteDescriptorSet::new()
+			.set_dst_set(scene_set)
+			.set_dst_binding(1)
+			.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+			.set_image_info(std::slice::from_ref(&environment_info));
+		let shadow_info = vk::DescriptorImageInfo::new()
+			.set_image_view(shadow_view)
+			.set_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+		let shadow = vk::WriteDescriptorSet::new()
+			.set_dst_set(scene_set)
+			.set_dst_binding(2)
+			.set_descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+			.set_image_info(std::slice::from_ref(&shadow_info));
+		let writes = [
+			lights.map_err(Error::from)?,
+			environment.map_err(Error::from)?,
+			shadow.map_err(Error::from)?,
+		];
+		unsafe { self.device.update_descriptor_sets(&writes, &[]) }?;
 		Ok(scene_set)
 	}
 
 	/// Write one material set (set 1) at `(slot_index, material_index)`.
 	///
-	/// Bindings:
-	/// - 0: base-color sampler (`base_view`, or `white_view` when `None`)
-	/// - 1: ORM sampler (`orm_view`, or `white_view` when `None`)
-	/// - 2: normal sampler (`normal_view`, or `white_view` when `None`)
-	/// - 3: material params UBO
+	/// Images use bindings 0, 1, 2, 4 and 5 in that order. Binding 3 holds
+	/// the material uniform block. Missing images bind the white fallback.
 	///
 	/// The caller is responsible for ensuring that `material_index` is within
 	/// `[0, max_materials_per_slot)`.
@@ -610,9 +837,7 @@ impl SurfaceDescriptorArena {
 		material_index: usize,
 		material_buffer: vk::Buffer,
 		material_size: u64,
-		base_view: Option<vk::ImageView>,
-		orm_view: Option<vk::ImageView>,
-		normal_view: Option<vk::ImageView>,
+		views: [(Option<vk::ImageView>, MaterialMipFilter); 5],
 		white_view: vk::ImageView,
 	) -> Result<vk::DescriptorSet> {
 		let flat = slot_index * self.max_materials + material_index;
@@ -620,43 +845,41 @@ impl SurfaceDescriptorArena {
 			.material_sets
 			.get(flat)
 			.ok_or_else(|| Error::internal("surface material set index is out of range"))?;
-		let sampler_image = |view: Option<vk::ImageView>| {
+		let sampler_image = |(view, filter): (Option<vk::ImageView>, MaterialMipFilter)| {
+			let sampler = match filter {
+				MaterialMipFilter::Base => self.sampler,
+				MaterialMipFilter::Nearest => self.mip_samplers[0],
+				MaterialMipFilter::Linear => self.mip_samplers[1],
+			};
 			vk::DescriptorImageInfo::new()
-				.set_sampler(self.sampler)
+				.set_sampler(sampler)
 				.set_image_view(view.unwrap_or(white_view))
 				.set_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
 		};
-		let base_img = sampler_image(base_view);
-		let orm_img = sampler_image(orm_view);
-		let normal_img = sampler_image(normal_view);
+		let images = views.map(sampler_image);
 		let mat_buf_info = vk::DescriptorBufferInfo::new()
 			.set_buffer(material_buffer)
 			.set_range(material_size);
-		let writes = [
-			vk::WriteDescriptorSet::new()
-				.set_dst_set(mat_set)
-				.set_dst_binding(0)
-				.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-				.set_image_info(std::slice::from_ref(&base_img)),
-			vk::WriteDescriptorSet::new()
-				.set_dst_set(mat_set)
-				.set_dst_binding(1)
-				.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-				.set_image_info(std::slice::from_ref(&orm_img)),
-			vk::WriteDescriptorSet::new()
-				.set_dst_set(mat_set)
-				.set_dst_binding(2)
-				.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-				.set_image_info(std::slice::from_ref(&normal_img)),
+		let mut writes = [0, 1, 2, 4, 5]
+			.into_iter()
+			.zip(&images)
+			.map(|(binding, image)| {
+				vk::WriteDescriptorSet::new()
+					.set_dst_set(mat_set)
+					.set_dst_binding(binding)
+					.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+					.set_image_info(std::slice::from_ref(image))
+			})
+			.collect::<std::result::Result<Vec<_>, _>>()
+			.map_err(Error::from)?;
+		writes.push(
 			vk::WriteDescriptorSet::new()
 				.set_dst_set(mat_set)
 				.set_dst_binding(3)
 				.set_descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-				.set_buffer_info(std::slice::from_ref(&mat_buf_info)),
-		]
-		.into_iter()
-		.collect::<std::result::Result<Vec<_>, _>>()
-		.map_err(Error::from)?;
+				.set_buffer_info(std::slice::from_ref(&mat_buf_info))
+				.map_err(Error::from)?,
+		);
 		unsafe { self.device.update_descriptor_sets(&writes, &[]) }?;
 		Ok(mat_set)
 	}
@@ -673,6 +896,9 @@ impl Drop for SurfaceDescriptorArena {
 		unsafe {
 			let _ = self.device.destroy_descriptor_pool(self.pool, None);
 			let _ = self.device.destroy_sampler(self.sampler, None);
+			for sampler in self.mip_samplers {
+				let _ = self.device.destroy_sampler(sampler, None);
+			}
 		}
 	}
 }

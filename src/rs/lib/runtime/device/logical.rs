@@ -68,6 +68,42 @@ pub(crate) struct SceneDrawCmd {
 	pub is_blend: bool,
 }
 
+/// Parameters for the optional ground-grid pass inside
+/// [`Device::record_scene_frame`].
+///
+/// The grid is one procedural quad drawn between opaque and blended meshes.
+pub(crate) struct SceneGridDraw {
+	/// Vertexless scene-grid pipeline with depth test and writes.
+	pub pipeline: vk::Pipeline,
+	/// Pipeline layout owning the grid push range.
+	pub pipeline_layout: vk::PipelineLayout,
+	pub push_data: [u8; 112],
+}
+
+pub(crate) struct SceneShadowDraw {
+	pub pipeline: vk::Pipeline,
+	pub push_data: [u8; 128],
+}
+
+/// Parameters for the HDR → display resolve pass inside
+/// [`Device::record_scene_frame`].
+///
+/// After the scene draws finish into the linear HDR attachment, this
+/// vertexless pass samples it and writes the final UNORM image.
+pub(crate) struct ScenePostDraw {
+	pub shadow: Option<SceneShadowDraw>,
+	/// Hardware raster sample count and resolved depth mode, when enabled.
+	pub multisample: Option<(vk::SampleCountFlags, vk::ResolveModeFlags)>,
+	/// Vertexless scene-post pipeline (no depth, opaque).
+	pub pipeline: vk::Pipeline,
+	/// Pipeline layout owning the sampler set and post push range.
+	pub pipeline_layout: vk::PipelineLayout,
+	/// Descriptor set 0: combined image sampler bound to the HDR view.
+	pub descriptor_set: vk::DescriptorSet,
+	/// Raw push constant bytes (must be `SCENE_POST_PUSH_SIZE` long).
+	pub push_data: Vec<u8>,
+}
+
 /// Geometry source for one graphics frame record.
 ///
 /// `Indexed` binds the shared vertex/index buffers and issues

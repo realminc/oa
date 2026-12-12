@@ -34,6 +34,7 @@ impl_native_flag_bits! {
 	vk::ShaderStageFlagBits,
 	vk::CompositeAlphaFlagBitsKHR,
 	vk::SampleCountFlagBits,
+	vk::ResolveModeFlagBits,
 	vk::VideoCapabilityFlagBitsKHR,
 	vk::VideoChromaSubsamplingFlagBitsKHR,
 	vk::VideoCodingControlFlagBitsKHR,
@@ -76,7 +77,7 @@ use logical::secret_buffer;
 use logical::video;
 use logical::{
 	DeviceLogical, FrameDraw, MAX_RECYCLED_STORAGE_BUFFERS, MAX_RECYCLED_STORAGE_BYTES,
-	PipelineCacheGuard, SceneDrawCmd, TileReduceOrder,
+	PipelineCacheGuard, SceneDrawCmd, SceneGridDraw, ScenePostDraw, TileReduceOrder,
 	buffer::{MeshBuffer, RecycledBuffer},
 	command::{CommandPool, CommandPoolKind, RecordedCommandBuffer, ReusableCommandBuffer},
 	commands::{RenderingCommands, SyncCommands},
@@ -493,6 +494,34 @@ impl Device {
 		)
 	}
 
+	/// Create the world-space ground-grid Vulkan pipeline for scene frames.
+	pub(in crate::runtime) fn create_scene_grid_pipeline(
+		&self,
+	) -> Result<pipeline::GraphicsPipeline> {
+		let cache = self.pipeline_cache()?;
+		pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::scene_grid_pipeline_desc(),
+		)
+	}
+
+	/// Create the HDR → display resolve pipeline for scene frames.
+	pub(in crate::runtime) fn create_scene_post_pipeline(
+		&self,
+		sampler_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Result<pipeline::GraphicsPipeline> {
+		let cache = self.pipeline_cache()?;
+		pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::scene_post_pipeline_desc(sampler_layout, scene_layout),
+		)
+	}
+
 	/// Create a compute pipeline for an ad-hoc embedded artifact on the shared
 	/// bindless descriptor layout. Reserved for non-registry kernels such as
 	/// the video encoder's RGBA→NV12 conversion.
@@ -514,19 +543,25 @@ impl Device {
 	/// Create the owned descriptor set layouts for the unlit pipeline.
 	pub(in crate::runtime) fn create_unlit_descriptor_layouts(
 		&self,
+		with_depth: bool,
 	) -> Result<pipeline::render::UnlitDescriptorLayouts> {
-		pipeline::render::UnlitDescriptorLayouts::new(std::sync::Arc::clone(&self.logical.handle))
+		pipeline::render::UnlitDescriptorLayouts::new(
+			std::sync::Arc::clone(&self.logical.handle),
+			with_depth,
+		)
 	}
 
 	pub(in crate::runtime) fn create_unlit_descriptor_arena(
 		&self,
 		layout: vk::DescriptorSetLayout,
 		set_count: u32,
+		with_depth: bool,
 	) -> Result<pipeline::render::UnlitDescriptorArena> {
 		pipeline::render::UnlitDescriptorArena::new(
 			std::sync::Arc::clone(&self.logical.handle),
 			layout,
 			set_count,
+			with_depth,
 		)
 	}
 
@@ -588,6 +623,32 @@ impl Device {
 		)
 	}
 
+	pub(in crate::runtime) fn create_surface_wire_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<pipeline::GraphicsPipeline> {
+		let cache = self.pipeline_cache()?;
+		pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::surface_wire_pipeline_desc(layout),
+		)
+	}
+
+	pub(in crate::runtime) fn create_scene_shadow_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<pipeline::GraphicsPipeline> {
+		let cache = self.pipeline_cache()?;
+		pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::scene_shadow_pipeline_desc(layout),
+		)
+	}
+
 	/// Create the Surface transparent-blend pipeline for this device.
 	///
 	/// Shares the same pipeline layout (and descriptor set layouts) as the
@@ -603,6 +664,109 @@ impl Device {
 			cache.raw(),
 			&pipeline::render::surface_blend_pipeline_desc(layout),
 		)
+	}
+
+	/// Donor: oacpp/source/cpp/lib/oa/render/renderer3d.cpp target admission.
+	/// Use SAMPLE_ZERO when MIN is unavailable so devices can still resolve HDR
+	/// coverage and provide single-sample depth to the grid and SSAO.
+	pub(in crate::runtime) fn scene_multisample(
+		&self,
+		width: u32,
+		height: u32,
+	) -> Option<(vk::SampleCountFlags, vk::ResolveModeFlags)> {
+		use pipeline::render::{RENDER_DEPTH_FORMAT, RENDER_HDR_FORMAT};
+		let mut common = vk::SampleCountFlagBits::_4_BIT | vk::SampleCountFlagBits::_2_BIT;
+		for (format, usage) in [
+			(
+				RENDER_HDR_FORMAT,
+				vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT,
+			),
+			(
+				RENDER_DEPTH_FORMAT,
+				vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT,
+			),
+		] {
+			let query = vk::PhysicalDeviceImageFormatInfo2::new()
+				.set_format(format)
+				.set_type(vk::ImageType::_2D)
+				.set_tiling(vk::ImageTiling::OPTIMAL)
+				.set_usage(usage);
+			let mut properties = vk::ImageFormatProperties2::new();
+			// SAFETY: the retained instance owns this physical device and the query is read-only.
+			unsafe {
+				self
+					.instance
+					.raw()
+					.get_physical_device_image_format_properties2(
+						self.physical.handle,
+						&query,
+						&mut properties,
+					)
+			}
+			.ok()?;
+			let properties = properties.image_format_properties;
+			if width > properties.max_extent.width || height > properties.max_extent.height {
+				return None;
+			}
+			common = common & properties.sample_counts;
+		}
+		let mut depth = vk::PhysicalDeviceDepthStencilResolveProperties::new();
+		let mut properties = vk::PhysicalDeviceProperties2::new()
+			.push_next(&mut depth)
+			.ok()?;
+		// SAFETY: the retained instance owns this device and the output chain is live.
+		unsafe {
+			self
+				.instance
+				.raw()
+				.get_physical_device_properties2(self.physical.handle, &mut properties)
+		}
+		.ok()?;
+		let limits = properties.properties.limits;
+		let common =
+			common & limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts;
+		let samples = [
+			vk::SampleCountFlagBits::_4_BIT,
+			vk::SampleCountFlagBits::_2_BIT,
+		]
+		.into_iter()
+		.find(|&count| common.contains(count))?;
+		let mode = [
+			vk::ResolveModeFlagBits::MIN_BIT,
+			vk::ResolveModeFlagBits::SAMPLE_ZERO_BIT,
+		]
+		.into_iter()
+		.find(|&mode| depth.supported_depth_resolve_modes.contains(mode))?;
+		Some((samples, mode))
+	}
+
+	pub(in crate::runtime) fn create_multisampled_surface_pipelines(
+		&self,
+		scene_layout: vk::DescriptorSetLayout,
+		material_layout: vk::DescriptorSetLayout,
+		samples: vk::SampleCountFlags,
+	) -> Result<[pipeline::GraphicsPipeline; 3]> {
+		let cache = self.pipeline_cache()?;
+		let create = |mut desc: pipeline::GraphicsPipelineDesc| {
+			desc.samples = samples;
+			pipeline::GraphicsPipeline::create(
+				&self.logical.handle,
+				Some(self.physical.limits.max_push_constants_size),
+				cache.raw(),
+				&desc,
+			)
+		};
+		let opaque = create(pipeline::render::surface_pipeline_desc(
+			scene_layout,
+			material_layout,
+		))?;
+		let wire = create(pipeline::render::surface_wire_pipeline_desc(
+			opaque.layout(),
+		))?;
+		let blend = create(pipeline::render::surface_blend_pipeline_desc(
+			opaque.layout(),
+		))?;
+		Ok([wire, blend, opaque])
 	}
 
 	/// Allocate a host-visible persistently-mapped buffer for mesh vertex or index data.
@@ -2311,6 +2475,11 @@ impl Device {
 	/// `push_stages` must include at least `VERTEX` (128-byte push for MVP +
 	/// model matrix).
 	#[allow(clippy::too_many_arguments)]
+	/// The scene renders linear radiance into the HDR intermediate; `post`
+	/// then resolves it into the UNORM display attachment. `clear_color` is
+	/// display-referred like the other frame entry points — it is linearized
+	/// for the HDR attachment so the resolve encodes it untouched.
+	#[allow(clippy::too_many_arguments)]
 	pub(in crate::runtime) fn record_scene_frame(
 		&self,
 		target: &mut RenderTarget,
@@ -2323,7 +2492,13 @@ impl Device {
 		pipeline_layout: vk::PipelineLayout,
 		scene_set: vk::DescriptorSet,
 		draws: &[SceneDrawCmd],
+		grid: Option<&SceneGridDraw>,
+		post: &ScenePostDraw,
 	) -> Result<RecordedCommandBuffer> {
+		if let Some((samples, _)) = post.multisample {
+			target.ensure_multisample(samples)?;
+		}
+		let multisample = post.multisample.zip(target.msaa.as_ref());
 		let family = self
 			.physical
 			.graphics_queue_family
@@ -2348,6 +2523,24 @@ impl Device {
 		let width = target.width;
 		let height = target.height;
 		let old_color_layout = target.color_layout;
+		let old_hdr_layout = target.hdr_layout;
+		let hdr_image = target.hdr_image;
+		let hdr_view = target.hdr_view;
+		// The display-referred clear lands in the linear HDR attachment; decode
+		// it so the resolve encodes the bytes the UNORM path wrote before.
+		let srgb_to_linear = |value: f32| -> f32 {
+			if value <= 0.04045 {
+				value / 12.92
+			} else {
+				((value + 0.055) / 1.055).powf(2.4)
+			}
+		};
+		let clear_linear = [
+			srgb_to_linear(clear_color[0]),
+			srgb_to_linear(clear_color[1]),
+			srgb_to_linear(clear_color[2]),
+			clear_color[3],
+		];
 		let color_range = vk::ImageSubresourceRange::new()
 			.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
 			.set_level_count(1)
@@ -2356,22 +2549,136 @@ impl Device {
 			.set_aspect_mask(vk::ImageAspectFlagBits::DEPTH_BIT)
 			.set_level_count(1)
 			.set_layer_count(1);
+		let shadow = post.shadow.as_ref().zip(target.shadow.as_ref());
 		let result = slot
 			.as_mut()
 			.expect("graphics command pool initialized")
 			.record_custom(&self.logical.handle, |cmd| {
+				if let Some((shadow_draw, map)) = shadow {
+					let extent = logical::image::SCENE_SHADOW_SIZE;
+					let depth_tests = vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
+						| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT;
+					let depth_write = vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+					let depth_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+					let barrier = vk::ImageMemoryBarrier2::new()
+						.set_image(map.image)
+						.set_subresource_range(depth_range)
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT)
+						.set_dst_stage_mask(depth_tests)
+						.set_dst_access_mask(
+							depth_write | vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+						)
+						.set_old_layout(vk::ImageLayout::UNDEFINED)
+						.set_new_layout(depth_layout);
+					let depth = vk::RenderingAttachmentInfo::new()
+						.set_image_view(map.view)
+						.set_image_layout(depth_layout)
+						.set_load_op(vk::AttachmentLoadOp::CLEAR)
+						.set_store_op(vk::AttachmentStoreOp::STORE)
+						.set_clear_value(vk::ClearValue {
+							depth_stencil: vk::ClearDepthStencilValue {
+								depth: 1.0,
+								stencil: 0,
+							},
+						});
+					let rect = vk::Rect2D {
+						offset: vk::Offset2D::new(),
+						extent: vk::Extent2D {
+							width: extent,
+							height: extent,
+						},
+					};
+					let rendering = vk::RenderingInfo::new()
+						.set_render_area(rect)
+						.set_layer_count(1)
+						.set_depth_attachment(&depth);
+					let viewport = vk::Viewport {
+						x: 0.0,
+						y: 0.0,
+						width: extent as f32,
+						height: extent as f32,
+						min_depth: 0.0,
+						max_depth: 1.0,
+					};
+					unsafe {
+						self
+							.logical
+							.sync_commands
+							.pipeline_barrier(
+								&self.logical.handle,
+								cmd,
+								&vk::DependencyInfo::new()
+									.set_image_memory_barriers(&[barrier])
+									.map_err(Error::from)?,
+							)
+							.map_err(Error::from)?;
+						self
+							.logical
+							.rendering_commands
+							.begin(&self.logical.handle, cmd, &rendering)?;
+						self.cmd_set_viewport(cmd, 0, &[viewport])?;
+						self.cmd_set_scissor(cmd, 0, &[rect])?;
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, shadow_draw.pipeline)?;
+						self.cmd_bind_vertex_buffers(cmd, 0, &[vertex_buffer], &[0])?;
+						self.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32)?;
+						self.cmd_push_constants(
+							cmd,
+							pipeline_layout,
+							push_stages,
+							0,
+							&shadow_draw.push_data,
+						)?;
+						for draw in draws.iter().filter(|draw| !draw.is_blend) {
+							self.cmd_bind_descriptor_sets(
+								cmd,
+								vk::PipelineBindPoint::GRAPHICS,
+								pipeline_layout,
+								1,
+								&[draw.material_set],
+								&[],
+							)?;
+							self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, 0)?;
+						}
+						self
+							.logical
+							.rendering_commands
+							.end(&self.logical.handle, cmd)?;
+					}
+					let to_sample = vk::ImageMemoryBarrier2::new()
+						.set_image(map.image)
+						.set_subresource_range(depth_range)
+						.set_src_stage_mask(depth_tests)
+						.set_src_access_mask(depth_write)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_old_layout(depth_layout)
+						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+					unsafe {
+						self
+							.logical
+							.sync_commands
+							.pipeline_barrier(
+								&self.logical.handle,
+								cmd,
+								&vk::DependencyInfo::new()
+									.set_image_memory_barriers(&[to_sample])
+									.map_err(Error::from)?,
+							)
+							.map_err(Error::from)?;
+					}
+				}
 				// 1. barrier: transition color attachment and depth to write layouts.
-				let to_attachment = [
+				let mut to_attachment: smallvec::SmallVec<[_; 4]> = smallvec::smallvec![
 					vk::ImageMemoryBarrier2::new()
 						.set_src_stage_mask(
-							if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+							if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
 								vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT
 							} else {
 								vk::PipelineStageFlags2::empty()
 							},
 						)
 						.set_src_access_mask(
-							if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+							if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
 								vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
 							} else {
 								vk::AccessFlags2::empty()
@@ -2379,25 +2686,60 @@ impl Device {
 						)
 						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
 						.set_dst_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
-						.set_old_layout(old_color_layout)
+						.set_old_layout(old_hdr_layout)
 						.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-						.set_image(color_image)
+						.set_image(hdr_image)
 						.set_subresource_range(color_range),
 					vk::ImageMemoryBarrier2::new()
-						.set_src_stage_mask(vk::PipelineStageFlags2::empty())
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT)
 						.set_dst_stage_mask(
 							vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
-								| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT,
+								| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT
+								| vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT,
 						)
 						.set_dst_access_mask(
 							vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_READ_BIT
-								| vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+								| vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+								| vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
 						)
 						.set_old_layout(vk::ImageLayout::UNDEFINED)
 						.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 						.set_image(depth_image)
 						.set_subresource_range(depth_range),
 				];
+				if let Some((_, [color, depth])) = multisample {
+					// Transient contents are discarded on every pass. Slot reuse has
+					// already retired the prior producer.
+					to_attachment.push(
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT)
+							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+							.set_dst_access_mask(
+								vk::AccessFlagBits2::COLOR_ATTACHMENT_READ_BIT
+									| vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
+							)
+							.set_old_layout(vk::ImageLayout::UNDEFINED)
+							.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+							.set_image(color.image)
+							.set_subresource_range(color_range),
+					);
+					to_attachment.push(
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT)
+							.set_dst_stage_mask(
+								vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
+									| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT,
+							)
+							.set_dst_access_mask(
+								vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_READ_BIT
+									| vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+							)
+							.set_old_layout(vk::ImageLayout::UNDEFINED)
+							.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+							.set_image(depth.image)
+							.set_subresource_range(depth_range),
+					);
+				}
 				unsafe {
 					self
 						.logical
@@ -2413,26 +2755,43 @@ impl Device {
 				};
 				// 2. begin dynamic rendering
 				let clear_cv = vk::ClearColorValue {
-					float32: clear_color,
+					float32: clear_linear,
 				};
 				let clear_dv = vk::ClearDepthStencilValue {
 					depth: 1.0,
 					stencil: 0,
 				};
-				let color_att = vk::RenderingAttachmentInfo::new()
-					.set_image_view(color_view)
+				let mut color_att = vk::RenderingAttachmentInfo::new()
+					.set_image_view(hdr_view)
 					.set_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
 					.set_load_op(vk::AttachmentLoadOp::CLEAR)
 					.set_store_op(vk::AttachmentStoreOp::STORE)
 					.set_clear_value(vk::ClearValue { color: clear_cv });
-				let depth_att = vk::RenderingAttachmentInfo::new()
+				let mut depth_att = vk::RenderingAttachmentInfo::new()
 					.set_image_view(depth_view)
 					.set_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 					.set_load_op(vk::AttachmentLoadOp::CLEAR)
-					.set_store_op(vk::AttachmentStoreOp::DONT_CARE)
+					// The ground grid draws after the resolve against this depth.
+					.set_store_op(vk::AttachmentStoreOp::STORE)
 					.set_clear_value(vk::ClearValue {
 						depth_stencil: clear_dv,
 					});
+				// Donor: renderer3d.cpp dynamic-rendering attachment resolve, with
+				// HDR and sampled depth as the single-sample destinations.
+				if let Some(((_, depth_mode), [color, depth])) = multisample {
+					color_att = color_att
+						.set_image_view(color.view)
+						.set_resolve_mode(vk::ResolveModeFlagBits::AVERAGE_BIT)
+						.set_resolve_image_view(hdr_view)
+						.set_resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+						.set_store_op(vk::AttachmentStoreOp::DONT_CARE);
+					depth_att = depth_att
+						.set_image_view(depth.view)
+						.set_resolve_mode(depth_mode)
+						.set_resolve_image_view(depth_view)
+						.set_resolve_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+						.set_store_op(vk::AttachmentStoreOp::DONT_CARE);
+				}
 				let rendering_info = vk::RenderingInfo::new()
 					.set_render_area(vk::Rect2D {
 						offset: vk::Offset2D::new(),
@@ -2519,14 +2878,222 @@ impl Device {
 						}
 					}
 				}
-				// 6. end rendering
+				// 6. end the HDR scene pass
 				unsafe {
 					self
 						.logical
 						.rendering_commands
 						.end(&self.logical.handle, cmd)
 				}?;
-				// 7. barrier: color attachment → TRANSFER_SRC for readback
+				// 7. barriers: HDR → sampled for the resolve, display → attachment
+				let to_resolve = [
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+						.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+						.set_image(hdr_image)
+						.set_subresource_range(color_range),
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(
+							if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+								vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT
+							} else {
+								vk::PipelineStageFlags2::empty()
+							},
+						)
+						.set_src_access_mask(
+							if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+								vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+							} else {
+								vk::AccessFlags2::empty()
+							},
+						)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+						.set_old_layout(old_color_layout)
+						.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+						.set_image(color_image)
+						.set_subresource_range(color_range),
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(
+							vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
+								| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT
+								| vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT,
+						)
+						.set_src_access_mask(
+							vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+								| vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
+						)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+						.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+						.set_image(depth_image)
+						.set_subresource_range(depth_range),
+				];
+				unsafe {
+					self
+						.logical
+						.sync_commands
+						.pipeline_barrier(
+							&self.logical.handle,
+							cmd,
+							&(vk::DependencyInfo::new()
+								.set_image_memory_barriers(&to_resolve)
+								.map_err(Error::from)?),
+						)
+						.map_err(Error::from)?
+				};
+				// 8. resolve pass: fullscreen post draw into the display attachment.
+				// The triangle covers every pixel, so a DONT_CARE load is safe.
+				let resolve_att = vk::RenderingAttachmentInfo::new()
+					.set_image_view(color_view)
+					.set_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+					.set_load_op(vk::AttachmentLoadOp::DONT_CARE)
+					.set_store_op(vk::AttachmentStoreOp::STORE);
+				let resolve_info = vk::RenderingInfo::new()
+					.set_render_area(vk::Rect2D {
+						offset: vk::Offset2D::new(),
+						extent: vk::Extent2D { width, height },
+					})
+					.set_layer_count(1)
+					.set_color_attachments(std::slice::from_ref(&resolve_att))
+					.map_err(Error::from)?;
+				unsafe {
+					self
+						.logical
+						.rendering_commands
+						.begin(&self.logical.handle, cmd, &resolve_info)
+				}?;
+				let viewport = vk::Viewport {
+					x: 0.0,
+					y: 0.0,
+					width: width as f32,
+					height: height as f32,
+					min_depth: 0.0,
+					max_depth: 1.0,
+				};
+				let scissor = vk::Rect2D {
+					offset: vk::Offset2D::new(),
+					extent: vk::Extent2D { width, height },
+				};
+				unsafe {
+					self.cmd_set_viewport(cmd, 0, &[viewport])?;
+					self.cmd_set_scissor(cmd, 0, &[scissor])?;
+					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, post.pipeline)?;
+					self.cmd_bind_descriptor_sets(
+						cmd,
+						vk::PipelineBindPoint::GRAPHICS,
+						post.pipeline_layout,
+						0,
+						&[post.descriptor_set, scene_set],
+						&[],
+					)?;
+					self.cmd_push_constants(
+						cmd,
+						post.pipeline_layout,
+						vk::ShaderStageFlagBits::FRAGMENT_BIT,
+						0,
+						&post.push_data,
+					)?;
+					self.cmd_draw(cmd, 3, 1, 0, 0)?;
+					self
+						.logical
+						.rendering_commands
+						.end(&self.logical.handle, cmd)
+				}?;
+				// 9. optional grid pass: depth-tested ground lines into the
+				// resolved display target so post FX never fringes them. The
+				// barriers order the display writes and restore the sampled
+				// depth to attachment access before the grid pass.
+				if let Some(grid) = grid {
+					let sync_attachments = [
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+							.set_dst_access_mask(
+								vk::AccessFlagBits2::COLOR_ATTACHMENT_READ_BIT
+									| vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
+							)
+							.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+							.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+							.set_image(color_image)
+							.set_subresource_range(color_range),
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+							.set_dst_stage_mask(
+								vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
+									| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT,
+							)
+							.set_dst_access_mask(
+								vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_READ_BIT
+									| vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+							)
+							.set_old_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+							.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+							.set_image(depth_image)
+							.set_subresource_range(depth_range),
+					];
+					unsafe {
+						self
+							.logical
+							.sync_commands
+							.pipeline_barrier(
+								&self.logical.handle,
+								cmd,
+								&(vk::DependencyInfo::new()
+									.set_image_memory_barriers(&sync_attachments)
+									.map_err(Error::from)?),
+							)
+							.map_err(Error::from)?
+					};
+					let grid_att = vk::RenderingAttachmentInfo::new()
+						.set_image_view(color_view)
+						.set_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+						.set_load_op(vk::AttachmentLoadOp::LOAD)
+						.set_store_op(vk::AttachmentStoreOp::STORE);
+					let grid_depth_att = vk::RenderingAttachmentInfo::new()
+						.set_image_view(depth_view)
+						.set_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+						.set_load_op(vk::AttachmentLoadOp::LOAD)
+						.set_store_op(vk::AttachmentStoreOp::DONT_CARE);
+					let grid_info = vk::RenderingInfo::new()
+						.set_render_area(vk::Rect2D {
+							offset: vk::Offset2D::new(),
+							extent: vk::Extent2D { width, height },
+						})
+						.set_layer_count(1)
+						.set_color_attachments(std::slice::from_ref(&grid_att))
+						.map_err(Error::from)?
+						.set_depth_attachment(&grid_depth_att);
+					unsafe {
+						self
+							.logical
+							.rendering_commands
+							.begin(&self.logical.handle, cmd, &grid_info)?;
+						self.cmd_set_viewport(cmd, 0, &[viewport])?;
+						self.cmd_set_scissor(cmd, 0, &[scissor])?;
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, grid.pipeline)?;
+						self.cmd_push_constants(
+							cmd,
+							grid.pipeline_layout,
+							vk::ShaderStageFlagBits::VERTEX_BIT | vk::ShaderStageFlagBits::FRAGMENT_BIT,
+							0,
+							&grid.push_data,
+						)?;
+						self.cmd_draw(cmd, 6, 1, 0, 0)?;
+						self
+							.logical
+							.rendering_commands
+							.end(&self.logical.handle, cmd)?;
+					}
+				}
+				// 10. barrier: color attachment → TRANSFER_SRC for readback
 				let to_transfer = vk::ImageMemoryBarrier2::new()
 					.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
 					.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
@@ -2597,6 +3164,7 @@ impl Device {
 			});
 		if result.is_ok() {
 			target.color_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+			target.hdr_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
 		}
 		result
 	}
