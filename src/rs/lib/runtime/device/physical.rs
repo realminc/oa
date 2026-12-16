@@ -1279,5 +1279,5 @@ fn is_hardware_device(device_type: vk::PhysicalDeviceType) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/election_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/election_unit.rs"]
 mod election_tests;

@@ -1434,5 +1434,5 @@ fn wav_order(mut pcm: Vec<Vec<f32>>, acmod: usize, lfeon: bool) -> Vec<Vec<f32>>
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/audio/ac3_unit.rs"]
+#[path = "../../../../../../test/rs/lib/audio/ac3_unit.rs"]
 mod tests;

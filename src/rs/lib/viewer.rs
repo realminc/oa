@@ -1,4 +1,4 @@
-//! `oa::Viewer` — windowed and headless media inspection application.
+//! `oa::Viewer` — in-process windowed and headless media inspection.
 //!
 //! Donor: `oa/ui/viewer.h`, `oa/ui/viewer.cpp`,
 //!        `oa/ui/viewerApplication.cpp`, `oa/ui/viewerPresentation.cpp`
@@ -27,19 +27,23 @@
 
 mod audio_mode;
 mod audio_view;
-mod decoration;
 mod environment;
 mod image_mode;
 mod live_mode;
-mod model_mode;
+mod menu;
 mod overlay;
+#[doc(hidden)]
+pub mod skeleton_overlay;
 mod timeline;
 mod training_source;
 mod video_mode;
+#[doc(hidden)]
+pub mod viewport_mode;
+mod widget_input;
 mod workspace;
 
 #[cfg(test)]
-#[path = "../../../test/rs/render/viewer_canvas_unit.rs"]
+#[path = "../../../test/rs/lib/render/viewer_canvas_unit.rs"]
 mod canvas_tests;
 
 pub use config::{ViewerAudioView, ViewerCanvasBackground, ViewerMode};
@@ -60,8 +64,9 @@ use crate::input::{
 	sdl_events::{convert_sdl_event, window_pixel_scale},
 };
 use crate::runtime::{Presenter, SdlWindow};
-use crate::ui::{Ui, types::PixelRect};
+use crate::ui::{Ui, title_bar::TitleBar, types::PixelRect};
 use crate::{Error, Result, Runtime, Texture, render::Renderer};
+use viewport_mode::{ModelView, ModelWorkspace};
 
 // ── Viewer ────────────────────────────────────────────────────────────────────
 
@@ -69,13 +74,17 @@ use crate::{Error, Result, Runtime, Texture, render::Renderer};
 pub struct Viewer<'src> {
 	config: ViewerConfig,
 	live_source: Option<&'src mut dyn ViewerLiveSource>,
+	model_workspace: Option<ModelWorkspaceConfig>,
 }
+
+type ModelWorkspaceConfig = fn(ModelView) -> Box<dyn ModelWorkspace>;
 
 impl<'src> Viewer<'src> {
 	pub fn new(config: ViewerConfig) -> Self {
 		Self {
 			config,
 			live_source: None,
+			model_workspace: None,
 		}
 	}
 
@@ -100,7 +109,7 @@ impl<'src> Viewer<'src> {
 
 	// ── Blocking entry points ─────────────────────────────────────────────────
 
-	/// Open `path` in a new window, creating a presentation-capable runtime.
+	/// Preview `path` without scene editing, creating a presentation-capable runtime.
 	pub fn preview(path: &str) -> Result<()> {
 		Self::preview_with_config(path, ViewerConfig::default())
 	}
@@ -118,7 +127,7 @@ impl<'src> Viewer<'src> {
 		height: u32,
 	) -> Result<()> {
 		let runtime = Runtime::current()?;
-		model_mode::screenshot(&runtime, path.as_ref(), output.as_ref(), width, height)
+		viewport_mode::screenshot(&runtime, path.as_ref(), output.as_ref(), width, height)
 	}
 
 	pub fn preview_with_config(path: &str, config: ViewerConfig) -> Result<()> {
@@ -234,6 +243,25 @@ impl<'src> Viewer<'src> {
 		self.run_owned()
 	}
 
+	/// Run the OA application's editable model workspace.
+	///
+	/// The application supplies a workspace factory. The library owns model
+	/// loading, rendering, and the window loop.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the session is not configured for automatic file
+	/// selection with a GLB or glTF path, or if opening the asset or window fails.
+	#[doc(hidden)]
+	pub fn run_model_workspace(
+		mut self,
+		create_workspace: fn(ModelView) -> Box<dyn ModelWorkspace>,
+	) -> Result<()> {
+		validate_model_workspace_source(&self.config)?;
+		self.model_workspace = Some(create_workspace);
+		self.run_owned()
+	}
+
 	fn run_owned(mut self) -> Result<()> {
 		// Create the SDL3 window first — its extensions are required before
 		// the Vulkan instance is created inside Runtime::builder().build().
@@ -307,16 +335,19 @@ impl<'src> Viewer<'src> {
 		let mut ui = Ui::init_with_style(runtime, w, h, style)?;
 
 		// Open the media source.
-		let initial_scale = window_pixel_scale(&window.window);
+		let initial_scale = window.content_scale();
 		let mut media = MediaState::open(
 			runtime,
 			&self.config,
 			borrowed_texture,
-			model_mode::content_rect(w, h, (initial_scale.0 + initial_scale.1) * 0.5),
+			viewport_mode::content_rect(w, h, initial_scale),
+			self.model_workspace.as_ref(),
 		)?;
 		if self.config.show_help {
-			let help = if matches!(media, MediaState::Model(_)) {
-				"Viewer: left-drag orbit, middle-drag or Shift+left-drag pan, wheel or horizontal right-drag dolly, 0 frame all, F frame selection, Shift+0 reset, H visibility, B canvas, G grid, 4 wireframe, 5 shaded, 6 textured, 7 rendered (again toggles post FX, also P), camera presets in the window menu, Ctrl+O open, F11 fullscreen, Q/Esc close"
+			let help = if media.is_model_editor() {
+				"Editor: left-drag orbit, middle-drag or Shift+left-drag pan, wheel or horizontal right-drag dolly, Q select, W translate, E rotate, R scale, 0 frame all, F frame selection, Shift+0 reset, H visibility, B canvas, G grid, 4 wireframe, 5 shaded, 6 textured, 7 rendered (again toggles post FX, also P), camera presets in the window menu, Ctrl+O open, F11 fullscreen"
+			} else if matches!(media, MediaState::Model(_)) {
+				"Viewer: left-drag orbit, middle-drag or Shift+left-drag pan, wheel or horizontal right-drag dolly, 0 frame all, Shift+0 reset, B canvas, G grid, 4 wireframe, 5 shaded, 6 textured, 7 rendered (again toggles post FX, also P), camera presets in the window menu, Ctrl+O open, F11 fullscreen, Q/Esc close"
 			} else {
 				"Viewer: wheel/drag pan, Ctrl+wheel or right-drag zoom, +/- zoom, 0 fit, 9 actual size, 1–5 channels, B background, G grid, Ctrl+O open file, F11 fullscreen, Space play/pause, arrows seek, W/S/M audio views, Q/Esc close"
 			};
@@ -332,6 +363,7 @@ impl<'src> Viewer<'src> {
 		nav.fit_to_window()?;
 
 		let mut source_opened = false;
+		let mut detached_windows: Vec<DetachedWindow<'_>> = Vec::new();
 		let mut run_result = (|| -> Result<()> {
 			if let Some(source) = self.live_source.as_deref_mut() {
 				source.open(runtime)?;
@@ -344,8 +376,12 @@ impl<'src> Viewer<'src> {
 				.map_err(|e| Error::backend_failure("SDL3", "Viewer event pump", e))?;
 
 			let mut running = true;
+			let mut chrome = TitleBar::new();
 			let mut timeline_state = timeline::TransportState::default();
+			let mut hud_state = overlay::HudState::default();
 			let (mut open_files, open_rx) = OpenFileRequest::new();
+			let (mut env_files, env_rx) = OpenFileRequest::new();
+			let (mut save_usd, save_usd_rx) = SaveFileRequest::new();
 			// Connected gamepads — handles stay alive until removal.
 			let mut gamepads: Vec<sdl3::gamepad::Gamepad> = window
 				.connected_gamepads()
@@ -356,8 +392,10 @@ impl<'src> Viewer<'src> {
 			let mut ime_active = false;
 			let mut controls_idle_ms = 0.0_f32;
 			let mut last_instant = Instant::now();
-			let (mut sx, mut sy) = initial_scale;
 			let mut minimized = false;
+			let mut queued_input = (self.model_workspace.is_some()
+				&& crate::EnvFlag::is_set("OA_VIEW_QUEUED_INPUT"))
+			.then(widget_input::WidgetInput::new);
 
 			while running {
 				let now = Instant::now();
@@ -365,21 +403,135 @@ impl<'src> Viewer<'src> {
 				last_instant = now;
 				controls_idle_ms += delta_ms;
 
+				// SDL's display scale controls UI metrics. The pixel density alone
+				// converts pointer coordinates and can stay unchanged on a DPI change.
+				event_pump.pump_events();
+				let mut content_scale = window.content_scale();
+				let (mut sx, mut sy) = window_pixel_scale(&window.window);
+
 				// Handle SDL events.
+				let mut close_detached_ids: Vec<String> = Vec::new();
 				for sdl_ev in event_pump.poll_iter() {
+					if matches!(&sdl_ev, sdl3::event::Event::Quit { .. }) {
+						running = false;
+						continue;
+					}
+					if let Some(ev_win_id) = sdl_ev.get_window_id()
+						&& let Some(det_idx) = detached_windows
+							.iter()
+							.position(|det| det.window_id() == ev_win_id)
+					{
+						match &sdl_ev {
+							sdl3::event::Event::Window {
+								win_event: sdl3::event::WindowEvent::CloseRequested,
+								..
+							} => {
+								close_detached_ids.push(detached_windows[det_idx].panel_id.clone());
+								continue;
+							}
+							sdl3::event::Event::Window {
+								win_event: sdl3::event::WindowEvent::Minimized,
+								..
+							} => {
+								detached_windows[det_idx].minimized = true;
+								detached_windows[det_idx].chrome.cancel();
+								continue;
+							}
+							sdl3::event::Event::Window {
+								win_event: sdl3::event::WindowEvent::Restored | sdl3::event::WindowEvent::Shown,
+								..
+							} => {
+								detached_windows[det_idx].minimized = false;
+								continue;
+							}
+							sdl3::event::Event::Window {
+								win_event: sdl3::event::WindowEvent::PixelSizeChanged(pw, ph),
+								..
+							} => {
+								if *pw > 0 && *ph > 0 {
+									let (pw, ph) = (*pw as u32, *ph as u32);
+									detached_windows[det_idx]
+										.presenter
+										.notify_pixel_size_changed(pw, ph);
+									detached_windows[det_idx].ui.resize(pw, ph)?;
+								}
+								continue;
+							}
+							_ => {}
+						}
+						let (dsx, dsy) = window_pixel_scale(&detached_windows[det_idx].window().window);
+						let dscale = detached_windows[det_idx].window().content_scale();
+						if let Some(ui_ev) = convert_sdl_event(&sdl_ev, dsx, dsy) {
+							let det = &mut detached_windows[det_idx];
+							if (det.window().client_frame || det.dockable)
+								&& det.chrome.handle_event(&ui_ev, dscale)
+							{
+								continue;
+							}
+							let panel_id = detached_windows[det_idx].panel_id.clone();
+							let wants_text = detached_windows[det_idx].ui.wants_text_input();
+							if let MediaState::Model(model) = &mut media
+								&& model.route_workspace_input(&ui_ev, wants_text, || {
+									window.window.subsystem().clipboard().clipboard_text().ok()
+								}) {
+								continue;
+							}
+							if ui_ev.kind == InputEventKind::KeyDown
+								&& ui_ev.ctrl()
+								&& ui_ev.key == Key::V
+								&& wants_text
+								&& let Ok(text) = window.window.subsystem().clipboard().clipboard_text()
+							{
+								detached_windows[det_idx].ui.provide_clipboard(text);
+							}
+							if ui_ev.kind == InputEventKind::KeyDown && !ui_ev.key_repeat {
+								if ui_ev.key == Key::F11 {
+									detached_windows[det_idx].window().toggle_fullscreen()?;
+									continue;
+								}
+								if ui_ev.key == Key::O && ui_ev.ctrl() && self.live_source.is_none() {
+									open_files.request(&window, media.open_filters())?;
+									continue;
+								}
+							}
+							let permit = !detached_windows[det_idx].minimized;
+							if let MediaState::Model(model) = &mut media
+								&& model.handle_detached_event(&panel_id, &ui_ev, permit)?
+							{
+								continue;
+							}
+							detached_windows[det_idx].ui.route_event(&ui_ev);
+						}
+						continue;
+					}
 					match &sdl_ev {
-						sdl3::event::Event::Quit { .. } => {
+						sdl3::event::Event::Window {
+							win_event: sdl3::event::WindowEvent::CloseRequested,
+							window_id,
+							..
+						} if *window_id == window.window_id() => {
 							running = false;
+							continue;
 						}
 						sdl3::event::Event::Window {
 							win_event: sdl3::event::WindowEvent::Minimized,
 							..
-						} => minimized = true,
+						} => {
+							minimized = true;
+							if let MediaState::Model(model) = &mut media {
+								model.cancel_imgui_pointer();
+							}
+							chrome.cancel();
+							if let Some(queue) = &mut queued_input {
+								queue.cancel(&mut ui);
+							}
+						}
 						sdl3::event::Event::Window {
 							win_event: sdl3::event::WindowEvent::Restored | sdl3::event::WindowEvent::Shown,
 							..
 						} => {
 							minimized = false;
+							content_scale = window.content_scale();
 							(sx, sy) = window_pixel_scale(&window.window);
 						}
 						sdl3::event::Event::DropFile {
@@ -387,8 +539,11 @@ impl<'src> Viewer<'src> {
 							window_id,
 							..
 						} if *window_id == window.window.id() && self.live_source.is_none() => {
+							if let Some(queue) = &mut queued_input {
+								queue.cancel(&mut ui);
+							}
 							let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
-							let viewport = model_mode::content_rect(cw, ch, (sx + sy) * 0.5);
+							let viewport = viewport_mode::content_rect(cw, ch, content_scale);
 							self.open_media_path(
 								runtime,
 								&mut media,
@@ -408,6 +563,7 @@ impl<'src> Viewer<'src> {
 								presenter.notify_pixel_size_changed(pw, ph);
 								ui.resize(pw, ph)?;
 								nav.set_viewport_size(pw as f32, ph as f32)?;
+								content_scale = window.content_scale();
 								(sx, sy) = window_pixel_scale(&window.window);
 							}
 						}
@@ -436,20 +592,32 @@ impl<'src> Viewer<'src> {
 					}
 					if let Some(ui_ev) = convert_sdl_event(&sdl_ev, sx, sy) {
 						controls_idle_ms = 0.0;
-						let editing_model_path = matches!(media, MediaState::Model(_)) && ui.wants_text_input();
-						if editing_model_path
-							&& ui_ev.kind == InputEventKind::KeyDown
-							&& ui_ev.ctrl()
-							&& ui_ev.key == Key::V
-							&& let MediaState::Model(model) = &mut media
-							&& let Ok(path) = window.window.subsystem().clipboard().clipboard_text()
-						{
-							model.paste_environment_path(&path);
+						// A title-bar popup sits above both the dock and the content UI.
+						if window.client_frame && chrome.handle_event(&ui_ev, content_scale) {
 							continue;
 						}
-						// Quit shortcut.
+						let editor = media.is_model_editor();
+						if let MediaState::Model(model) = &mut media
+							&& model.route_workspace_input(&ui_ev, ui.wants_text_input(), || {
+								window.window.subsystem().clipboard().clipboard_text().ok()
+							}) {
+							continue;
+						}
+						let editing_model_path = editor && ui.wants_text_input();
+						// Feed OS clipboard text into the UI so any focused
+						// text field can paste on Ctrl+V.
 						if ui_ev.kind == InputEventKind::KeyDown
-							&& !editing_model_path
+							&& ui_ev.ctrl()
+							&& ui_ev.key == Key::V
+							&& ui.wants_text_input()
+							&& let Ok(text) = window.window.subsystem().clipboard().clipboard_text()
+						{
+							ui.provide_clipboard(text);
+						}
+						// Quit shortcut (disabled in the editor so Q / Ctrl+Q / Esc
+						// never clash with selection tools or UI cancellation).
+						if ui_ev.kind == InputEventKind::KeyDown
+							&& !editor
 							&& (ui_ev.key == self.config.key_quit || ui_ev.key == self.config.key_quit_q)
 						{
 							running = false;
@@ -463,7 +631,28 @@ impl<'src> Viewer<'src> {
 								continue;
 							}
 							if ui_ev.key == Key::O && ui_ev.ctrl() && self.live_source.is_none() {
-								open_files.request(&window)?;
+								open_files.request(&window, media.open_filters())?;
+								continue;
+							}
+							if ui_ev.key == Key::N
+								&& ui_ev.ctrl()
+								&& !ui_ev.shift()
+								&& !ui_ev.alt()
+								&& !ui.wants_text_input()
+								&& media.is_model_editor()
+							{
+								if let Some(queue) = &mut queued_input {
+									queue.cancel(&mut ui);
+								}
+								let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
+								let viewport = viewport_mode::content_rect(cw, ch, content_scale);
+								self.open_empty_editor_scene(
+									runtime,
+									&mut media,
+									&mut nav,
+									&mut timeline_state,
+									viewport,
+								)?;
 								continue;
 							}
 						}
@@ -531,39 +720,83 @@ impl<'src> Viewer<'src> {
 							source.on_event(&ui_ev)?;
 						}
 
-						// Chrome owns gesture starts, not motion/releases from an
-						// existing canvas drag crossing into the controls.
+						let timeline_consumed = if self.config.show_timeline && media.has_timeline() {
+							let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
+							timeline_state.handle_event(&ui_ev, PixelRect::new(0, 0, cw, ch), content_scale)
+						} else {
+							false
+						};
 						let pointer_event = matches!(
 							ui_ev.kind,
 							InputEventKind::MouseDown | InputEventKind::MouseScroll
 						);
-						let chrome_pointer = pointer_event
-							&& (ui_ev.mouse_y < 43.0 * sy
-								|| (self.config.show_timeline && media.has_timeline() && {
+						let transport_pointer = timeline_consumed
+							|| (pointer_event
+								&& ((self.config.show_timeline && media.has_timeline() && {
 									let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
-									let scale = (sx + sy) * 0.5;
-									timeline::owns_pointer(PixelRect::new(0, 0, cw, ch), scale, ui_ev.mouse_y)
-								}) || ui.is_popup_open("viewer-window-menu"));
+									timeline::owns_pointer(PixelRect::new(0, 0, cw, ch), content_scale, ui_ev.mouse_y)
+								}) || timeline_state.has_open_popup()));
+						let waveform_rect = match &media {
+							MediaState::Audio {
+								analysis: Some(analysis),
+								..
+							} if self.config.audio_view == ViewerAudioView::Waveform
+								&& analysis.envelope.is_some() =>
+							{
+								let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
+								Some(audio_mode::visualization_rect(
+									PixelRect::new(0, 0, cw, ch),
+									content_scale,
+									&self.config,
+								))
+							}
+							_ => None,
+						};
+						let waveform_consumed =
+							timeline_state
+								.waveform
+								.handle_event(&ui_ev, waveform_rect, transport_pointer);
 						let source_controls = pointer_event
 							&& self.live_source.as_deref().is_some_and(|source| {
 								let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
 								source
-									.canvas_controls_rect(cw, ch, (sx + sy) * 0.5)
+									.canvas_controls_rect(cw, ch, content_scale)
 									.is_some_and(|rect| rect.contains(ui_ev.mouse_x, ui_ev.mouse_y))
 							});
 						if let MediaState::Model(model) = &mut media {
-							if ui_ev.kind != InputEventKind::KeyDown || !editing_model_path {
-								model.handle_event(&ui_ev, !chrome_pointer && !source_controls)?;
+							if (ui_ev.kind != InputEventKind::KeyDown || !editing_model_path)
+								&& model
+									.handle_event(&ui_ev, !minimized && !transport_pointer && !source_controls)?
+							{
+								continue;
+							}
+							if model.camera_owns_secondary_press(&ui_ev) {
+								continue;
 							}
 						} else {
-							let nav_consumed = !chrome_pointer && !source_controls && nav.handle_event(&ui_ev);
+							let nav_consumed = !transport_pointer
+								&& !waveform_consumed
+								&& !source_controls
+								&& nav.handle_event(&ui_ev);
 							if !nav_consumed {
 								media.handle_event(&ui_ev, &self.config)?;
 							}
 						}
 
-						// Route to UI widgets.
-						ui.route_event(&ui_ev);
+						if let Some(queue) = &mut queued_input {
+							if !minimized || ui_ev.kind == InputEventKind::WindowBlur {
+								queue.push(&mut ui, ui_ev);
+							}
+						} else {
+							ui.route_event(&ui_ev);
+						}
+					}
+				}
+
+				for id in close_detached_ids {
+					close_detached_window(&mut detached_windows, &id)?;
+					if let MediaState::Model(model) = &mut media {
+						model.close_detached_panel(&id);
 					}
 				}
 
@@ -573,8 +806,11 @@ impl<'src> Viewer<'src> {
 					match result {
 						Ok(paths) => {
 							if let Some(path) = paths.into_iter().next() {
+								if let Some(queue) = &mut queued_input {
+									queue.cancel(&mut ui);
+								}
 								let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
-								let viewport = model_mode::content_rect(cw, ch, (sx + sy) * 0.5);
+								let viewport = viewport_mode::content_rect(cw, ch, content_scale);
 								self.open_media_path(
 									runtime,
 									&mut media,
@@ -591,6 +827,75 @@ impl<'src> Viewer<'src> {
 								crate::LogLevel::Warn,
 								crate::LogComponent::UI,
 								format!("Viewer: open file dialog failed: {error}"),
+							)?;
+						}
+					}
+				}
+
+				// Environment-map browse result — the properties pane's `[…]`
+				// affix requested the dialog; the row field picks the path up.
+				while let Ok(result) = env_rx.try_recv() {
+					env_files.active = false;
+					match result {
+						Ok(paths) => {
+							if let Some(path) = paths.into_iter().next() {
+								let text = path.to_string_lossy().into_owned();
+								ui.set_file_dialog_result(text.clone());
+								for det in &mut detached_windows {
+									det.ui.set_file_dialog_result(text.clone());
+								}
+							}
+						}
+						Err(sdl3::dialog::DialogError::Canceled) => {}
+						Err(error) => {
+							runtime.log(
+								crate::LogLevel::Warn,
+								crate::LogComponent::UI,
+								format!("Viewer: environment dialog failed: {error}"),
+							)?;
+						}
+					}
+				}
+
+				// USD export save-dialog result (File -> Export All / Export Selection).
+				while let Ok((selection_only, result)) = save_usd_rx.try_recv() {
+					save_usd.active = false;
+					match result {
+						Ok(paths) => {
+							if let Some(mut path) = paths.into_iter().next() {
+								if path.extension().is_none() {
+									path.set_extension("usdz");
+								}
+								if let MediaState::Model(model) = &mut media {
+									match model.export_workspace_scene(&path, selection_only) {
+										Ok(()) => {
+											runtime.log(
+												crate::LogLevel::Info,
+												crate::LogComponent::UI,
+												format!(
+													"Editor: exported {} to {}",
+													if selection_only { "selection" } else { "scene" },
+													path.display()
+												),
+											)?;
+										}
+										Err(error) => {
+											runtime.log(
+												crate::LogLevel::Warn,
+												crate::LogComponent::UI,
+												format!("Editor: USD export failed ({}): {error}", path.display()),
+											)?;
+										}
+									}
+								}
+							}
+						}
+						Err(sdl3::dialog::DialogError::Canceled) => {}
+						Err(error) => {
+							runtime.log(
+								crate::LogLevel::Warn,
+								crate::LogComponent::UI,
+								format!("Viewer: export file dialog failed: {error}"),
 							)?;
 						}
 					}
@@ -621,40 +926,75 @@ impl<'src> Viewer<'src> {
 
 				// Build frame.
 				let [compose_w, compose_h] = ui.compose_extent().unwrap_or([w, h]);
-				ui.set_content_scale((sx + sy) * 0.5)?;
+				ui.set_content_scale(content_scale)?;
 				ui.set_motion_speed(self.config.motion_speed)?;
+				if let Some(queue) = &mut queued_input {
+					queue.drain_frame(&mut ui);
+				}
 				ui.begin_frame(delta_ms);
 				let chrome_visible = !media.has_timeline()
 					|| !self.config.auto_hide_controls
 					|| !media.is_playing()
 					|| (pointer_inside && controls_idle_ms < self.config.controls_hide_delay_ms as f32)
-					|| ui.is_popup_open("viewer-window-menu");
+					|| chrome.has_open_menu()
+					|| timeline_state.has_open_popup()
+					|| timeline_state.is_scrubbing();
 				render_frame(
 					&mut ui,
 					&mut media,
 					&mut nav,
-					&self.config,
+					&mut self.config,
 					compose_w,
 					compose_h,
-					(sx + sy) * 0.5,
+					content_scale,
 					chrome_visible,
 					&mut timeline_state,
+					&mut hud_state,
 				)?;
+				if let MediaState::Model(model) = &mut media
+					&& model.take_grid_toggle()
+				{
+					self.config.show_canvas_grid = !self.config.show_canvas_grid;
+				}
 				if matches!(media, MediaState::Live { .. } | MediaState::Workspace)
 					&& let Some(source) = self.live_source.as_deref_mut()
 				{
 					source.render(&mut ui, compose_w, compose_h)?;
 				}
+				let mut request_new_scene = false;
 				if chrome_visible {
-					running &= decoration::render(
+					running &= chrome.render(
 						&mut ui,
 						&window,
-						&mut media,
-						&mut nav,
-						&mut self.config,
 						[compose_w, compose_h],
-						[sx, sy],
-						&mut open_files,
+						[content_scale; 2],
+						|frame, font, size| {
+							if let MediaState::Model(model) = &mut media
+								&& let Some(ws_actions) = model.draw_workspace_menu(frame, font, size)
+							{
+								if ws_actions.new_scene {
+									request_new_scene = true;
+								}
+								if ws_actions.open_file {
+									open_files.request(&window, media.open_filters())?;
+								}
+								if ws_actions.export_all {
+									save_usd.request(&window, USD_EXPORT_FILTERS, false)?;
+								}
+								if ws_actions.export_selection {
+									save_usd.request(&window, USD_EXPORT_FILTERS, true)?;
+								}
+								return Ok(!ws_actions.exit);
+							}
+							let actions = menu::draw(frame, font, size, &mut media, &mut nav, &mut self.config);
+							if actions.open_file {
+								open_files.request(&window, media.open_filters())?;
+							}
+							if actions.fit_to_window {
+								nav.fit_to_window_animated(true)?;
+							}
+							Ok(!actions.quit)
+						},
 					)?;
 				}
 				if window.client_frame
@@ -671,17 +1011,73 @@ impl<'src> Viewer<'src> {
 							a: 1.0,
 							..self.config.style.surface
 						},
-						(1.0 * (sx + sy) * 0.5).round().max(1.0) as u32,
+						content_scale.round().max(1.0) as u32,
 						PixelRect::new(0, 0, compose_w, compose_h),
-						crate::runtime::window_decoration::CORNER_RADIUS * (sx + sy) * 0.5,
+						crate::runtime::window_decoration::CORNER_RADIUS * content_scale,
 					);
 					ui.mask_rounded_rect(
 						PixelRect::new(0, 0, compose_w, compose_h),
-						crate::runtime::window_decoration::CORNER_RADIUS * (sx + sy) * 0.5,
+						crate::runtime::window_decoration::CORNER_RADIUS * content_scale,
 						crate::Color::new(0.0, 0.0, 0.0, 0.0),
 					)?;
 				}
 				ui.end_frame();
+				if request_new_scene && media.is_model_editor() {
+					if let Some(queue) = &mut queued_input {
+						queue.cancel(&mut ui);
+					}
+					let [cw, ch] = ui.compose_extent().unwrap_or([w, h]);
+					let viewport = viewport_mode::content_rect(cw, ch, content_scale);
+					self.open_empty_editor_scene(
+						runtime,
+						&mut media,
+						&mut nav,
+						&mut timeline_state,
+						viewport,
+					)?;
+				}
+
+				// Reflect the frame's widget cursor request on the OS
+				// pointer (split-handle resize shapes).
+				window.set_ui_cursor(ui.cursor())?;
+
+				// Apply widget clipboard writes (Ctrl+C / Ctrl+X in text
+				// fields) to the OS clipboard.
+				let imgui_clipboard = match &mut media {
+					MediaState::Model(model) if model.is_editor() => model.take_imgui_clipboard_write(),
+					_ => None,
+				};
+				if let Some(text) = imgui_clipboard.or_else(|| ui.take_clipboard_write()) {
+					let _ = window
+						.window
+						.subsystem()
+						.clipboard()
+						.set_clipboard_text(&text);
+				}
+
+				// A widget requested clipboard text (context-menu Paste
+				// Value) — refill it so the paste applies next frame.
+				let imgui_clip_read = match &mut media {
+					MediaState::Model(model) if model.is_editor() => model.take_imgui_clipboard_read(),
+					_ => false,
+				};
+				let ui_clip_read = ui.take_clipboard_read();
+				if (imgui_clip_read || ui_clip_read)
+					&& let Ok(text) = window.window.subsystem().clipboard().clipboard_text()
+				{
+					if imgui_clip_read && let MediaState::Model(model) = &mut media {
+						model.provide_imgui_clipboard(text.clone());
+					}
+					if ui_clip_read {
+						ui.provide_clipboard(text);
+					}
+				}
+
+				// A widget requested an OS file dialog (the environment
+				// row's `[…]` browse affix).
+				if ui.take_file_dialog_request() {
+					env_files.request(&window, ENV_FILTERS)?;
+				}
 
 				// IME: enable platform text input and anchor the candidate
 				// window while a text widget holds focus.
@@ -715,12 +1111,164 @@ impl<'src> Viewer<'src> {
 						presenter.notify_pixel_size_changed(dw, dh);
 					}
 				}
+
+				// Sync detached panel OS windows (spawn newly undocked, close toggled-off).
+				if let MediaState::Model(model) = &mut media {
+					for id in model.take_close_detached_requests() {
+						close_detached_window(&mut detached_windows, &id)?;
+					}
+					for req in model.take_detach_requests() {
+						if let Some(existing) = detached_windows.iter().find(|d| d.panel_id == req.id) {
+							existing.window().raise();
+							model.set_panel_detached(&req.id, true);
+							continue;
+						}
+						let panel_id = req.id.clone();
+						let dockable = req.dockable;
+						match DetachedWindow::spawn(runtime, &window, req, self.config.style.clone()) {
+							Ok(det) => {
+								model.set_panel_detached(&panel_id, true);
+								detached_windows.push(det);
+							}
+							Err(error) => {
+								runtime.log(
+									crate::LogLevel::Warn,
+									crate::LogComponent::UI,
+									format!("Viewer: could not open detached window {panel_id}: {error}"),
+								)?;
+								if dockable {
+									model.dock_panel(&panel_id);
+								}
+							}
+						}
+					}
+
+					// Render and present each detached OS panel window.
+					let mut to_dock: Vec<String> = Vec::new();
+					let mut to_close: Vec<String> = Vec::new();
+					for det in &mut detached_windows {
+						if det.minimized {
+							continue;
+						}
+						if det.presenter.needs_swapchain_recreate() {
+							det.presenter.wait_presentation_idle()?;
+							det.presenter.recreate_owned_swapchain()?;
+						}
+						let [dw, dh] = det
+							.ui
+							.compose_extent()
+							.unwrap_or_else(|| det.window().drawable_extent());
+						if dw == 0 || dh == 0 {
+							continue;
+						}
+						let dscale = det.window().content_scale();
+						det.ui.set_content_scale(dscale)?;
+						det.ui.set_motion_speed(self.config.motion_speed)?;
+						det.ui.begin_frame(delta_ms);
+						let panel_rect = viewport_mode::content_rect(dw, dh, dscale);
+						model.render_detached_panel(&det.panel_id, &mut det.ui, panel_rect)?;
+						let det_window = det
+							.presenter
+							.owned_window()
+							.expect("detached presenter owns window");
+						let bar_action = det.chrome.render_panel(
+							&mut det.ui,
+							det_window,
+							[dw, dh],
+							[dscale; 2],
+							&det.title,
+							det.dockable,
+						)?;
+						if det.window().client_frame
+							&& det.presenter.has_transparent_composition()
+							&& !det.window().window.is_maximized()
+							&& det.window().window.fullscreen_state() == sdl3::video::FullscreenType::Off
+						{
+							det.ui.rect_outline_rounded_at(
+								PixelRect::new(0, 0, dw, dh),
+								crate::Color {
+									a: 1.0,
+									..self.config.style.surface
+								},
+								dscale.round().max(1.0) as u32,
+								PixelRect::new(0, 0, dw, dh),
+								crate::runtime::window_decoration::CORNER_RADIUS * dscale,
+							);
+							det.ui.mask_rounded_rect(
+								PixelRect::new(0, 0, dw, dh),
+								crate::runtime::window_decoration::CORNER_RADIUS * dscale,
+								crate::Color::new(0.0, 0.0, 0.0, 0.0),
+							)?;
+						}
+						det.ui.end_frame();
+						det.window().set_ui_cursor(det.ui.cursor())?;
+						if let Some(text) = det.ui.take_clipboard_write() {
+							let _ = window
+								.window
+								.subsystem()
+								.clipboard()
+								.set_clipboard_text(&text);
+						}
+						if det.ui.take_clipboard_read()
+							&& let Ok(text) = window.window.subsystem().clipboard().clipboard_text()
+						{
+							det.ui.provide_clipboard(text);
+						}
+						if det.ui.take_file_dialog_request() {
+							env_files.request(det.window(), ENV_FILTERS)?;
+						}
+						match det.ui.text_input_rect() {
+							Some(rect) => {
+								if !det.ime_active {
+									det.window().set_text_input_active(true);
+									det.ime_active = true;
+								}
+								det
+									.window()
+									.set_text_input_area(rect.x, rect.y, rect.w, rect.h, 0);
+							}
+							None if det.ime_active => {
+								det.window().set_text_input_active(false);
+								det.ime_active = false;
+							}
+							None => {}
+						}
+						if det.presenter.has_swapchain() {
+							let suboptimal = det.ui.present_to(&mut det.presenter)?;
+							if suboptimal {
+								let [pw, ph] = det.window().drawable_extent();
+								det.presenter.notify_pixel_size_changed(pw, ph);
+							}
+						}
+						if bar_action.dock {
+							to_dock.push(det.panel_id.clone());
+						} else if !bar_action.keep_open {
+							to_close.push(det.panel_id.clone());
+						}
+					}
+					for id in to_dock {
+						close_detached_window(&mut detached_windows, &id)?;
+						model.dock_panel(&id);
+					}
+					for id in to_close {
+						close_detached_window(&mut detached_windows, &id)?;
+						model.close_detached_panel(&id);
+					}
+					// Drain any close requests emitted during detached panel rendering
+					// (e.g. clicking the OK button inside the About window).
+					for id in model.take_close_detached_requests() {
+						close_detached_window(&mut detached_windows, &id)?;
+					}
+				}
 			}
 			Ok(())
 		})();
 
 		// Close every initialized session even when rendering or event handling
 		// fails. Preserve the first error while still attempting later cleanup.
+		for det in detached_windows.drain(..) {
+			preserve_first(&mut run_result, det.close());
+		}
 		preserve_first(&mut run_result, presenter.wait_presentation_idle());
 		if source_opened && let Some(source) = self.live_source.as_deref_mut() {
 			preserve_first(&mut run_result, source.close());
@@ -746,7 +1294,13 @@ impl<'src> Viewer<'src> {
 			path: path.to_string_lossy().into_owned(),
 			..self.config.clone()
 		};
-		let mut new_media = match MediaState::open(runtime, &config, None, model_viewport) {
+		let mut new_media = match MediaState::open(
+			runtime,
+			&config,
+			None,
+			model_viewport,
+			self.model_workspace.as_ref(),
+		) {
 			Ok(media) => media,
 			Err(error) => {
 				runtime.log(
@@ -757,8 +1311,40 @@ impl<'src> Viewer<'src> {
 				return Ok(());
 			}
 		};
-		if let (MediaState::Model(previous), MediaState::Model(next)) = (&*media, &mut new_media) {
+		if let (MediaState::Model(previous), MediaState::Model(next)) = (&mut *media, &mut new_media) {
 			next.inherit_preview(previous);
+		}
+		let mut previous = std::mem::replace(media, new_media);
+		previous.close()?;
+		self.config = config;
+		let (cw, ch) = media.content_size().unwrap_or((0, 0));
+		nav.set_content_size(cw as f32, ch as f32)?;
+		nav.fit_to_window()?;
+		*timeline_state = timeline::TransportState::default();
+		Ok(())
+	}
+
+	fn open_empty_editor_scene<'runtime>(
+		&mut self,
+		runtime: &'runtime Runtime,
+		media: &mut MediaState<'runtime>,
+		nav: &mut Navigation,
+		timeline_state: &mut timeline::TransportState,
+		model_viewport: PixelRect,
+	) -> Result<()> {
+		let config = ViewerConfig {
+			path: String::new(),
+			..self.config.clone()
+		};
+		let mut new_media = MediaState::open(
+			runtime,
+			&config,
+			None,
+			model_viewport,
+			self.model_workspace.as_ref(),
+		)?;
+		if let (MediaState::Model(previous), MediaState::Model(next)) = (&mut *media, &mut new_media) {
+			next.inherit_workspace_fresh(previous);
 		}
 		let mut previous = std::mem::replace(media, new_media);
 		previous.close()?;
@@ -777,9 +1363,137 @@ fn preserve_first(result: &mut Result<()>, next: Result<()>) {
 	}
 }
 
+/// Secondary OS window hosting one undocked Editor panel or tool window.
+struct DetachedWindow<'runtime> {
+	panel_id: String,
+	title: String,
+	dockable: bool,
+	presenter: Presenter<'static>,
+	ui: Ui<'runtime>,
+	chrome: TitleBar,
+	minimized: bool,
+	ime_active: bool,
+}
+
+impl<'runtime> DetachedWindow<'runtime> {
+	fn spawn(
+		runtime: &'runtime Runtime,
+		parent: &SdlWindow,
+		req: viewport_mode::DetachedPanelRequest,
+		style: crate::UiStyle,
+	) -> Result<Self> {
+		let window_title = format!("{} — OA Editor", req.title);
+		let child = parent.create_secondary(&window_title, req.width, req.height, true)?;
+		let [pw, ph] = child.drawable_extent();
+		let mut presenter = Presenter::new_owned(runtime, child)?;
+		if !presenter.supports_swapchain() || !presenter.has_present() {
+			return Err(Error::missing_capability(
+				"Detached panel window requires swapchain presentation support",
+			));
+		}
+		presenter.init_owned_swapchain()?;
+		let ui = Ui::init_with_style(runtime, pw.max(1), ph.max(1), style)?;
+		Ok(Self {
+			panel_id: req.id,
+			title: req.title,
+			dockable: req.dockable,
+			presenter,
+			ui,
+			chrome: TitleBar::new(),
+			minimized: false,
+			ime_active: false,
+		})
+	}
+
+	fn window(&self) -> &SdlWindow {
+		self
+			.presenter
+			.owned_window()
+			.expect("detached window presenter owns its SdlWindow")
+	}
+
+	fn window_id(&self) -> u32 {
+		self.window().window_id()
+	}
+
+	fn close(mut self) -> Result<()> {
+		let mut result = Ok(());
+		preserve_first(&mut result, self.presenter.wait_presentation_idle());
+		preserve_first(&mut result, self.presenter.close_swapchain());
+		preserve_first(&mut result, self.ui.close());
+		drop(self.presenter);
+		result
+	}
+}
+
+fn close_detached_window(windows: &mut Vec<DetachedWindow<'_>>, panel_id: &str) -> Result<()> {
+	if let Some(pos) = windows.iter().position(|w| w.panel_id == panel_id) {
+		let det = windows.remove(pos);
+		det.close()?;
+	}
+	Ok(())
+}
+
 // ── Open-file dialog ──────────────────────────────────────────────────────────
 
 type OpenFileResult = std::result::Result<Vec<std::path::PathBuf>, sdl3::dialog::DialogError>;
+
+/// Filters for the File > Open media dialog.
+const OPEN_FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
+	sdl3::dialog::DialogFileFilter {
+		name: "Media",
+		pattern: "glb;gltf;usd;usda;usdc;usdz;png;jpg;jpeg;bmp;tga;gif;webp;mp4;mkv;webm;avi;mov;mpg;mpeg;mp3;wav;flac;ogg;opus;m4a",
+	},
+	sdl3::dialog::DialogFileFilter {
+		name: "All files",
+		pattern: "*",
+	},
+];
+
+const MODEL_FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[sdl3::dialog::DialogFileFilter {
+	name: "3D models (glTF / USD)",
+	pattern: "glb;gltf;usd;usda;usdc;usdz",
+}];
+
+fn validate_model_workspace_source(config: &ViewerConfig) -> Result<()> {
+	if config.mode != ViewerMode::Auto
+		|| (!config.path.is_empty()
+			&& !viewport_mode::is_model_path(std::path::Path::new(&config.path)))
+	{
+		return Err(Error::invalid_argument(
+			"OA Editor requires a GLB, glTF, USD, or USDZ file (or empty path for a new scene)",
+		));
+	}
+	Ok(())
+}
+
+/// Filters for the OpenUSD export save dialog.
+const USD_EXPORT_FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
+	sdl3::dialog::DialogFileFilter {
+		name: "OpenUSD Package (*.usdz)",
+		pattern: "usdz",
+	},
+	sdl3::dialog::DialogFileFilter {
+		name: "OpenUSD ASCII (*.usda)",
+		pattern: "usda",
+	},
+	sdl3::dialog::DialogFileFilter {
+		name: "OpenUSD (*.usd)",
+		pattern: "usd",
+	},
+];
+
+/// Filters for the environment-map browse dialog.
+const ENV_FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
+	sdl3::dialog::DialogFileFilter {
+		name: "Environment",
+		pattern: "exr;hdr",
+	},
+	sdl3::dialog::DialogFileFilter {
+		name: "All files",
+		pattern: "*",
+	},
+];
 
 /// Pending OS file-dialog request. The SDL dialog completes asynchronously;
 /// the chosen path arrives on the channel and is applied on the next frame.
@@ -795,23 +1509,17 @@ impl OpenFileRequest {
 	}
 
 	/// Show the OS open-file dialog unless one is already pending.
-	pub(super) fn request(&mut self, window: &SdlWindow) -> Result<()> {
+	pub(super) fn request(
+		&mut self,
+		window: &SdlWindow,
+		filters: &[sdl3::dialog::DialogFileFilter<'_>],
+	) -> Result<()> {
 		if self.active {
 			return Ok(());
 		}
-		const FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
-			sdl3::dialog::DialogFileFilter {
-				name: "Media",
-				pattern: "glb;gltf;png;jpg;jpeg;bmp;tga;gif;webp;mp4;mkv;webm;avi;mov;mpg;mpeg;mp3;wav;flac;ogg;opus;m4a",
-			},
-			sdl3::dialog::DialogFileFilter {
-				name: "All files",
-				pattern: "*",
-			},
-		];
 		let tx = self.tx.clone();
 		sdl3::dialog::show_open_file_dialog(
-			FILTERS,
+			filters,
 			None::<&std::path::Path>,
 			false,
 			&window.window,
@@ -831,6 +1539,48 @@ impl OpenFileRequest {
 	}
 }
 
+/// Pending OS save-file dialog request for USD scene/selection export.
+struct SaveFileRequest {
+	tx: std::sync::mpsc::Sender<(bool, OpenFileResult)>,
+	active: bool,
+}
+
+impl SaveFileRequest {
+	fn new() -> (Self, std::sync::mpsc::Receiver<(bool, OpenFileResult)>) {
+		let (tx, rx) = std::sync::mpsc::channel();
+		(Self { tx, active: false }, rx)
+	}
+
+	fn request(
+		&mut self,
+		window: &SdlWindow,
+		filters: &[sdl3::dialog::DialogFileFilter<'_>],
+		selection_only: bool,
+	) -> Result<()> {
+		if self.active {
+			return Ok(());
+		}
+		let tx = self.tx.clone();
+		sdl3::dialog::show_save_file_dialog(
+			filters,
+			None::<&std::path::Path>,
+			&window.window,
+			Box::new(move |result, _filter| {
+				let _ = tx.send((selection_only, result));
+			}),
+		)
+		.map_err(|e| {
+			Error::backend_failure(
+				"SDL3",
+				"save file dialog",
+				std::io::Error::other(e.to_string()),
+			)
+		})?;
+		self.active = true;
+		Ok(())
+	}
+}
+
 // ── Frame render ──────────────────────────────────────────────────────────────
 
 #[allow(clippy::too_many_arguments)]
@@ -838,12 +1588,13 @@ fn render_frame(
 	ui: &mut Ui<'_>,
 	media: &mut MediaState,
 	nav: &mut Navigation,
-	config: &ViewerConfig,
+	config: &mut ViewerConfig,
 	w: u32,
 	h: u32,
 	content_scale: f32,
 	chrome_visible: bool,
 	timeline_state: &mut timeline::TransportState,
+	hud_state: &mut overlay::HudState,
 ) -> Result<()> {
 	let full_rect = PixelRect::new(0, 0, w, h);
 
@@ -877,12 +1628,7 @@ fn render_frame(
 			image_mode::render(ui, tex_ref, nav, channel_mode, full_rect, config)?;
 		}
 		MediaState::Model(model) => {
-			model.render(
-				ui,
-				model_mode::content_rect(w, h, content_scale),
-				content_scale,
-				config,
-			)?;
+			model.render(ui, viewport_mode::content_rect(w, h, content_scale), config)?;
 		}
 		MediaState::Video { player } => {
 			video_mode::render(ui, player.as_mut().as_mut(), nav)?;
@@ -890,7 +1636,7 @@ fn render_frame(
 		MediaState::Audio { player, analysis } => {
 			let p: Option<&mut crate::AudioPlayer> = player.as_mut().as_mut();
 			let a: Option<&audio_view::AudioAnalysis> = analysis.as_ref();
-			audio_mode::render(ui, p, a, full_rect, config)?;
+			audio_mode::render(ui, p, a, full_rect, config, &mut timeline_state.waveform)?;
 		}
 		MediaState::Live {
 			texture,
@@ -919,7 +1665,15 @@ fn render_frame(
 		hud_inset = (full_rect.h as i32 - title_top).max(0) as f32;
 	}
 	if !matches!(media, MediaState::Model(_)) {
-		overlay::draw_hud(ui, full_rect, nav, media.mode_name(), hud_inset, config)?;
+		overlay::draw_hud(
+			ui,
+			full_rect,
+			nav,
+			media.mode_name(),
+			hud_inset,
+			config,
+			hud_state,
+		)?;
 	}
 
 	Ok(())
@@ -933,7 +1687,7 @@ enum MediaState<'runtime> {
 		texture: Box<Option<Texture>>,
 		channel_mode: image_mode::ChannelMode,
 	},
-	Model(Box<model_mode::ModelMode<'runtime>>),
+	Model(Box<viewport_mode::ModelMode<'runtime>>),
 	Video {
 		player: Box<Option<crate::MediaPlayer>>,
 	},
@@ -955,7 +1709,11 @@ impl<'runtime> MediaState<'runtime> {
 		config: &ViewerConfig,
 		borrowed: Option<&Texture>,
 		model_viewport: PixelRect,
+		editor: Option<&ModelWorkspaceConfig>,
 	) -> Result<Self> {
+		if editor.is_some() {
+			validate_model_workspace_source(config)?;
+		}
 		match config.mode {
 			ViewerMode::Image => {
 				let texture = if let Some(t) = borrowed {
@@ -998,12 +1756,21 @@ impl<'runtime> MediaState<'runtime> {
 				channel_mode: image_mode::ChannelMode::Rgb,
 			}),
 			ViewerMode::Workspace => Ok(Self::Workspace),
-			ViewerMode::Auto if model_mode::is_glb(std::path::Path::new(&config.path)) => {
-				Ok(Self::Model(Box::new(model_mode::ModelMode::open(
+			ViewerMode::Auto if editor.is_some() && config.path.is_empty() => {
+				Ok(Self::Model(Box::new(viewport_mode::ModelMode::open_empty(
+					runtime,
+					model_viewport,
+					crate::input::CameraNavigationConfig::preset(config.camera_preset),
+					editor.map(|create| create as &dyn Fn(ModelView) -> Box<dyn ModelWorkspace>),
+				)?)))
+			}
+			ViewerMode::Auto if viewport_mode::is_model_path(std::path::Path::new(&config.path)) => {
+				Ok(Self::Model(Box::new(viewport_mode::ModelMode::open(
 					runtime,
 					std::path::Path::new(&config.path),
 					model_viewport,
 					crate::input::CameraNavigationConfig::preset(config.camera_preset),
+					editor.map(|create| create as &dyn Fn(ModelView) -> Box<dyn ModelWorkspace>),
 				)?)))
 			}
 			ViewerMode::Auto => {
@@ -1043,6 +1810,18 @@ impl<'runtime> MediaState<'runtime> {
 					format!("Viewer could not open media (video: {video_error}, audio: {audio_error})"),
 				))
 			}
+		}
+	}
+
+	fn is_model_editor(&self) -> bool {
+		matches!(self, Self::Model(model) if model.is_editor())
+	}
+
+	fn open_filters(&self) -> &'static [sdl3::dialog::DialogFileFilter<'static>] {
+		if self.is_model_editor() {
+			MODEL_FILTERS
+		} else {
+			OPEN_FILTERS
 		}
 	}
 

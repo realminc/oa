@@ -30,6 +30,7 @@ pub(in crate::runtime) mod specialization;
 pub(in crate::runtime) mod swapchain;
 pub(in crate::runtime) mod timeline;
 pub(in crate::runtime) mod timestamp;
+pub(in crate::runtime) mod transparency;
 #[cfg(feature = "video")]
 pub(in crate::runtime) mod video;
 pub(in crate::runtime) mod vkcache;
@@ -61,11 +62,15 @@ pub(crate) struct SceneDrawCmd {
 	/// Index count for this draw (multiple of 3).
 	pub index_count: u32,
 	/// Raw push constant bytes (must be `SURFACE_PUSH_SIZE` long).
-	pub push_data: Vec<u8>,
+	pub push_data: [u8; 128],
 	/// Resolved material descriptor set (set 1).
 	pub material_set: vk::DescriptorSet,
 	/// When `true` this draw belongs to the transparent/blend pass.
 	pub is_blend: bool,
+	/// Samples the HDR composite of draws behind this layer.
+	pub refracts: bool,
+	/// Blend the back faces of a two-sided thin sheet before its front faces.
+	pub split_transmission_faces: bool,
 }
 
 /// Parameters for the optional ground-grid pass inside
@@ -85,13 +90,28 @@ pub(crate) struct SceneShadowDraw {
 	pub push_data: [u8; 128],
 }
 
+/// One draw call for the optional selection & hover silhouette mask pass.
+pub(crate) struct SceneSelectionMaskDraw {
+	pub index_start: u32,
+	pub index_count: u32,
+	pub push_data: [u8; 128],
+}
+
 /// Parameters for the HDR → display resolve pass inside
 /// [`Device::record_scene_frame`].
 ///
 /// After the scene draws finish into the linear HDR attachment, this
 /// vertexless pass samples it and writes the final UNORM image.
-pub(crate) struct ScenePostDraw {
+pub(crate) struct ScenePostDraw<'a> {
 	pub shadow: Option<SceneShadowDraw>,
+	pub selection_mask: Option<(vk::Pipeline, &'a [SceneSelectionMaskDraw])>,
+	/// Optional single-sample G-buffer pipeline for SSR.
+	pub gbuffer_pipeline: Option<vk::Pipeline>,
+	/// Optional single-sample depth-only pipeline for translucent DoF surface depth.
+	pub dof_depth_pipeline: Option<vk::Pipeline>,
+	pub transparency: Option<(&'a transparency::SceneTransparency, usize)>,
+	pub refraction: bool,
+	pub refraction_depth: bool,
 	/// Hardware raster sample count and resolved depth mode, when enabled.
 	pub multisample: Option<(vk::SampleCountFlags, vk::ResolveModeFlags)>,
 	/// Vertexless scene-post pipeline (no depth, opaque).
@@ -560,10 +580,10 @@ impl Drop for DeviceLogical {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/device_logical_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/device_logical_unit.rs"]
 mod tests;
 
 #[cfg(feature = "full")]
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/jit_device_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/jit_device_unit.rs"]
 mod jit_lab;

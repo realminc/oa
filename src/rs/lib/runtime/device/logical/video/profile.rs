@@ -1376,7 +1376,7 @@ fn h264_level_idc(level: vk::StdVideoH264LevelIdc) -> Result<u32> {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../../test/rs/runtime/video_level_unit.rs"]
+#[path = "../../../../../../../test/rs/lib/runtime/video_level_unit.rs"]
 mod level_tests;
 
 pub(in crate::runtime::device) fn with_decode_profile<T>(

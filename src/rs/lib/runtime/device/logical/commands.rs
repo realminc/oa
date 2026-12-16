@@ -133,5 +133,5 @@ impl SyncCommands {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/commands_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/commands_unit.rs"]
 mod tests;

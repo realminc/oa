@@ -1257,9 +1257,9 @@ impl Drop for ReusableCommandBufferInner {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/secret_dispatch_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/secret_dispatch_unit.rs"]
 mod secret_dispatch_unit;
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/jit_dispatch_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/jit_dispatch_unit.rs"]
 pub(in crate::runtime) mod jit_lab;

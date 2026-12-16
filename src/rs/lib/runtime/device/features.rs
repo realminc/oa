@@ -37,6 +37,7 @@ pub(in crate::runtime) struct DeviceFeatures {
 	/// Both descriptor profiles index buffer arrays with uniform push data.
 	pub(in crate::runtime) shader_storage_buffer_array_dynamic_indexing: bool,
 	pub(in crate::runtime) shader_draw_parameters: bool,
+	pub(in crate::runtime) sample_rate_shading: bool,
 	pub(in crate::runtime) sampler_ycbcr_conversion: bool,
 	pub(in crate::runtime) shader_int64: bool,
 	pub(in crate::runtime) shader_float64: bool,
@@ -143,6 +144,7 @@ impl DeviceFeatures {
 				== vk::TRUE,
 			shader_int64: features2.features.shader_int64 == vk::TRUE,
 			shader_float64: features2.features.shader_float64 == vk::TRUE,
+			sample_rate_shading: features2.features.sample_rate_shading == vk::TRUE,
 			shader_draw_parameters: features11.shader_draw_parameters == vk::TRUE,
 			sampler_ycbcr_conversion: features11.sampler_ycbcr_conversion == vk::TRUE,
 			shader_float16: features12.shader_float16 == vk::TRUE,
@@ -234,5 +236,5 @@ impl DeviceFeatures {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/profile_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/profile_unit.rs"]
 mod profile_tests;

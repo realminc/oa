@@ -762,5 +762,5 @@ impl PreparedSecretConsumer<'_> {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/pqc_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/pqc_unit.rs"]
 pub(in crate::runtime) mod tests;

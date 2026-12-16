@@ -60,5 +60,5 @@ impl ClockCalibration {
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/clock_calibration_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/clock_calibration_unit.rs"]
 mod tests;

@@ -270,7 +270,7 @@ impl CameraCapture {
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/vision/camera_unit.rs"]
+#[path = "../../../../test/rs/lib/vision/camera_unit.rs"]
 mod tests;
 
 impl Drop for CameraCapture {

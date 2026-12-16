@@ -11,8 +11,13 @@ const OA_MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// glTF extensions whose semantics this importer supports when required.
 const ADMITTED_EXTENSIONS: &[&str] = &[
+	"KHR_materials_clearcoat",
 	"KHR_materials_emissive_strength",
+	"KHR_materials_ior",
+	"KHR_materials_pbrSpecularGlossiness",
+	"KHR_materials_transmission",
 	"KHR_materials_unlit",
+	"KHR_materials_volume",
 	"KHR_texture_transform",
 ];
 
@@ -186,10 +191,9 @@ pub(super) struct Document {
 	pub scenes: Vec<WireScene>,
 	pub nodes: Vec<Node>,
 	#[serde(default)]
-	skins: Vec<Skin>,
-	// Static inspection uses the stored node transforms.
-	#[serde(rename = "animations")]
-	_animations: Option<IgnoredAny>,
+	pub skins: Vec<Skin>,
+	#[serde(default)]
+	pub animations: Vec<WireAnimation>,
 	pub meshes: Vec<Mesh>,
 	#[serde(default)]
 	pub materials: Vec<WireMaterial>,
@@ -235,32 +239,80 @@ pub(super) struct WireScene {
 pub(super) struct Node {
 	pub name: Option<String>,
 	pub mesh: Option<usize>,
-	skin: Option<usize>,
+	pub skin: Option<usize>,
 	#[serde(default)]
 	pub children: Vec<usize>,
 	matrix: Option<[f32; 16]>,
 	scale: Option<[f32; 3]>,
 	translation: Option<[f32; 3]>,
 	rotation: Option<[f32; 4]>,
+	#[serde(default)]
+	pub weights: Vec<f32>,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
 }
 
-/// Skin metadata is checked for static inspection. Vertex deformation is
-/// outside this path, so the mesh retains its stored positions.
+/// Skin metadata for skeletal deformation.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Skin {
-	joints: Vec<usize>,
-	inverse_bind_matrices: Option<usize>,
-	skeleton: Option<usize>,
-	#[serde(rename = "name")]
-	_name: Option<String>,
+pub(super) struct Skin {
+	pub joints: Vec<usize>,
+	pub inverse_bind_matrices: Option<usize>,
+	pub skeleton: Option<usize>,
+	pub name: Option<String>,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+/// glTF 2.0 animation clip.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireAnimation {
+	pub name: Option<String>,
+	#[serde(default)]
+	pub channels: Vec<WireAnimChannel>,
+	#[serde(default)]
+	pub samplers: Vec<WireAnimSampler>,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireAnimChannel {
+	pub sampler: usize,
+	pub target: WireAnimTarget,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireAnimTarget {
+	pub node: Option<usize>,
+	pub path: String,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireAnimSampler {
+	pub input: usize,
+	#[serde(default)]
+	pub interpolation: Option<String>,
+	pub output: usize,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
 }
 
 impl Node {
+	/// glTF 2.0 core lacks a visibility boolean; exporters hide animated
+	/// subtrees in the rest pose by authoring uniform zero scale `[0, 0, 0]`.
+	pub(super) fn is_hidden_zero_scale(&self) -> bool {
+		self.matrix.is_none() && self.scale == Some([0.0; 3])
+	}
+
 	pub(super) fn transform(&self) -> Result<Transform> {
 		if let Some(matrix) = self.matrix {
 			if self.scale.is_some() || self.rotation.is_some() || self.translation.is_some() {
@@ -279,7 +331,7 @@ impl Node {
 			}
 			let mut value = Transform::default();
 			value.set_matrix(matrix)?;
-			if value.shear().length_squared() > 1.0e-10 {
+			if value.shear().length_squared() > 1.0e-6 {
 				return Err(invalid(
 					"node matrix must be decomposable to TRS without shear",
 				));
@@ -291,10 +343,15 @@ impl Node {
 		if (squared_norm - 1.0).abs() > 1.0e-4 || !squared_norm.is_finite() {
 			return Err(invalid("node rotation must be a unit quaternion"));
 		}
+		let scale = if self.is_hidden_zero_scale() {
+			[1.0; 3]
+		} else {
+			self.scale.unwrap_or([1.0; 3])
+		};
 		let transform = Transform::new(
 			vec3(self.translation.unwrap_or_default()),
 			Quat { x, y, z, w },
-			vec3(self.scale.unwrap_or([1.0; 3])),
+			vec3(scale),
 			Vec3::default(),
 		);
 		if !transform.is_finite()
@@ -314,6 +371,8 @@ impl Node {
 pub(super) struct Mesh {
 	pub name: Option<String>,
 	pub primitives: Vec<Primitive>,
+	#[serde(default)]
+	pub weights: Vec<f32>,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
 }
@@ -325,8 +384,22 @@ pub(super) struct Primitive {
 	indices: usize,
 	pub material: Option<usize>,
 	mode: Option<u32>,
+	#[serde(default)]
+	pub targets: Vec<MorphTarget>,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct MorphTarget {
+	#[serde(rename = "POSITION")]
+	position: Option<usize>,
+	#[serde(rename = "NORMAL")]
+	normal: Option<usize>,
+	#[serde(rename = "TANGENT")]
+	tangent: Option<usize>,
+	#[serde(flatten)]
+	_extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Primitive {
@@ -446,8 +519,61 @@ pub(super) struct MaterialExtensions {
 	pub unlit: Option<IgnoredAny>,
 	#[serde(rename = "KHR_materials_emissive_strength")]
 	pub emissive_strength: Option<EmissiveStrength>,
+	#[serde(rename = "KHR_materials_transmission")]
+	pub transmission: Option<Transmission>,
+	#[serde(rename = "KHR_materials_volume")]
+	pub volume: Option<Volume>,
+	#[serde(rename = "KHR_materials_ior")]
+	pub ior: Option<IndexOfRefraction>,
+	#[serde(rename = "KHR_materials_clearcoat")]
+	pub clearcoat: Option<Clearcoat>,
+	#[serde(rename = "KHR_materials_pbrSpecularGlossiness")]
+	pub pbr_specular_glossiness: Option<PbrSpecularGlossiness>,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct PbrSpecularGlossiness {
+	pub diffuse_factor: Option<[f32; 4]>,
+	pub diffuse_texture: Option<TextureBinding>,
+	pub specular_factor: Option<[f32; 3]>,
+	pub glossiness_factor: Option<f32>,
+	pub specular_glossiness_texture: Option<TextureBinding>,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Transmission {
+	pub transmission_factor: Option<f32>,
+	pub transmission_texture: Option<TextureBinding>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Volume {
+	pub thickness_factor: Option<f32>,
+	pub thickness_texture: Option<TextureBinding>,
+	pub attenuation_distance: Option<f32>,
+	pub attenuation_color: Option<[f32; 3]>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct IndexOfRefraction {
+	pub ior: Option<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Clearcoat {
+	pub clearcoat_factor: Option<f32>,
+	pub clearcoat_roughness_factor: Option<f32>,
+	pub clearcoat_texture: Option<TextureBinding>,
+	pub clearcoat_roughness_texture: Option<TextureBinding>,
+	pub clearcoat_normal_texture: Option<NormalBinding>,
 }
 
 #[derive(Deserialize)]
@@ -543,6 +669,7 @@ struct Accessor {
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(try_from = "u32")]
 enum Component {
+	U8,
 	U16,
 	U32,
 	F32,
@@ -553,10 +680,11 @@ impl TryFrom<u32> for Component {
 
 	fn try_from(value: u32) -> std::result::Result<Self, Self::Error> {
 		match value {
+			5121 => Ok(Self::U8),
 			5123 => Ok(Self::U16),
 			5125 => Ok(Self::U32),
 			5126 => Ok(Self::F32),
-			_ => Err("expected U16, U32 or FP32 accessor componentType"),
+			_ => Err("expected U8, U16, U32 or FP32 accessor componentType"),
 		}
 	}
 }
@@ -717,21 +845,22 @@ impl Document {
 	fn elements<'a>(&self, accessor: &Accessor, buffers: &'a [Vec<u8>]) -> Result<Elements<'a>> {
 		let view = self.view(accessor.buffer_view)?;
 		let target = match (accessor.shape, accessor.component_type) {
-			(Shape::Vec2 | Shape::Vec3 | Shape::Vec4, Component::F32) | (Shape::Vec4, Component::U16) => {
-				Some(34962)
-			}
+			(Shape::Vec2 | Shape::Vec3 | Shape::Vec4, Component::F32)
+			| (Shape::Vec4, Component::U8 | Component::U16) => Some(34962),
 			(Shape::Scalar, Component::U16 | Component::U32) => Some(34963),
 			(Shape::Scalar | Shape::Mat4, Component::F32) => None,
 			_ => return Err(invalid("unsupported accessor shape or component type")),
 		};
-		let component_width = if accessor.component_type == Component::U16 {
-			2
-		} else {
-			4
+		let component_width = match accessor.component_type {
+			Component::U8 => 1,
+			Component::U16 => 2,
+			Component::U32 | Component::F32 => 4,
 		};
 		let element_width = component_width * accessor.shape as usize;
 		let stride = view.byte_stride.unwrap_or(element_width);
-		if accessor.normalized
+		let allow_normalized = accessor.shape == Shape::Vec4
+			&& matches!(accessor.component_type, Component::U8 | Component::U16);
+		if (accessor.normalized && !allow_normalized)
 			|| stride < element_width
 			|| (target != Some(34962) && view.byte_stride.is_some())
 			|| view.target.is_some() && view.target != target
@@ -766,6 +895,7 @@ impl Document {
 		primitive: &Primitive,
 		buffers: &[Vec<u8>],
 		uv_sets: &[u32],
+		weights: &[f32],
 		budget: &mut GeometryBudget,
 	) -> Result<(MeshData, GlbMeshShading)> {
 		let position = self.accessor(primitive.attributes.position)?;
@@ -791,6 +921,25 @@ impl Document {
 			.tangent
 			.map(|id| self.attribute(id, Shape::Vec4, position.count, buffers))
 			.transpose()?;
+		let mut active_targets = Vec::new();
+		for (target_index, target) in primitive.targets.iter().enumerate() {
+			let delta_pos = target
+				.position
+				.map(|id| self.attribute(id, Shape::Vec3, position.count, buffers))
+				.transpose()?;
+			let delta_norm = target
+				.normal
+				.map(|id| self.attribute(id, Shape::Vec3, position.count, buffers))
+				.transpose()?;
+			let delta_tan = target
+				.tangent
+				.map(|id| self.attribute(id, Shape::Vec3, position.count, buffers))
+				.transpose()?;
+			let weight = weights.get(target_index).copied().unwrap_or(0.0);
+			if weight != 0.0 {
+				active_targets.push((weight, delta_pos, delta_norm, delta_tan));
+			}
+		}
 		let read_uv = |set| {
 			let accessor = if set == 0 {
 				primitive.attributes.uv
@@ -813,20 +962,39 @@ impl Document {
 				"textured primitive is missing TEXCOORD_{primary_set}"
 			)));
 		}
-		let additional_uvs = other_sets
-			.iter()
-			.map(|&set| {
-				read_uv(set)?
-					.ok_or_else(|| invalid(&format!("textured primitive is missing TEXCOORD_{set}")))
-			})
-			.collect::<Result<Vec<_>>>()?;
+		let (secondary_uv, extra_uvs) = match other_sets.split_first() {
+			Some((&second_set, rest)) => {
+				let second = read_uv(second_set)?.ok_or_else(|| {
+					invalid(&format!(
+						"textured primitive is missing TEXCOORD_{second_set}"
+					))
+				})?;
+				let extras = rest
+					.iter()
+					.map(|&set| {
+						read_uv(set)?
+							.ok_or_else(|| invalid(&format!("textured primitive is missing TEXCOORD_{set}")))
+					})
+					.collect::<Result<Vec<_>>>()?;
+				(Some(second), extras)
+			}
+			None => (None, Vec::new()),
+		};
 		let mut vertices = Vec::with_capacity(position.count);
 		let mut tangents = tangent
 			.filter(|_| normal.is_some())
 			.map(|_| Vec::with_capacity(position.count));
+		let mut uv1 = secondary_uv.map(|_| Vec::with_capacity(position.count));
+		let mut base_min = [f32::INFINITY; 3];
+		let mut base_max = [f32::NEG_INFINITY; 3];
 		for index in 0..position.count {
-			let position = vec3(positions.floats::<3>(index)?);
-			let normal = match normal {
+			let base_pos = positions.floats::<3>(index)?;
+			for axis in 0..3 {
+				base_min[axis] = base_min[axis].min(base_pos[axis]);
+				base_max[axis] = base_max[axis].max(base_pos[axis]);
+			}
+			let mut pos = base_pos;
+			let mut normal_vec = match normal {
 				Some(elements) => vec3(elements.floats::<3>(index)?),
 				None => Vec3 {
 					x: 0.0,
@@ -834,31 +1002,88 @@ impl Document {
 					z: 1.0,
 				},
 			};
-			if (normal.length_squared() - 1.0).abs() > 1.0e-3 {
+			if (normal_vec.length_squared() - 1.0).abs() > 1.0e-3 {
 				return Err(invalid("vertex normal must have unit length"));
 			}
-			if let Some(tangent) = tangent {
+			let mut tangent_vec = if let Some(tangent) = tangent {
 				let [x, y, z, w] = tangent.floats::<4>(index)?;
 				if ((x * x + y * y + z * z) - 1.0).abs() > 1.0e-3 || w.abs() != 1.0 {
 					return Err(invalid(
 						"vertex tangent needs a unit direction and signed handedness",
 					));
 				}
-				if let Some(output) = &mut tangents {
-					output.push(Vec4 { x, y, z, w });
+				Some([x, y, z, w])
+			} else {
+				None
+			};
+			if !active_targets.is_empty() {
+				let mut norm_morphed = false;
+				let mut tan_morphed = false;
+				for &(weight, delta_pos, delta_norm, delta_tan) in &active_targets {
+					if let Some(elements) = delta_pos {
+						let [dx, dy, dz] = elements.floats::<3>(index)?;
+						pos[0] += weight * dx;
+						pos[1] += weight * dy;
+						pos[2] += weight * dz;
+					}
+					if normal.is_some()
+						&& let Some(elements) = delta_norm
+					{
+						let [dx, dy, dz] = elements.floats::<3>(index)?;
+						normal_vec.x += weight * dx;
+						normal_vec.y += weight * dy;
+						normal_vec.z += weight * dz;
+						norm_morphed = true;
+					}
+					if let (Some(tan), Some(elements)) = (&mut tangent_vec, delta_tan) {
+						let [dx, dy, dz] = elements.floats::<3>(index)?;
+						tan[0] += weight * dx;
+						tan[1] += weight * dy;
+						tan[2] += weight * dz;
+						tan_morphed = true;
+					}
+				}
+				if pos.iter().any(|v| !v.is_finite()) {
+					return Err(invalid("morphed vertex position is nonfinite"));
+				}
+				if norm_morphed {
+					let len = normal_vec.length_squared().sqrt();
+					if !len.is_finite() || len <= 1.0e-6 {
+						return Err(invalid("morphed vertex normal is degenerate"));
+					}
+					normal_vec.x /= len;
+					normal_vec.y /= len;
+					normal_vec.z /= len;
+				}
+				if tan_morphed && let Some(tan) = &mut tangent_vec {
+					let len = (tan[0] * tan[0] + tan[1] * tan[1] + tan[2] * tan[2]).sqrt();
+					if !len.is_finite() || len <= 1.0e-6 {
+						return Err(invalid("morphed vertex tangent is degenerate"));
+					}
+					tan[0] /= len;
+					tan[1] /= len;
+					tan[2] /= len;
 				}
 			}
+			if let (Some([x, y, z, w]), Some(output)) = (tangent_vec, &mut tangents) {
+				output.push(Vec4 { x, y, z, w });
+			}
+			let position = vec3(pos);
 			let [x, y] = uv.map_or(Ok([0.0; 2]), |elements| elements.floats::<2>(index))?;
-			for &other in &additional_uvs {
+			if let (Some(second), Some(output)) = (secondary_uv, &mut uv1) {
+				let [u1, v1] = second.floats::<2>(index)?;
+				output.push(Vec2 { x: u1, y: v1 });
+			}
+			for &other in &extra_uvs {
 				if other.floats::<2>(index)? != [x, y] {
 					return Err(invalid(
-						"material uses distinct UV streams and needs per-map UV sampling",
+						"material uses more than two distinct UV streams and needs per-map UV sampling",
 					));
 				}
 			}
 			vertices.push(MeshVertex {
 				position,
-				normal,
+				normal: normal_vec,
 				uv: Vec2 { x, y },
 				color: Vec4 {
 					x: 1.0,
@@ -867,6 +1092,9 @@ impl Document {
 					w: 1.0,
 				},
 			});
+		}
+		if position.min.as_deref() != Some(&base_min) || position.max.as_deref() != Some(&base_max) {
+			return Err(invalid("POSITION min/max must match the decoded bounds"));
 		}
 		let index_bytes = self.elements(indices, buffers)?.bytes;
 		let mut decoded = Vec::with_capacity(indices.count);
@@ -890,7 +1118,7 @@ impl Document {
 						.map(u32::from_le_bytes),
 				);
 			}
-			Component::F32 => return Err(invalid("indices must be U16 or U32")),
+			Component::U8 | Component::F32 => return Err(invalid("indices must be U16 or U32")),
 		}
 		if decoded
 			.iter()
@@ -904,18 +1132,12 @@ impl Document {
 			..MeshData::default()
 		};
 		compute_bounds(&mut mesh);
-		let min = mesh.bounds.min;
-		let max = mesh.bounds.max;
-		if position.min.as_deref() != Some(&[min.x, min.y, min.z])
-			|| position.max.as_deref() != Some(&[max.x, max.y, max.z])
-		{
-			return Err(invalid("POSITION min/max must match the decoded bounds"));
-		}
 		Ok((
 			mesh,
 			GlbMeshShading {
 				has_normals: normal.is_some(),
 				tangents,
+				uv1,
 			},
 		))
 	}
@@ -932,6 +1154,206 @@ impl Document {
 			return Err(invalid("attribute shape or vertex count mismatch"));
 		}
 		self.elements(accessor, buffers)
+	}
+
+	/// Read optional `JOINTS_0` + `WEIGHTS_0` skinning influences for a mesh primitive.
+	pub(super) fn read_primitive_skin_influences(
+		&self,
+		primitive: &Primitive,
+		vertex_count: usize,
+		buffers: &[Vec<u8>],
+	) -> Result<Option<Vec<crate::anim::SkinInfluence>>> {
+		let joints_id = primitive
+			.attributes
+			.extra
+			.get("JOINTS_0")
+			.and_then(serde_json::Value::as_u64)
+			.and_then(|v| usize::try_from(v).ok());
+		let weights_id = primitive
+			.attributes
+			.extra
+			.get("WEIGHTS_0")
+			.and_then(serde_json::Value::as_u64)
+			.and_then(|v| usize::try_from(v).ok());
+		let (Some(joints_id), Some(weights_id)) = (joints_id, weights_id) else {
+			return Ok(None);
+		};
+		let j_acc = self.accessor(joints_id)?;
+		let w_acc = self.accessor(weights_id)?;
+		if j_acc.shape != Shape::Vec4
+			|| j_acc.count != vertex_count
+			|| !matches!(j_acc.component_type, Component::U8 | Component::U16)
+		{
+			return Err(invalid(
+				"JOINTS_0 must be U8 or U16 VEC4 matching vertex count",
+			));
+		}
+		if w_acc.shape != Shape::Vec4
+			|| w_acc.count != vertex_count
+			|| !matches!(
+				w_acc.component_type,
+				Component::F32 | Component::U8 | Component::U16
+			) {
+			return Err(invalid(
+				"WEIGHTS_0 must be F32, U8, or U16 VEC4 matching vertex count",
+			));
+		}
+		let j_el = self.elements(j_acc, buffers)?;
+		let w_el = self.elements(w_acc, buffers)?;
+		let mut out = Vec::with_capacity(vertex_count);
+		for i in 0..vertex_count {
+			let j_start = i * j_el.stride;
+			let joints = match j_acc.component_type {
+				Component::U8 => [
+					u16::from(j_el.bytes[j_start]),
+					u16::from(j_el.bytes[j_start + 1]),
+					u16::from(j_el.bytes[j_start + 2]),
+					u16::from(j_el.bytes[j_start + 3]),
+				],
+				Component::U16 => [
+					u16::from_le_bytes([j_el.bytes[j_start], j_el.bytes[j_start + 1]]),
+					u16::from_le_bytes([j_el.bytes[j_start + 2], j_el.bytes[j_start + 3]]),
+					u16::from_le_bytes([j_el.bytes[j_start + 4], j_el.bytes[j_start + 5]]),
+					u16::from_le_bytes([j_el.bytes[j_start + 6], j_el.bytes[j_start + 7]]),
+				],
+				_ => [0; 4],
+			};
+			let w_start = i * w_el.stride;
+			let weights = match w_acc.component_type {
+				Component::F32 => w_el.floats::<4>(i)?,
+				Component::U8 => [
+					f32::from(w_el.bytes[w_start]) / 255.0,
+					f32::from(w_el.bytes[w_start + 1]) / 255.0,
+					f32::from(w_el.bytes[w_start + 2]) / 255.0,
+					f32::from(w_el.bytes[w_start + 3]) / 255.0,
+				],
+				Component::U16 => [
+					f32::from(u16::from_le_bytes([
+						w_el.bytes[w_start],
+						w_el.bytes[w_start + 1],
+					])) / 65535.0,
+					f32::from(u16::from_le_bytes([
+						w_el.bytes[w_start + 2],
+						w_el.bytes[w_start + 3],
+					])) / 65535.0,
+					f32::from(u16::from_le_bytes([
+						w_el.bytes[w_start + 4],
+						w_el.bytes[w_start + 5],
+					])) / 65535.0,
+					f32::from(u16::from_le_bytes([
+						w_el.bytes[w_start + 6],
+						w_el.bytes[w_start + 7],
+					])) / 65535.0,
+				],
+				Component::U32 => [0.0; 4],
+			};
+			out.push(crate::anim::SkinInfluence::normalized(joints, weights));
+		}
+		Ok(Some(out))
+	}
+
+	/// Read a MAT4 FP32 accessor (e.g. `inverseBindMatrices`).
+	pub(super) fn read_mat4_list(
+		&self,
+		accessor_index: usize,
+		buffers: &[Vec<u8>],
+	) -> Result<Vec<Mat4>> {
+		let acc = self.accessor(accessor_index)?;
+		if acc.shape != Shape::Mat4 || acc.component_type != Component::F32 {
+			return Err(invalid("expected FP32 MAT4 accessor"));
+		}
+		let el = self.elements(acc, buffers)?;
+		let mut out = Vec::with_capacity(acc.count);
+		for i in 0..acc.count {
+			let f = el.floats::<16>(i)?;
+			// glTF column-major column-vector matrix == OA row-major row-vector matrix.
+			out.push(Mat4 {
+				m: [
+					[f[0], f[1], f[2], f[3]],
+					[f[4], f[5], f[6], f[7]],
+					[f[8], f[9], f[10], f[11]],
+					[f[12], f[13], f[14], f[15]],
+				],
+			});
+		}
+		Ok(out)
+	}
+
+	/// Read a SCALAR FP32 accessor (e.g. animation keyframe timestamps).
+	pub(super) fn read_scalar_f32(
+		&self,
+		accessor_index: usize,
+		buffers: &[Vec<u8>],
+	) -> Result<Vec<f32>> {
+		let acc = self.accessor(accessor_index)?;
+		if acc.shape != Shape::Scalar || acc.component_type != Component::F32 {
+			return Err(invalid("expected FP32 SCALAR accessor"));
+		}
+		let el = self.elements(acc, buffers)?;
+		let mut out = Vec::with_capacity(acc.count);
+		for i in 0..acc.count {
+			out.push(el.floats::<1>(i)?[0]);
+		}
+		Ok(out)
+	}
+
+	/// Read a VEC3 FP32 accessor (e.g. animation translation/scale outputs).
+	pub(super) fn read_vec3_list(
+		&self,
+		accessor_index: usize,
+		buffers: &[Vec<u8>],
+	) -> Result<Vec<Vec3>> {
+		let acc = self.accessor(accessor_index)?;
+		if acc.shape != Shape::Vec3 || acc.component_type != Component::F32 {
+			return Err(invalid("expected FP32 VEC3 accessor"));
+		}
+		let el = self.elements(acc, buffers)?;
+		let mut out = Vec::with_capacity(acc.count);
+		for i in 0..acc.count {
+			out.push(vec3(el.floats::<3>(i)?));
+		}
+		Ok(out)
+	}
+
+	/// Read a VEC4 accessor as quaternions (FP32 or normalized U8/U16).
+	pub(super) fn read_quat_list(
+		&self,
+		accessor_index: usize,
+		buffers: &[Vec<u8>],
+	) -> Result<Vec<Quat>> {
+		let acc = self.accessor(accessor_index)?;
+		if acc.shape != Shape::Vec4 {
+			return Err(invalid("expected VEC4 accessor for rotation"));
+		}
+		let el = self.elements(acc, buffers)?;
+		let mut out = Vec::with_capacity(acc.count);
+		for i in 0..acc.count {
+			let [x, y, z, w] = match acc.component_type {
+				Component::F32 => el.floats::<4>(i)?,
+				Component::U8 => {
+					let s = i * el.stride;
+					[
+						f32::from(el.bytes[s]) / 255.0,
+						f32::from(el.bytes[s + 1]) / 255.0,
+						f32::from(el.bytes[s + 2]) / 255.0,
+						f32::from(el.bytes[s + 3]) / 255.0,
+					]
+				}
+				Component::U16 => {
+					let s = i * el.stride;
+					[
+						f32::from(u16::from_le_bytes([el.bytes[s], el.bytes[s + 1]])) / 65535.0,
+						f32::from(u16::from_le_bytes([el.bytes[s + 2], el.bytes[s + 3]])) / 65535.0,
+						f32::from(u16::from_le_bytes([el.bytes[s + 4], el.bytes[s + 5]])) / 65535.0,
+						f32::from(u16::from_le_bytes([el.bytes[s + 6], el.bytes[s + 7]])) / 65535.0,
+					]
+				}
+				Component::U32 => return Err(invalid("unsupported rotation component type")),
+			};
+			let q = Quat { x, y, z, w };
+			out.push(q.try_normalized().unwrap_or_else(Quat::identity));
+		}
+		Ok(out)
 	}
 
 	pub(super) fn validate_textures(&self) -> Result<()> {
@@ -1008,7 +1430,7 @@ impl Document {
 					));
 				}
 			};
-			if !usage.srgb && !usage.linear {
+			if !usage.srgb && !usage.linear && !usage.host_decode {
 				sources.push(None);
 				continue;
 			}

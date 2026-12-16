@@ -27,8 +27,7 @@ pub(super) fn load(runtime: &RuntimeHandle, path: &Path) -> Result<Rc<NativeRgba
 	if metadata.len() > 64 * 1024 * 1024 {
 		return Err(Error::resource_exhausted("Environment EXR exceeds 64 MiB"));
 	}
-	let directory =
-		tempfile::tempdir().map_err(|error| Error::io("create EXR decode directory", error))?;
+	let directory = create_decode_tempdir()?;
 	let decoded = directory.path().join("environment.pfm");
 	let output = Command::new("oiiotool")
 		.args(["--wildcardoff", "--noautocc", "--no-autopremult", "-i"])
@@ -44,9 +43,14 @@ pub(super) fn load(runtime: &RuntimeHandle, path: &Path) -> Result<Rc<NativeRgba
 			}
 		})?;
 	if !output.status.success() {
-		return Err(Error::invalid_argument(
-			"OpenImageIO could not decode environment EXR",
-		));
+		let detail = String::from_utf8_lossy(&output.stderr);
+		let detail = detail.lines().next().unwrap_or("").trim();
+		let message = if detail.is_empty() {
+			"OpenImageIO could not decode environment EXR".to_owned()
+		} else {
+			format!("OpenImageIO could not decode environment EXR: {detail}")
+		};
+		return Err(Error::invalid_argument(message));
 	}
 
 	let file = File::open(decoded).map_err(|error| Error::io("open decoded environment", error))?;
@@ -113,6 +117,28 @@ fn decode_pfm(mut file: impl BufRead) -> Result<(u32, u32, Vec<u8>)> {
 		}
 	}
 	Ok((width, height, rgba))
+}
+
+/// Prefer a disk-backed cache directory for intermediate PFM decode so large
+/// uncompressed HDRIs do not fail on small RAM-backed `/tmp` tmpfs mounts.
+fn create_decode_tempdir() -> Result<tempfile::TempDir> {
+	let cache_base = std::env::var_os("XDG_CACHE_HOME")
+		.filter(|val| !val.is_empty())
+		.map(std::path::PathBuf::from)
+		.or_else(|| {
+			std::env::var_os("HOME")
+				.filter(|val| !val.is_empty())
+				.map(|home| std::path::PathBuf::from(home).join(".cache"))
+		});
+	if let Some(base) = cache_base {
+		let dir = base.join("oa");
+		if fs::create_dir_all(&dir).is_ok()
+			&& let Ok(temp) = tempfile::tempdir_in(&dir)
+		{
+			return Ok(temp);
+		}
+	}
+	tempfile::tempdir().map_err(|error| Error::io("create EXR decode directory", error))
 }
 
 fn read_header(file: &mut impl BufRead) -> Result<String> {

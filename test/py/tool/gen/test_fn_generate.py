@@ -261,6 +261,7 @@ class MlSchemaTests(unittest.TestCase):
 				"vq_assign",
 				"vq_lookup",
 				"vq_ema_update",
+				"vq_ema_update_inplace",
 				"trading_reset",
 				"trading_step",
 				"causal_linear_attention",

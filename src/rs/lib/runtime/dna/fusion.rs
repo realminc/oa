@@ -2193,7 +2193,7 @@ pub(in crate::runtime) fn fuse_elementwise_nodes(
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/jit_fusion_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/jit_fusion_unit.rs"]
 pub(in crate::runtime) mod jit_lab;
 
 fn fuse_elementwise_with_limit(

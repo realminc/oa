@@ -87,11 +87,12 @@ static RECT_OUTLINES_FRAG_SPV: &[u8] = include_bytes!(concat!(
 	"/render_ui_raster_rect_outlines_frag.spv"
 ));
 
-/// All fifteen UI raster pipelines owned by one `Ui` instance.
+/// UI raster pipelines owned by one `Ui` instance.
 ///
 /// `UiPipelines` is placed before `layouts` so every pipeline retires before
 /// the layouts they were created against.
 pub(crate) struct UiPipelines {
+	pub(crate) imgui: GraphicsPipeline,
 	pub(crate) clear: GraphicsPipeline,
 	pub(crate) rect: GraphicsPipeline,
 	pub(crate) rect_outline: GraphicsPipeline,
@@ -118,6 +119,25 @@ impl UiPipelines {
 			ui_raster_pipeline(device, layouts.pipelines[count], vert, frag, blend, cache)
 		};
 		Ok(Self {
+			imgui: GraphicsPipeline::create(
+				device,
+				None,
+				cache,
+				&GraphicsPipelineDesc {
+					name: "ui imgui",
+					vertex_spv: include_bytes!(concat!(env!("OA_SHADER_DIR"), "/render_ui_imgui_vert.spv")),
+					fragment_spv: include_bytes!(concat!(env!("OA_SHADER_DIR"), "/render_ui_imgui_frag.spv")),
+					layout: GraphicsLayoutSource::External(layouts.blit_pipeline),
+					vertex: GraphicsVertexInput::ImGui,
+					topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+					depth: GraphicsDepth::Disabled,
+					blend: GraphicsBlend::PremultipliedAlpha,
+					color_format: vk::Format::R8G8B8A8_UNORM,
+					secondary_color_format: vk::Format::UNDEFINED,
+					depth_format: vk::Format::UNDEFINED,
+					samples: vk::SampleCountFlagBits::_1_BIT,
+				},
+			)?,
 			clear: family(
 				0,
 				FULLSCREEN_VERT_SPV,
@@ -248,6 +268,7 @@ fn ui_raster_pipeline(
 			depth: GraphicsDepth::Disabled,
 			blend,
 			color_format: vk::Format::R8G8B8A8_UNORM,
+			secondary_color_format: vk::Format::UNDEFINED,
 			depth_format: vk::Format::UNDEFINED,
 			samples: vk::SampleCountFlagBits::_1_BIT,
 		},

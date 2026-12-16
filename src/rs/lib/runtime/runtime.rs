@@ -1661,6 +1661,16 @@ impl Runtime {
 		PresentationSurface::create(&state.device, window)
 	}
 
+	/// Create one SDL3 Vulkan surface owning `window` (used by detached panel windows).
+	#[cfg(feature = "viewer")]
+	pub(crate) fn new_owned_presentation_surface(
+		&self,
+		window: super::SdlWindow,
+	) -> Result<super::PresentationSurface<'static>> {
+		let state = self.handle.state.borrow();
+		PresentationSurface::create_owned(&state.device, window)
+	}
+
 	pub fn owns_matrix(&self, matrix: &Matrix) -> bool {
 		self.handle.same_as(matrix.runtime())
 	}
@@ -2321,6 +2331,22 @@ impl RuntimeHandle {
 		)
 	}
 
+	/// Upload a 4-channel FP32 image (e.g. Tier 3 world-space GI probe atlas).
+	pub(crate) fn upload_native_rgba32f_image(
+		&self,
+		storage: &Storage,
+		width: u32,
+		height: u32,
+	) -> Result<Rc<NativeRgbaImage>> {
+		self.upload_native_image(
+			storage,
+			width,
+			height,
+			vk::Format::R32G32B32A32_SFLOAT,
+			false,
+		)
+	}
+
 	fn upload_native_image(
 		&self,
 		storage: &Storage,
@@ -2889,6 +2915,29 @@ impl RuntimeHandle {
 			.create_scene_shadow_pipeline(layout)
 	}
 
+	pub(crate) fn create_selection_mask_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+		wireframe: bool,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_selection_mask_pipeline(layout, wireframe)
+	}
+
+	pub(crate) fn create_scene_gbuffer_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_gbuffer_pipeline(layout)
+	}
+
 	pub(crate) fn create_surface_blend_pipeline(
 		&self,
 		layout: vk::PipelineLayout,
@@ -2898,6 +2947,15 @@ impl RuntimeHandle {
 			.borrow()
 			.device
 			.create_surface_blend_pipeline(layout)
+	}
+
+	pub(crate) fn create_scene_transparency(
+		&self,
+		layouts: &SurfaceDescriptorLayouts,
+		slots: u32,
+	) -> Result<super::SceneTransparency> {
+		let state = self.state.borrow();
+		super::SceneTransparency::new(&state.device, layouts, slots)
 	}
 
 	pub(crate) fn scene_multisample(
@@ -4519,18 +4577,18 @@ fn submit_recorded(state: &mut RuntimeState, command: RecordedCommandBuffer) -> 
 
 #[cfg(feature = "crypto")]
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/secret_runtime_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/secret_runtime_unit.rs"]
 mod secret_tests;
 
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/device_owner_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/device_owner_unit.rs"]
 mod device_owner_tests;
 
 #[cfg(feature = "full")]
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/jit_chain_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/jit_chain_unit.rs"]
 mod jit_chain_tests;
 
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/recorded_batch_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/recorded_batch_unit.rs"]
 mod recorded_batch_tests;

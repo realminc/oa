@@ -306,5 +306,5 @@ impl Program {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/fusion_ir_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/fusion_ir_unit.rs"]
 mod tests;

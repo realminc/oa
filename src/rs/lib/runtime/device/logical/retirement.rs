@@ -414,5 +414,5 @@ fn retirement_unavailable() -> Error {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/retirement_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/retirement_unit.rs"]
 mod tests;

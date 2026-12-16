@@ -2039,5 +2039,5 @@ impl fmt::Debug for ExecutionPlan {
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/plan_binding_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/plan_binding_unit.rs"]
 mod tests;

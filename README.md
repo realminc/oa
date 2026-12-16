@@ -183,13 +183,20 @@ cargo build --release
 cargo run -p sdk --release --example tu_core_mat_mul_intro
 ```
 
-The compact media applications share OA's GPU viewer:
+Viewer, Editor, and the media tools share OA's presentation and rendering:
 
 ```bash
 cargo run --release --bin oa -- view image.png
+cargo run --release --bin oa -- edit model.glb
 cargo run --release --bin oa -- record --camera 1
 cargo run --release --bin oa -- capture --window --hide-cursor
 ```
+
+`oa view` previews media and models without scene editing. `oa edit` opens
+a GLB or glTF model with the Outliner, Properties, transform tools, and
+undo/redo. Rust callers can open a preview with `oa::Viewer::preview(path)`
+or display an existing texture with `oa::Viewer::show(&runtime, &texture)`.
+Both run in process without launching the `oa` executable.
 
 `oa record` previews the selected camera; Space or the on-screen controls
 record and finish, Ctrl+S saves a copy under Videos/OA. The first camera route

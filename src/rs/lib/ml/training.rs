@@ -35,7 +35,7 @@ pub use training::{
 };
 
 pub use callback::{
-	CheckpointCallback, CsvLoggerCallback, EarlyStopMode, EarlyStoppingCallback,
+	CheckpointCallback, CsvLoggerCallback, EarlyStopMode, EarlyStoppingCallback, JsonlLoggerCallback,
 	LearningRateCallback, PhaseCallback, ProgressBarCallback, SummaryCallback, TrainingCallback,
 	TrainingPhase, ValidationCallback, ValidationMetric, ValidationResult,
 };

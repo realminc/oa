@@ -118,5 +118,5 @@ fn duration(ticks: u64, scale: u32) -> Result<Duration> {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/video/mp4_edits_unit.rs"]
+#[path = "../../../../../test/rs/lib/video/mp4_edits_unit.rs"]
 mod tests;

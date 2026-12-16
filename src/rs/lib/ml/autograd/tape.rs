@@ -200,5 +200,5 @@ fn record_node_for(tape: &RecordingState, node: GradNode) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/ml/tape_unit.rs"]
+#[path = "../../../../../test/rs/lib/ml/tape_unit.rs"]
 mod tests;

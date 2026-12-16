@@ -22,6 +22,16 @@ struct MeshVertexInput {
 	float4 color    : COLOR0;
 };
 
+// Surface PBR vertex input: MeshVertex + secondary UV stream (stride 56).
+// location 4 : float2 uv1       (offset 48)
+struct SurfaceVertexInput {
+	float3 position : POSITION;
+	float3 normal   : NORMAL;
+	float2 uv       : TEXCOORD0;
+	float4 color    : COLOR0;
+	float2 uv1      : TEXCOORD1;
+};
+
 // ── Shared vertex output ───────────────────────────────────────────────────────
 
 struct SurfaceVertexOutput {
@@ -30,6 +40,7 @@ struct SurfaceVertexOutput {
 	float3 world_normal   : TEXCOORD1;
 	float2 uv             : TEXCOORD2;
 	float4 color          : COLOR0;
+	float2 uv1            : TEXCOORD3;
 };
 
 struct SimpleVertexOutput {

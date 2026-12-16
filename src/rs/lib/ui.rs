@@ -26,12 +26,17 @@ mod compose_image;
 mod cv;
 #[cfg(feature = "vision")]
 mod detection_overlay;
+#[path = "ui/icons.gen.rs"]
+mod icon_gen;
 mod icons;
 mod image;
+pub mod imgui;
 mod layout;
 #[path = "ui/style.gen.rs"]
 mod style_gen;
 mod text;
+#[cfg(feature = "viewer")]
+pub(crate) mod title_bar;
 #[path = "ui/type.gen.rs"]
 mod type_gen;
 #[path = "ui/type.rs"]
@@ -56,6 +61,7 @@ pub use cv::{CvBbox, CvFrame, CvOverlay};
 #[cfg(feature = "vision")]
 pub use detection_overlay::{DetectionOverlay, DetectionOverlayItem};
 pub use image::{IMAGE_MAX_PLANES, ImageDtype, ImagePlanes};
+pub(crate) use imgui::BakedFont as ImguiFont;
 use layout::{LayoutStack, PanelScope, default_item_height, resolve_width, separator_rect};
 pub use text::{FontId, GlyphBuffer, GlyphInstance, PositionedGlyph, TextAtlas, TextLayout};
 pub use type_gen::{
@@ -65,10 +71,12 @@ pub use type_gen::{
 };
 pub use types::{
 	NodeCanvas, NodeCanvasGrid, NodeCanvasHit, NodeCanvasHitItem, NodeCanvasState, PixelRect,
-	UiAccessibilityRole, UiAccessibilitySnapshot, UiAlign, UiChevronDirection, UiDirection, UiEdge,
-	UiIcon, UiIconButtonStyle, UiLayout, UiPropertyRegion, UiScrollRegion, UiSizing, UiSplitRegion,
-	UiStyle, UiTabBarState, UiTabItem, UiTableState, UiVirtualRange, WorldAabb,
+	UiAccessibilityRole, UiAccessibilitySnapshot, UiAlign, UiChevronDirection, UiCursor, UiDirection,
+	UiEdge, UiIcon, UiIconButtonStyle, UiLayout, UiPropertyRegion, UiScrollRegion, UiSizing,
+	UiSplitRegion, UiStyle, UiTabBarState, UiTabItem, UiTableState, UiVirtualRange, WorldAabb,
 };
+#[cfg(feature = "viewer")]
+use types::{UiAffixAction, UiAffixButton};
 pub use viewport::{RenderLayer, ScissorDesc, Viewport, ViewportDesc, ViewportMode};
 
 // ── Ui ────────────────────────────────────────────────────────────────────────
@@ -115,11 +123,16 @@ pub(crate) struct UiState {
 	pressed: u64,
 	/// UI-space pointer position where the current press began.
 	press_origin: [f32; 2],
+	/// Horizontal motion since the last frame while the left button was held.
+	press_delta_x: f32,
+	/// OS cursor shape requested by the hovered/dragging widget this frame.
+	frame_cursor: UiCursor,
 	/// Payload offered by the active `drag_source`, if any.
 	drag: Option<UiDrag>,
 	/// Sources referenced by commands being assembled for the current frame.
 	frame_matrices: Vec<crate::Matrix>,
 	frame_textures: Vec<crate::Texture>,
+	frame_geometry: Vec<std::rc::Rc<crate::runtime::MeshBuffer>>,
 	frame_storages: Vec<crate::runtime::Storage>,
 	/// Whether we are inside a begin_frame / end_frame pair.
 	in_frame: bool,
@@ -131,6 +144,29 @@ pub(crate) struct UiState {
 	input_pending_dir: [i32; 2],
 	/// Activate presses (Space/Enter/gamepad South) queued for the focused widget.
 	input_pending_activate: u32,
+	/// Editing keys (arrows/Home/End/Delete/Ctrl+shortcuts) queued for the
+	/// focused widget with their modifier state.
+	input_pending_keys: Vec<UiKeyPress>,
+	/// Per-widget text-editing session (caret/selection/undo/scroll).
+	text_edits: std::collections::HashMap<u64, UiTextEdit>,
+	/// Drag field currently in type-in mode (double-click / Ctrl+click), 0 = none.
+	field_edit_id: u64,
+	/// Editable text buffer for the field in type-in mode.
+	field_edit_buf: String,
+	/// Clipboard content pushed by the window owner for this frame.
+	clipboard: String,
+	/// Clipboard write requested by a widget this frame — read by the owner.
+	clipboard_write: Option<String>,
+	/// A widget requested clipboard text — the owner refills `clipboard`
+	/// after `end_frame` so `clipboard_paste_id` can apply it next frame.
+	clipboard_read: bool,
+	/// Widget id applying clipboard text as a value paste next frame.
+	clipboard_paste_id: u64,
+	/// A widget requested an OS file dialog — the owner opens it after
+	/// `end_frame` and delivers the chosen path via `set_file_dialog_result`.
+	file_dialog_request: bool,
+	/// Path picked in the OS file dialog, pending consumption by a widget.
+	file_dialog_result: Option<String>,
 	/// Last signed left-stick nav direction per axis — edge suppression.
 	pad_axis_dir: [i32; 2],
 	/// Focusable widget ids in render order, rebuilt each frame.
@@ -146,6 +182,32 @@ pub(crate) struct UiState {
 	popup_open: u64,
 	/// Anchor rect of the currently open popup.
 	popup_anchor: PixelRect,
+	/// Command-list index where the active popup's commands begin — its
+	/// tail moves to `popup_cmds` at `end_popup` so the popup draws on
+	/// top of widgets emitted later in the frame.
+	popup_cmd_start: Option<usize>,
+	/// Deferred popup commands appended to the command list at
+	/// `end_frame`, after every widget has emitted.
+	popup_cmds: Vec<UiCmd>,
+	/// Index into `popup_cmds` where the most recently ended popup's
+	/// commands begin — `end_menu` patches that tail's background and
+	/// outline heights to hug the emitted items.
+	popup_tail_start: usize,
+	/// Content-measured height per popup id — `begin_popup` uses it when
+	/// the caller asks for auto height (`UiPopupConfig::height` of 0), so
+	/// menus hug their items from the second open on.
+	popup_measured: std::collections::HashMap<u64, i32>,
+	/// Popup id `menu()` is about to open — `end_menu` records the
+	/// measured height under it.
+	popup_measure_id: u64,
+	/// `(widget id, text, config)` offered by the last `tooltip` call this
+	/// frame — drawn at `end_frame` once the pointer has dwelled on the
+	/// widget for `config.delay_ms`.
+	tooltip_request: Option<(u64, String, UiTooltipConfig)>,
+	/// Widget hovered last frame — dwell timing resets when it changes.
+	prev_hovered: u64,
+	/// Milliseconds the pointer has stayed over `hovered`.
+	hover_ms: f32,
 	/// Scroll offset keyed by panel-id hash.
 	scroll_offsets: std::collections::HashMap<u64, i32>,
 }
@@ -198,15 +260,28 @@ impl<'runtime> Ui<'runtime> {
 				hovered: 0,
 				pressed: 0,
 				press_origin: [0.0; 2],
+				press_delta_x: 0.0,
+				frame_cursor: UiCursor::Default,
 				drag: None,
 				frame_matrices: Vec::new(),
 				frame_textures: Vec::new(),
+				frame_geometry: Vec::new(),
 				frame_storages: Vec::new(),
 				in_frame: false,
 				input_pending_chars: Vec::new(),
 				input_pending_backspace: 0,
 				input_pending_dir: [0; 2],
 				input_pending_activate: 0,
+				input_pending_keys: Vec::new(),
+				text_edits: std::collections::HashMap::new(),
+				field_edit_id: 0,
+				field_edit_buf: String::new(),
+				clipboard: String::new(),
+				clipboard_write: None,
+				clipboard_read: false,
+				clipboard_paste_id: 0,
+				file_dialog_request: false,
+				file_dialog_result: None,
 				pad_axis_dir: [0; 2],
 				focusables: Vec::new(),
 				ime_rect: None,
@@ -214,6 +289,14 @@ impl<'runtime> Ui<'runtime> {
 				recording_error: None,
 				popup_open: 0,
 				popup_anchor: PixelRect::default(),
+				popup_cmd_start: None,
+				popup_cmds: Vec::new(),
+				popup_tail_start: 0,
+				popup_measured: std::collections::HashMap::new(),
+				popup_measure_id: 0,
+				tooltip_request: None,
+				prev_hovered: 0,
+				hover_ms: 0.0,
 				scroll_offsets: std::collections::HashMap::new(),
 			}
 		};
@@ -301,9 +384,14 @@ impl<'runtime> Ui<'runtime> {
 			.retain(|_, motion| state.frame_index.wrapping_sub(motion.last_seen) <= 600);
 		state.frame_matrices.clear();
 		state.frame_textures.clear();
+		state.frame_geometry.clear();
 		state.frame_storages.clear();
 		state.cmds.clear_all();
+		state.popup_cmds.clear();
+		state.popup_cmd_start = None;
+		state.tooltip_request = None;
 		state.hovered = 0;
+		state.frame_cursor = UiCursor::Default;
 		state.focusables.clear();
 		state.ime_rect = None;
 		state.in_frame = true;
@@ -326,15 +414,27 @@ impl<'runtime> Ui<'runtime> {
 				state.input.pointer_y = event.mouse_y;
 				state.input.mouse_x = event.mouse_x;
 				state.input.mouse_y = event.mouse_y;
-				state.input.mouse_dx = event.mouse_dx;
-				state.input.mouse_dy = event.mouse_dy;
+				state.input.mouse_dx += event.mouse_dx;
+				state.input.mouse_dy += event.mouse_dy;
+				if state.input.pointer_down {
+					state.press_delta_x += event.mouse_dx;
+				}
+				state.input.modifiers = event.modifiers;
+				state.input.shift = event.shift();
+				state.input.ctrl = event.ctrl();
 			}
 			InputEventKind::MouseDown => {
 				state.input.pointer_x = event.mouse_x;
 				state.input.pointer_y = event.mouse_y;
 				state.input.mouse_x = event.mouse_x;
 				state.input.mouse_y = event.mouse_y;
+				state.input.modifiers = event.modifiers;
+				state.input.shift = event.shift();
+				state.input.ctrl = event.ctrl();
 				if event.button == 1 {
+					if !state.input.pointer_down {
+						state.press_delta_x = 0.0;
+					}
 					state.input.l_button = true;
 					state.input.pointer_down = true;
 					state.input.l_pressed = true;
@@ -344,6 +444,7 @@ impl<'runtime> Ui<'runtime> {
 					state.input.m_button = true;
 				} else if event.button == 3 {
 					state.input.r_button = true;
+					state.input.r_pressed = true;
 				}
 				// If the pressed widget matches hovered, consume.
 				if state.hovered != 0 && event.button == 1 {
@@ -406,7 +507,26 @@ impl<'runtime> Ui<'runtime> {
 					state.input_pending_activate += 1;
 					return true;
 				}
+				if state.focused != 0
+					&& (matches!(event.key, Key::Delete | Key::Home | Key::End)
+						|| (event.ctrl()
+							&& matches!(
+								event.key,
+								Key::A | Key::C | Key::X | Key::V | Key::Z | Key::Y
+							))) {
+					state.input_pending_keys.push(UiKeyPress {
+						key: event.key,
+						shift: event.shift(),
+						ctrl: event.ctrl(),
+					});
+					return true;
+				}
 				if matches!(event.key, Key::Left | Key::Right | Key::Up | Key::Down) && state.focused != 0 {
+					state.input_pending_keys.push(UiKeyPress {
+						key: event.key,
+						shift: event.shift(),
+						ctrl: event.ctrl(),
+					});
 					state.input_pending_dir = match event.key {
 						Key::Left => [-1, 0],
 						Key::Right => [1, 0],
@@ -418,6 +538,7 @@ impl<'runtime> Ui<'runtime> {
 				if event.key == Key::Escape {
 					state.focused = 0;
 					state.drag = None;
+					state.field_edit_id = 0;
 				}
 			}
 			InputEventKind::KeyChar => {
@@ -440,6 +561,28 @@ impl<'runtime> Ui<'runtime> {
 				state.input.modifiers = event.modifiers;
 				state.input.shift = event.shift();
 				state.input.ctrl = event.ctrl();
+			}
+			InputEventKind::WindowBlur => {
+				// OA C++ donor: source/cpp/lib/oa/ui/ui.cpp, WindowBlur routing.
+				state.input = InputState {
+					mouse_x: state.input.mouse_x,
+					mouse_y: state.input.mouse_y,
+					pointer_x: state.input.pointer_x,
+					pointer_y: state.input.pointer_y,
+					..InputState::EMPTY
+				};
+				state.pressed = 0;
+				state.press_delta_x = 0.0;
+				state.focused = 0;
+				state.drag = None;
+				state.field_edit_id = 0;
+				state.input_pending_chars.clear();
+				state.input_pending_backspace = 0;
+				state.input_pending_dir = [0; 2];
+				state.input_pending_activate = 0;
+				state.input_pending_keys.clear();
+				state.input_preedit.clear();
+				state.clipboard_paste_id = 0;
 			}
 			InputEventKind::GamepadButtonDown => {
 				if state.focused == 0 {
@@ -512,18 +655,54 @@ impl<'runtime> Ui<'runtime> {
 			return;
 		};
 		state.in_frame = false;
+		if let Some(start) = state.popup_cmd_start.take() {
+			let tail: Vec<UiCmd> = state.cmds.cmds.drain(start..).collect();
+			state.popup_cmds.extend(tail);
+		}
+		state.cmds.cmds.append(&mut state.popup_cmds);
+		// Tooltip — only once the pointer has dwelled on the same widget.
+		if state.hovered != 0 && state.hovered == state.prev_hovered {
+			state.hover_ms += state.frame_delta_ms;
+		} else {
+			state.hover_ms = 0.0;
+			state.prev_hovered = state.hovered;
+		}
+		if let Some((id, text, config)) = state.tooltip_request.take()
+			&& id == state.hovered
+			&& state.hovered != 0
+			&& state.hover_ms >= config.delay_ms
+		{
+			Self::draw_tooltip(state, &text, &config);
+		}
 		if state.input.l_released {
 			state.pressed = 0;
 			state.drag = None;
 		}
 		state.input.l_pressed = false;
+		state.input.r_pressed = false;
 		state.input.l_released = false;
 		state.input.scroll_x = 0.0;
 		state.input.scroll_y = 0.0;
+		state.input.mouse_dx = 0.0;
+		state.input.mouse_dy = 0.0;
+		state.press_delta_x = 0.0;
 		state.input_pending_chars.clear();
 		state.input_pending_backspace = 0;
+		// Unconsumed nav dir bubbles: Up/Down steps focus through the
+		// focusables emitted this frame (dpad, stick and arrows share the
+		// queue).  Widgets that use directions themselves — sliders, text
+		// fields, headers — consume `take_dir` first.
+		if state.focused != 0 && state.input_pending_dir[1] != 0 && !state.focusables.is_empty() {
+			let step = state.input_pending_dir[1].signum();
+			if let Some(cur) = state.focusables.iter().position(|id| *id == state.focused) {
+				let n = state.focusables.len() as i32;
+				let next = (cur as i32 + step).rem_euclid(n);
+				state.focused = state.focusables[next as usize];
+			}
+		}
 		state.input_pending_dir = [0; 2];
 		state.input_pending_activate = 0;
+		state.input_pending_keys.clear();
 	}
 
 	/// Current input snapshot.
@@ -547,6 +726,31 @@ impl<'runtime> Ui<'runtime> {
 			state.hovered = id;
 		}
 		if state.pressed != id || !state.input.pointer_down {
+			return false;
+		}
+		let dx = state.input.pointer_x - state.press_origin[0];
+		let dy = state.input.pointer_y - state.press_origin[1];
+		if dx * dx + dy * dy <= 16.0 {
+			return false;
+		}
+		if state.drag.is_none() {
+			state.drag = Some(UiDrag::default());
+		}
+		true
+	}
+
+	/// `drag_source` variant for rows whose nested widget already owns the
+	/// press id (`tree_row`, `icon_button`): true while the pointer drags a
+	/// held press whose origin landed inside `rect`.  Does not claim
+	/// `hovered`, so the owning widget's click handling is unaffected.
+	pub fn drag_source_over(&mut self, rect: PixelRect) -> bool {
+		let Some(state) = self.state.as_mut() else {
+			return false;
+		};
+		if state.pressed == 0
+			|| !state.input.pointer_down
+			|| !point_in_rect(state.press_origin[0], state.press_origin[1], rect)
+		{
 			return false;
 		}
 		let dx = state.input.pointer_x - state.press_origin[0];
@@ -695,6 +899,34 @@ impl<'runtime> Ui<'runtime> {
 		state.layout.pop();
 	}
 
+	/// Push a zero-padding clipping scope without emitting a legacy background
+	/// rectangle; paired with [`Ui::end_clip_scope`].
+	#[cfg(feature = "viewer")]
+	pub(crate) fn begin_clip_scope(&mut self, rect: PixelRect) {
+		let Some(state) = self.state.as_mut() else {
+			return;
+		};
+		let clip = state
+			.layout
+			.top()
+			.map_or(rect, |parent| parent.clip().clip(&rect));
+		let mut scope = PanelScope::new(
+			rect,
+			UiLayout {
+				padding: UiEdge::all(0.0),
+				..Default::default()
+			},
+		);
+		scope.clip_override = Some(clip);
+		state.layout.push(scope);
+	}
+
+	/// Pop a clip scope started by [`Ui::begin_clip_scope`].
+	#[cfg(feature = "viewer")]
+	pub(crate) fn end_clip_scope(&mut self) {
+		self.end_panel();
+	}
+
 	/// Explicit spacing in the current flow direction.
 	pub fn spacing(&mut self, pixels: f32) {
 		let Some(state) = self.state.as_mut() else {
@@ -776,12 +1008,21 @@ impl<'runtime> Ui<'runtime> {
 		let (rect, clip) = allocate_widget(state, style.padding);
 		state.focusables.push(id);
 
-		// Hit test.
-		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
-		if hovered && state.input.l_pressed {
-			state.focused = id;
+		// OA C++ donor: ui.cpp, Ui::button and Impl::interact. Use the
+		// recorded press position when motion and press share a frame.
+		let hit = clip.clip(&rect);
+		let accepts_pointer = state.popup_open == 0 || state.popup_cmd_start.is_some();
+		let hovered = accepts_pointer && hit.contains(state.input.pointer_x, state.input.pointer_y);
+		if state.input.l_pressed {
+			if accepts_pointer && hit.contains(state.press_origin[0], state.press_origin[1]) {
+				state.pressed = id;
+				state.focused = id;
+			} else if state.pressed == id {
+				state.pressed = 0;
+			}
 		}
-		let activated = (hovered && was_pressed_and_released(state, id)) || take_activate(state, id);
+		let activated = (hovered && state.input.l_released && was_pressed_and_released(state, id))
+			|| take_activate(state, id);
 
 		if hovered {
 			state.hovered = id;
@@ -838,6 +1079,7 @@ impl<'runtime> Ui<'runtime> {
 	}
 
 	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
 	pub(crate) fn checkbox_field(&mut self, id: &str, rect: PixelRect, value: &mut bool) -> bool {
 		self.checkbox_impl(id, if *value { "On" } else { "Off" }, Some(rect), value)
 	}
@@ -909,35 +1151,90 @@ impl<'runtime> Ui<'runtime> {
 
 	/// F32 slider.  Returns `true` when the value changes.
 	pub fn slider_f32(&mut self, label: &str, value: &mut f32, min: f32, max: f32) -> bool {
-		self.slider_f32_impl(label, None, value, min, max)
+		self.slider_f32_impl(label, None, value, Some((min, max)), 0.0, None)
 	}
 
-	/// A compact value field with a slider thumb and an external label.
-	pub(crate) fn slider_f32_field(&mut self, id: &str, rect: PixelRect, value: &mut f32) -> bool {
-		self.slider_f32_impl(id, Some(rect), value, 0.0, 1.0)
-	}
-
+	/// Unbounded drag field with a reset affordance and right-click
+	/// context menu — relative scrub at `speed` units per pixel
+	/// (Shift = 0.1×, Ctrl = 4×), double-click / Ctrl+click type-in.
+	/// No range: no track fill is drawn.
 	#[cfg(feature = "viewer")]
-	pub(crate) fn slider_f32_field_range(
+	#[allow(dead_code)]
+	pub(crate) fn drag_f32_field_reset(
+		&mut self,
+		id: &str,
+		rect: PixelRect,
+		value: &mut f32,
+		speed: f32,
+		default: f32,
+	) -> bool {
+		self.slider_f32_impl(id, Some(rect), value, None, speed, Some(default))
+	}
+
+	/// Row of N unbounded drag fields sharing `rect` — vec2/vec3 rows in
+	/// property panels.
+	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
+	pub(crate) fn vec_field(
+		&mut self,
+		label: &str,
+		rect: PixelRect,
+		values: &mut [f32],
+		speed: f32,
+	) -> bool {
+		let n = values.len().max(1) as i32;
+		let gap = 2i32;
+		let w = ((rect.w as i32 - gap * (n - 1)) / n).max(1);
+		let mut changed = false;
+		for (i, component) in values.iter_mut().enumerate() {
+			let sub = PixelRect {
+				x: rect.x + i as i32 * (w + gap),
+				w: w as u32,
+				..rect
+			};
+			changed |= self.slider_f32_impl(
+				&format!("{label}##{i}"),
+				Some(sub),
+				component,
+				None,
+				speed,
+				None,
+			);
+		}
+		changed
+	}
+
+	/// A dim group label separating related property rows, in the
+	/// collapsing-header style of DCC property panels (Secondary text +
+	/// Drag field with a reset affordance — a small mark at the field's
+	/// trailing edge while `value` deviates from `default`; pressing it
+	/// restores the default.
+	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
+	pub(crate) fn slider_f32_field_reset(
 		&mut self,
 		id: &str,
 		rect: PixelRect,
 		value: &mut f32,
 		min: f32,
 		max: f32,
+		default: f32,
 	) -> bool {
-		self.slider_f32_impl(id, Some(rect), value, min, max)
+		self.slider_f32_impl(id, Some(rect), value, Some((min, max)), 0.0, Some(default))
 	}
 
+	/// `range` clamps the value and draws the track fill; `None` is an
+	/// unbounded drag field scrubbing at `speed` units per pixel.
 	fn slider_f32_impl(
 		&mut self,
 		label: &str,
 		field: Option<PixelRect>,
 		value: &mut f32,
-		min: f32,
-		max: f32,
+		range: Option<(f32, f32)>,
+		speed: f32,
+		default: Option<f32>,
 	) -> bool {
-		if min >= max {
+		if range.is_some_and(|(min, max)| min >= max) {
 			return false;
 		}
 		let Some(state) = self.state.as_mut() else {
@@ -955,19 +1252,113 @@ impl<'runtime> Ui<'runtime> {
 		} else {
 			allocate_widget(state, style.padding)
 		};
+		// Type-in mode — the field delegates to `input_text_impl` until the
+		// user commits (Enter / focus loss) or reverts (Escape clears
+		// `field_edit_id` in routing).
+		if field.is_some() && state.field_edit_id == id {
+			let mut buf = std::mem::take(&mut state.field_edit_buf);
+			let (_typed, submitted) = self.input_text_impl(label, Some(rect), &mut buf);
+			let state = self.state.as_mut().unwrap();
+			let mut applied = false;
+			if submitted || state.focused != id {
+				if let Ok(parsed) = buf.trim().parse::<f32>() {
+					let parsed = range.map_or(parsed, |(min, max)| parsed.clamp(min, max));
+					if (*value - parsed).abs() > 1e-6 {
+						*value = parsed;
+						applied = true;
+					}
+				}
+				state.field_edit_id = 0;
+			}
+			state.field_edit_buf = buf;
+			return applied;
+		}
 		state.focusables.push(id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered {
 			state.hovered = id;
 		}
 
-		let field_clicked = field.is_some() && hovered && state.input.l_pressed;
-		if field_clicked {
+		let mut changed = false;
+		// Reset affordance — a mark at the field's trailing edge while the
+		// value deviates from its default; pressing restores the default.
+		let mut reset_clicked = false;
+		if let Some(def) = default
+			&& field.is_some()
+			&& (*value - def).abs() > 1e-6
+		{
+			const RESET_W: i32 = 14;
+			let hit = PixelRect {
+				x: rect.x + rect.w as i32 - RESET_W,
+				y: rect.y,
+				w: RESET_W as u32,
+				h: rect.h,
+			};
+			if state.input.l_pressed && point_in_rect(state.press_origin[0], state.press_origin[1], hit) {
+				*value = def;
+				state.pressed = id;
+				state.focused = id;
+				changed = true;
+				reset_clicked = true;
+			}
+			let side = 4;
+			state.cmds.push(UiCmd::Rect {
+				rect: PixelRect {
+					x: hit.x + (RESET_W - side) / 2,
+					y: hit.y + (hit.h as i32 - side) / 2,
+					w: side as u32,
+					h: side as u32,
+				},
+				color: style.accent,
+				clip,
+				corner_radius: 1.0,
+			});
+		}
+
+		let press_started_here = point_in_rect(state.press_origin[0], state.press_origin[1], rect);
+		let field_clicked =
+			field.is_some() && state.input.l_pressed && !reset_clicked && press_started_here;
+		if field_clicked && (state.input.l_click_count >= 2 || state.input.ctrl) {
+			// Type-in: double-click or Ctrl+click (ImGui DragFloat).
+			state.field_edit_id = id;
+			state.field_edit_buf = format!("{value}");
+			state.focused = id;
+			let buf_len = state.field_edit_buf.len();
+			if let Some(edit) = state.text_edits.get_mut(&id) {
+				edit.move_caret(buf_len, false);
+				edit.scroll_x = 0.0;
+			}
+		} else if field_clicked {
 			state.pressed = id;
 			state.focused = id;
 		}
-		let mut changed = false;
-		if field_clicked || (state.pressed == id && state.input.pointer_down) {
+		let drag_continues = state.pressed == id
+			&& (state.input.pointer_down || (field.is_some() && state.input.l_released));
+		let scrubbing = press_started_here
+			&& !reset_clicked
+			&& state.field_edit_id != id
+			&& (field_clicked || drag_continues);
+		if scrubbing && field.is_some() {
+			// Property-field drag: relative scrub — value follows pointer
+			// delta, never the cursor position, so it cannot jump on press
+			// and keeps adjusting past the field edge. Shift = fine,
+			// Ctrl = coarse (ImGui DragFloat convention).
+			let rate = if state.input.shift {
+				0.1
+			} else if state.input.ctrl {
+				4.0
+			} else {
+				1.0
+			};
+			let step = range.map_or(speed, |(min, max)| (max - min) / rect.w.max(1) as f32);
+			let new_val = *value + state.press_delta_x * step * rate;
+			let new_val = range.map_or(new_val, |(min, max)| new_val.clamp(min, max));
+			if (*value - new_val).abs() > 1e-6 {
+				*value = new_val;
+				changed = true;
+			}
+		} else if scrubbing && let Some((min, max)) = range {
+			// Track slider: absolute position maps to the range.
 			let fraction =
 				((state.input.pointer_x - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
 			let new_val = min + fraction * (max - min);
@@ -976,13 +1367,18 @@ impl<'runtime> Ui<'runtime> {
 				changed = true;
 			}
 		}
-		if field.is_none() && hovered && state.input.pointer_down {
+		if field.is_none() && state.input.l_pressed && press_started_here {
 			state.pressed = id;
 			state.focused = id;
 		}
 		let dir = take_dir(state, id);
+		if dir[1] != 0 {
+			state.input_pending_dir = [0, dir[1]];
+		}
 		if dir[0] != 0 {
-			*value = (*value + (max - min) * 0.02 * dir[0] as f32).clamp(min, max);
+			let step = range.map_or(speed * 8.0, |(min, max)| (max - min) * 0.02);
+			let new_val = *value + step * dir[0] as f32;
+			*value = range.map_or(new_val, |(min, max)| new_val.clamp(min, max));
 			changed = true;
 		}
 
@@ -997,10 +1393,12 @@ impl<'runtime> Ui<'runtime> {
 			clip,
 			corner_radius: style.corner_radius,
 		});
-		// Fill.
-		let fraction = ((*value - min) / (max - min)).clamp(0.0, 1.0);
+		// Fill — unbounded drag fields have no range to fill against.
+		let fraction = range.map_or(0.0, |(min, max)| {
+			((*value - min) / (max - min)).clamp(0.0, 1.0)
+		});
 		let fill_w = (rect.w as f32 * fraction) as u32;
-		if field.is_some() {
+		if field.is_some() && range.is_some() {
 			let grab_w = ((6.0 * state.content_scale).round() as u32)
 				.max(1)
 				.min(rect.w);
@@ -1021,7 +1419,7 @@ impl<'runtime> Ui<'runtime> {
 				clip,
 				corner_radius: style.corner_radius,
 			});
-		} else if fill_w > 0 {
+		} else if field.is_none() && fill_w > 0 {
 			let fill_rect = PixelRect {
 				x: rect.x,
 				y: rect.y,
@@ -1055,6 +1453,43 @@ impl<'runtime> Ui<'runtime> {
 			..TextLayoutConfig::default()
 		};
 		Self::emit_text_or_record(state, &text, rect, style.text, text_config);
+
+		// Context menu — right-press on a resettable field offers the DCC
+		// "Reset to Default" action. `state`'s last borrow ends above.
+		if let Some(def) = default
+			&& field.is_some()
+		{
+			// Deferred paste — the owner refilled `clipboard` after the menu
+			// requested a read last frame.
+			if state.clipboard_paste_id == id
+				&& let Ok(parsed) = state.clipboard.trim().parse::<f32>()
+			{
+				*value = range.map_or(parsed, |(min, max)| parsed.clamp(min, max));
+				changed = true;
+				state.clipboard_paste_id = 0;
+			}
+			let popup_w = ((style.font_size * 12.0) * state.content_scale).round();
+			if self.begin_context_menu(&format!("__ctx_{label}"), rect, popup_w, 3) {
+				if self.menu_item("Reset to Default", false, true) {
+					*value = def;
+					changed = true;
+				}
+				let copy = self.menu_item("Copy Value", false, true);
+				let paste = self.menu_item("Paste Value", false, true);
+				self.end_popup();
+				if copy || paste {
+					let Some(state) = self.state.as_mut() else {
+						return changed;
+					};
+					if copy {
+						state.clipboard_write = Some(format!("{value:.6}"));
+					} else {
+						state.clipboard_read = true;
+						state.clipboard_paste_id = id;
+					}
+				}
+			}
+		}
 		changed
 	}
 
@@ -1150,7 +1585,8 @@ impl<'runtime> Ui<'runtime> {
 		}
 
 		let mut changed = false;
-		if state.pressed == id && state.input.pointer_down {
+		let press_started_here = point_in_rect(state.press_origin[0], state.press_origin[1], rect);
+		if state.pressed == id && state.input.pointer_down && press_started_here {
 			let fraction =
 				((state.input.pointer_x - rect.x as f32) / rect.w.max(1) as f32).clamp(0.0, 1.0);
 			let new_val = min + (fraction * (max - min) as f32).round() as i32;
@@ -1160,11 +1596,14 @@ impl<'runtime> Ui<'runtime> {
 				changed = true;
 			}
 		}
-		if hovered && state.input.pointer_down {
+		if state.input.l_pressed && press_started_here {
 			state.pressed = id;
 			state.focused = id;
 		}
 		let dir = take_dir(state, id);
+		if dir[1] != 0 {
+			state.input_pending_dir = [0, dir[1]];
+		}
 		if dir[0] != 0 {
 			*value = (*value + dir[0]).clamp(min, max);
 			changed = true;
@@ -1214,9 +1653,10 @@ impl<'runtime> Ui<'runtime> {
 
 	/// Single-line text input field.  Returns `true` when `value` changes.
 	///
-	/// This implementation records the field chrome; keyboard entry is handled
-	/// when the field is focused (last clicked).  Text is committed on every
-	/// character via SDL text-input events routed through `route_event`.
+	/// Click places the caret; dragging selects. Arrows (Shift extends,
+	/// Ctrl jumps words), Home/End, Delete, Backspace, Ctrl+A/C/X/V and
+	/// Ctrl+Z/Y (single-level undo) work on the focused field. Text scrolls
+	/// horizontally to keep the caret visible.
 	///
 	/// Donor: `oa::Ui::inputText`.
 	pub fn input_text(&mut self, label: &str, value: &mut String) -> bool {
@@ -1224,6 +1664,7 @@ impl<'runtime> Ui<'runtime> {
 	}
 
 	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
 	pub(crate) fn input_path_field(&mut self, id: &str, rect: PixelRect, value: &mut String) -> bool {
 		self.input_text_impl(id, Some(rect), value).1
 	}
@@ -1295,6 +1736,177 @@ impl<'runtime> Ui<'runtime> {
 			w: rect.w.saturating_sub(style.padding as u32 * 2),
 			h: rect.h,
 		};
+		// Editing session — caret/selection/undo keyed by widget id. Pulled
+		// out of the map while editing so clipboard state stays reachable.
+		let mut edit = state.text_edits.remove(&id).unwrap_or_default();
+		edit.clamp(value);
+		let mut changed = false;
+		let mut submitted = false;
+		let mut mutated = false;
+		let mut glyphs: Vec<PositionedGlyph> = Vec::new();
+		if focused {
+			// Arrows are caret movement for a text field — consume the nav
+			// dir so it doesn't bubble into focus movement at end_frame.
+			let _ = take_dir(state, id);
+			glyphs = TextLayout::shape(&state.text_atlas, value, [0.0, 0.0], cfg, style.text)
+				.unwrap_or_default();
+			if state.input.l_pressed && point_in_rect(state.press_origin[0], state.press_origin[1], rect)
+			{
+				state.pressed = id;
+				let px = state.input.pointer_x - inner.x as f32 + edit.scroll_x;
+				let off = offset_at_x(&glyphs, value.len(), px);
+				edit.move_caret(off, state.input.shift);
+			} else if state.pressed == id && state.input.pointer_down {
+				let px = state.input.pointer_x - inner.x as f32 + edit.scroll_x;
+				let off = offset_at_x(&glyphs, value.len(), px);
+				edit.move_caret(off, true);
+			}
+			let chars = std::mem::take(&mut state.input_pending_chars);
+			let backspace = std::mem::take(&mut state.input_pending_backspace);
+			let keys = std::mem::take(&mut state.input_pending_keys);
+			for key in keys {
+				match key.key {
+					Key::Left => {
+						let pos = if edit.sel().is_empty() || key.shift {
+							if key.ctrl {
+								text_word_left(value, edit.caret)
+							} else {
+								text_prev_boundary(value, edit.caret)
+							}
+						} else {
+							edit.sel().start
+						};
+						edit.move_caret(pos, key.shift);
+					}
+					Key::Right => {
+						let pos = if edit.sel().is_empty() || key.shift {
+							if key.ctrl {
+								text_word_right(value, edit.caret)
+							} else {
+								text_next_boundary(value, edit.caret)
+							}
+						} else {
+							edit.sel().end
+						};
+						edit.move_caret(pos, key.shift);
+					}
+					Key::Home => edit.move_caret(0, key.shift),
+					Key::End => edit.move_caret(value.len(), key.shift),
+					Key::Delete => {
+						if !mutated {
+							mutated = true;
+							edit.undo = Some(value.clone());
+						}
+						changed |= edit.delete_forward(value);
+					}
+					Key::A if key.ctrl => {
+						edit.anchor = 0;
+						edit.caret = value.len();
+						edit.blink_ms = 0.0;
+					}
+					Key::C if key.ctrl => {
+						if !edit.sel().is_empty() {
+							state.clipboard_write = Some(value[edit.sel()].to_string());
+						}
+					}
+					Key::X if key.ctrl => {
+						if !edit.sel().is_empty() {
+							state.clipboard_write = Some(value[edit.sel()].to_string());
+							if !mutated {
+								mutated = true;
+								edit.undo = Some(value.clone());
+							}
+							changed |= edit.delete_sel(value);
+						}
+					}
+					Key::V if key.ctrl => {
+						if !state.clipboard.is_empty() {
+							if !mutated {
+								mutated = true;
+								edit.undo = Some(value.clone());
+							}
+							let clip = state.clipboard.clone();
+							edit.insert(value, &clip);
+							changed = true;
+						}
+					}
+					Key::Z | Key::Y if key.ctrl => {
+						if let Some(prev) = edit.undo.take() {
+							edit.undo = Some(value.clone());
+							*value = prev;
+							edit.clamp(value);
+							changed = true;
+						}
+					}
+					_ => {}
+				}
+			}
+			for _ in 0..backspace {
+				if !mutated {
+					mutated = true;
+					edit.undo = Some(value.clone());
+				}
+				changed |= edit.backspace(value);
+			}
+			for ch in chars {
+				// Single-line fields drop the '\n' Return queues for
+				// multi-line consumers.
+				if ch == '\n' {
+					submitted |= field.is_some();
+					continue;
+				}
+				if !mutated {
+					mutated = true;
+					edit.undo = Some(value.clone());
+				}
+				let mut buf = [0u8; 4];
+				edit.insert(value, ch.encode_utf8(&mut buf));
+				changed = true;
+			}
+			// Glyph positions were shaped from the pre-edit value; reshape
+			// so caret geometry and drawing track the edits.
+			if changed {
+				glyphs = TextLayout::shape(&state.text_atlas, value, [0.0, 0.0], cfg, style.text)
+					.unwrap_or_default();
+			}
+			// Keep the caret visible inside the field's inner rect.
+			let caret_px = caret_x(&glyphs, edit.caret);
+			let avail = inner.w as f32;
+			if caret_px < edit.scroll_x {
+				edit.scroll_x = caret_px;
+			} else if caret_px - edit.scroll_x > avail {
+				edit.scroll_x = caret_px - avail;
+			}
+			edit.blink_ms += state.frame_delta_ms;
+		}
+		let scroll = edit.scroll_x.round() as i32;
+		let sel = edit.sel();
+		let caret_off = edit.caret;
+		let blink_ms = edit.blink_ms;
+		state.text_edits.insert(id, edit);
+
+		// Selection highlight behind the text, then the text, then the caret.
+		if focused && !sel.is_empty() {
+			let x0 = inner.x - scroll + caret_x(&glyphs, sel.start) as i32;
+			let x1 = inner.x - scroll + caret_x(&glyphs, sel.end) as i32;
+			state.cmds.push(UiCmd::Rect {
+				rect: PixelRect {
+					x: x0,
+					y: inner.y,
+					w: (x1 - x0).max(1) as u32,
+					h: inner.h,
+				},
+				color: Color::new(style.accent.r, style.accent.g, style.accent.b, 0.35),
+				clip,
+				corner_radius: 0.0,
+			});
+		}
+		let text_inner = PixelRect {
+			x: inner.x - scroll,
+			..inner
+		};
+		// IME pre-edit rides after the committed value until the platform
+		// turns it into `KeyChar` events.
 		let preedit;
 		let shown: &str = if focused && !state.input_preedit.is_empty() {
 			preedit = format!("{value}{}", state.input_preedit);
@@ -1302,31 +1914,25 @@ impl<'runtime> Ui<'runtime> {
 		} else {
 			value
 		};
-		Self::emit_text_or_record(state, shown, inner, style.text, cfg);
+		Self::emit_text_or_record_clip(state, shown, text_inner, inner, style.text, cfg);
 		if focused {
 			state.ime_rect = Some(inner);
-		}
-
-		// Accumulate text input when focused — single-line fields drop the
-		// '\n' that Return queues for multi-line consumers.
-		let mut changed = false;
-		let mut submitted = false;
-		if focused {
-			for ch in state.input_pending_chars.drain(..) {
-				if ch == '\n' {
-					submitted |= field.is_some();
-					continue;
-				}
-				value.push(ch);
-				changed = true;
+			let caret_px = inner.x - scroll + caret_x(&glyphs, caret_off) as i32;
+			if (blink_ms % 1060.0) < 530.0 {
+				state.cmds.push(UiCmd::Rect {
+					rect: PixelRect {
+						// 1px past the caret boundary so the bar does not
+						// sit on the neighbouring glyph's ink.
+						x: caret_px + 1,
+						y: inner.y + 2,
+						w: 1,
+						h: inner.h.saturating_sub(4),
+					},
+					color: style.accent,
+					clip,
+					corner_radius: 0.0,
+				});
 			}
-			if state.input_pending_backspace > 0 {
-				for _ in 0..state.input_pending_backspace {
-					value.pop();
-				}
-				changed = state.input_pending_backspace > 0;
-			}
-			state.input_pending_backspace = 0;
 		}
 		if submitted {
 			let _ = take_activate(state, id);
@@ -1337,8 +1943,9 @@ impl<'runtime> Ui<'runtime> {
 	/// Multi-line text input — a focusable editable area `rows` lines tall.
 	///
 	/// Enter inserts a line break; typed characters append at end-of-text and
-	/// backspace removes the last character, matching `input_text`'s editing
-	/// model (no mid-text caret). Lines past `rows` clip at the field edge.
+	/// backspace removes the last character — caret editing remains
+	/// single-line-only (`input_text`). Lines past `rows` clip at the field
+	/// edge.
 	/// Returns true when `value` changed.
 	pub fn input_text_multiline(&mut self, label: &str, value: &mut String, rows: u32) -> bool {
 		let Some(state) = self.state.as_mut() else {
@@ -1467,6 +2074,28 @@ impl<'runtime> Ui<'runtime> {
 	/// opens a popup holding four RGBA channel sliders and a live preview.
 	/// Returns true while `value` is being dragged to a new color.
 	pub fn color_picker(&mut self, label: &str, value: &mut Color) -> bool {
+		self.color_picker_impl(label, None, value)
+	}
+
+	/// Property-row color field — a swatch block inside `rect` that opens the
+	/// same RGBA popup as `color_picker`.
+	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
+	pub(crate) fn color_picker_field(
+		&mut self,
+		label: &str,
+		rect: PixelRect,
+		value: &mut Color,
+	) -> bool {
+		self.color_picker_impl(label, Some(rect), value)
+	}
+
+	fn color_picker_impl(
+		&mut self,
+		label: &str,
+		field: Option<PixelRect>,
+		value: &mut Color,
+	) -> bool {
 		let Some(state) = self.state.as_mut() else {
 			return false;
 		};
@@ -1474,7 +2103,15 @@ impl<'runtime> Ui<'runtime> {
 		let id = widget_hash(label, state.layout.top().map(|s| s.outer));
 		let popup_id = widget_hash(&format!("__cp_{label}"), None);
 
-		let (rect, clip) = allocate_widget(state, style.padding);
+		let (rect, clip) = if let Some(rect) = field {
+			let clip = Self::compose_clip(state, rect);
+			if clip.w == 0 || clip.h == 0 {
+				return false;
+			}
+			(clip, clip)
+		} else {
+			allocate_widget(state, style.padding)
+		};
 		state.focusables.push(id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered {
@@ -1515,12 +2152,29 @@ impl<'runtime> Ui<'runtime> {
 			size: style.font_size - 1.0,
 			..Default::default()
 		};
-		Self::emit_text_or_record(state, label, rect, style.text, cfg);
-		let swatch = PixelRect {
-			x: rect.x + rect.w as i32 - (rect.h as i32 + 4),
-			y: rect.y + 4,
-			w: rect.h.saturating_sub(8),
-			h: rect.h.saturating_sub(8),
+		let swatch = if field.is_some() {
+			let text = format!("{:.2}  {:.2}  {:.2}", value.r, value.g, value.b);
+			let text_rect = PixelRect {
+				x: rect.x + rect.h as i32 + 6,
+				y: rect.y,
+				w: rect.w.saturating_sub(rect.h + 6),
+				h: rect.h,
+			};
+			Self::emit_text_or_record(state, &text, text_rect, style.text, cfg);
+			PixelRect {
+				x: rect.x + 2,
+				y: rect.y + 2,
+				w: rect.h.saturating_sub(4),
+				h: rect.h.saturating_sub(4),
+			}
+		} else {
+			Self::emit_text_or_record(state, label, rect, style.text, cfg);
+			PixelRect {
+				x: rect.x + rect.w as i32 - (rect.h as i32 + 4),
+				y: rect.y + 4,
+				w: rect.h.saturating_sub(8),
+				h: rect.h.saturating_sub(8),
+			}
 		};
 		state.cmds.push(UiCmd::Rect {
 			rect: swatch,
@@ -1638,6 +2292,9 @@ impl<'runtime> Ui<'runtime> {
 			state.focused = bar_id;
 		}
 		let dir = take_dir(state, bar_id);
+		if dir[1] != 0 {
+			state.input_pending_dir = [0, dir[1]];
+		}
 		if dir[0] != 0 && !items.is_empty() {
 			let next = (state_out.selected + dir[0]).clamp(0, items.len() as i32 - 1);
 			if next != state_out.selected {
@@ -1705,7 +2362,9 @@ impl<'runtime> Ui<'runtime> {
 			if hovered {
 				state.hovered = id;
 			}
-			if hovered && state.input.pointer_down {
+			if state.input.l_pressed
+				&& point_in_rect(state.press_origin[0], state.press_origin[1], tab_rect)
+			{
 				state.pressed = id;
 			}
 			if hovered && state.input.l_pressed {
@@ -1737,10 +2396,10 @@ impl<'runtime> Ui<'runtime> {
 				corner_radius: 0.0,
 			});
 			if selected {
-				// Accent bottom edge for selected tab.
+				// Accent top edge for selected tab.
 				let sel_line = PixelRect {
 					x: tab_rect.x,
-					y: tab_rect.y + tab_rect.h as i32 - 2,
+					y: tab_rect.y,
 					w: tab_rect.w,
 					h: 2,
 				};
@@ -1846,14 +2505,33 @@ impl<'runtime> Ui<'runtime> {
 		let clip = rect;
 		let widget_id = widget_hash(id, Some(rect));
 
+		if config.enabled {
+			state.focusables.push(widget_id);
+		}
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered {
 			state.hovered = widget_id;
 		}
-		let clicked = hovered && was_pressed_and_released(state, widget_id);
 		if hovered && state.input.l_pressed {
+			state.focused = widget_id;
 			state.pressed = widget_id;
 		}
+		// Nav parity — activate selects; Left/Right close/open a parent
+		// row (tree convention); a vertical dir is re-queued so it
+		// bubbles to the next focusable row in `end_frame`.
+		let dir = take_dir(state, widget_id);
+		if config.has_children && dir[0] != 0 {
+			let wanted = dir[0] > 0;
+			if wanted != config.open {
+				result.open = wanted;
+				result.open_changed = true;
+			}
+		}
+		if dir[1] != 0 {
+			state.input_pending_dir = [0, dir[1]];
+		}
+		let clicked =
+			(hovered && was_pressed_and_released(state, widget_id)) || take_activate(state, widget_id);
 		if clicked {
 			result.activated = true;
 		}
@@ -1880,6 +2558,15 @@ impl<'runtime> Ui<'runtime> {
 			state.cmds.push(UiCmd::Rect {
 				rect,
 				color: bg,
+				clip,
+				corner_radius: 0.0,
+			});
+		}
+		if state.focused == widget_id {
+			state.cmds.push(UiCmd::RectOutline {
+				rect,
+				color: style.accent,
+				thickness: 1,
 				clip,
 				corner_radius: 0.0,
 			});
@@ -1925,7 +2612,7 @@ impl<'runtime> Ui<'runtime> {
 				h: side,
 			};
 			icons::draw(
-				&mut state.cmds,
+				state,
 				icon_rect,
 				clip,
 				config.icon,
@@ -1966,22 +2653,58 @@ impl<'runtime> Ui<'runtime> {
 	/// section body when it returns `false`.  Does not participate in panel
 	/// flow (explicit `rect`).
 	pub fn collapsing_header(&mut self, id: &str, rect: PixelRect, title: &str, open: bool) -> bool {
+		self.collapsing_header_impl(id, rect, title, open, 0)
+	}
+
+	/// `collapsing_header` with the band inset `indent` px from the left —
+	/// nested subsections read as children of their parent band.
+	fn collapsing_header_impl(
+		&mut self,
+		id: &str,
+		rect: PixelRect,
+		title: &str,
+		open: bool,
+		indent: i32,
+	) -> bool {
 		let Some(state) = self.state.as_mut() else {
 			return open;
 		};
 		let style = Self::current_style_ref(state).clone();
+		let rect = PixelRect {
+			x: rect.x + indent.max(0),
+			w: rect.w.saturating_sub(indent.max(0) as u32),
+			..rect
+		};
 		let clip = rect;
 		let widget_id = widget_hash(id, Some(rect));
 
+		state.focusables.push(widget_id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered {
 			state.hovered = widget_id;
 		}
 		if hovered && state.input.l_pressed {
+			state.focused = widget_id;
 			state.pressed = widget_id;
 		}
-		let clicked = hovered && was_pressed_and_released(state, widget_id);
-		let open = if clicked { !open } else { open };
+		// Nav parity: activate toggles; Left/Right close/open (tree
+		// convention).  A vertical dir is re-queued so it bubbles to the
+		// next focusable in `end_frame`.
+		let dir = take_dir(state, widget_id);
+		let mut open = open;
+		if dir[0] > 0 {
+			open = true;
+		} else if dir[0] < 0 {
+			open = false;
+		}
+		if dir[1] != 0 {
+			state.input_pending_dir = [0, dir[1]];
+		}
+		let clicked =
+			(hovered && was_pressed_and_released(state, widget_id)) || take_activate(state, widget_id);
+		if clicked {
+			open = !open;
+		}
 
 		// Band background — slightly lifted surface, brighter on hover.
 		let lift = if hovered { 1.35 } else { 1.12 };
@@ -1994,8 +2717,17 @@ impl<'runtime> Ui<'runtime> {
 				1.0,
 			),
 			clip,
-			corner_radius: 0.0,
+			corner_radius: style.corner_radius,
 		});
+		if state.focused == widget_id {
+			state.cmds.push(UiCmd::RectOutline {
+				rect,
+				color: style.accent,
+				thickness: 1,
+				clip,
+				corner_radius: style.corner_radius,
+			});
+		}
 
 		// Disclosure triangle.
 		let disc_w = (rect.h as i32 - 4).clamp(8, 18);
@@ -2021,6 +2753,39 @@ impl<'runtime> Ui<'runtime> {
 		};
 		Self::emit_text_or_record(state, title, title_rect, style.text, cfg);
 
+		open
+	}
+
+	/// Nested `collapsing_header` (indented band) with a right-press
+	/// "Reset Section" context menu — `reset` fires on activation.
+	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
+	pub(crate) fn collapsing_header_menu(
+		&mut self,
+		id: &str,
+		rect: PixelRect,
+		title: &str,
+		open: bool,
+		indent: i32,
+		reset: impl FnOnce(),
+	) -> bool {
+		let open = self.collapsing_header_impl(id, rect, title, open, indent);
+		let Some(state) = self.state.as_mut() else {
+			return open;
+		};
+		let band = PixelRect {
+			x: rect.x + indent.max(0),
+			w: rect.w.saturating_sub(indent.max(0) as u32),
+			..rect
+		};
+		let style = Self::current_style_ref(state).clone();
+		let popup_w = ((style.font_size * 12.0) * state.content_scale).round();
+		if self.begin_context_menu(&format!("__sec_{id}"), band, popup_w, 1) {
+			if self.menu_item("Reset Section", false, true) {
+				reset();
+			}
+			self.end_popup();
+		}
 		open
 	}
 
@@ -2522,16 +3287,7 @@ impl<'runtime> Ui<'runtime> {
 				"UI image rectangle must be positive",
 			));
 		}
-		if !texture.runtime().same_as(&self.runtime.handle()) {
-			return Err(Error::invalid_argument(
-				"UI Texture belongs to a different Runtime",
-			));
-		}
-		let view = texture
-			.native()
-			.map(|native| native.view())
-			.or_else(|| texture.render_target_image().map(|(_, view, ..)| view))
-			.ok_or_else(|| Error::failed_precondition("UI image requires a sampled Texture"))?;
+		let view = Self::sampled_view(&self.runtime.handle(), texture)?;
 		let src_w = u32::try_from(texture.width())
 			.map_err(|_| Error::out_of_range("Texture width exceeds UI ABI"))?;
 		let src_h = u32::try_from(texture.height())
@@ -2560,6 +3316,19 @@ impl<'runtime> Ui<'runtime> {
 		});
 		state.frame_textures.push(texture.clone());
 		Ok(())
+	}
+
+	fn sampled_view(runtime: &RuntimeHandle, texture: &crate::Texture) -> Result<vk::ImageView> {
+		if !texture.runtime().same_as(runtime) {
+			return Err(Error::invalid_argument(
+				"UI Texture belongs to a different Runtime",
+			));
+		}
+		texture
+			.native()
+			.map(|native| native.view())
+			.or_else(|| texture.render_target_image().map(|(_, view, ..)| view))
+			.ok_or_else(|| Error::failed_precondition("UI image requires a sampled Texture"))
 	}
 
 	/// Measure the advance width of `text` at `config.size`, in pixels.
@@ -3365,11 +4134,19 @@ impl<'runtime> Ui<'runtime> {
 
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, handle_rect);
 		state.focusables.push(widget_id);
-		if hovered && state.input.pointer_down {
+		if state.input.l_pressed
+			&& point_in_rect(state.press_origin[0], state.press_origin[1], handle_rect)
+		{
 			state.pressed = widget_id;
 			state.focused = widget_id;
 		}
 		let dragging = state.pressed == widget_id && state.input.pointer_down;
+		if hovered || dragging {
+			state.frame_cursor = match config.direction {
+				UiDirection::Row => UiCursor::ResizeHorizontal,
+				UiDirection::Column => UiCursor::ResizeVertical,
+			};
+		}
 		if dragging {
 			let new_ratio = match config.direction {
 				UiDirection::Row => {
@@ -3475,14 +4252,216 @@ impl<'runtime> Ui<'runtime> {
 			size: style.font_size - 1.0,
 			..Default::default()
 		};
-		Self::emit_text_or_record(state, label, label_rect, style.text_secondary, text_cfg);
+		let label_text_rect = if config.label_right {
+			// DCC-style: the label hugs the value column's left edge.
+			let keys = TextLayout::shape(
+				&state.text_atlas,
+				label,
+				[0.0, 0.0],
+				text_cfg,
+				style.text_secondary,
+			)
+			.unwrap_or_default();
+			let text_w = caret_x(&keys, label.len()).ceil() as i32;
+			PixelRect {
+				x: (label_rect.x + label_rect.w as i32 - text_w - 2).max(label_rect.x),
+				..label_rect
+			}
+		} else {
+			label_rect
+		};
+		Self::emit_text_or_record(
+			state,
+			label,
+			label_text_rect,
+			style.text_secondary,
+			text_cfg,
+		);
 		Self::emit_text_or_record(state, value, value_rect, style.text, text_cfg);
+
+		if config.separator {
+			state.cmds.push(UiCmd::Rect {
+				rect: PixelRect {
+					x: rect.x + config.padding_x as i32,
+					y: rect.y + rect.h as i32 - 1,
+					w: rect.w.saturating_sub(2 * config.padding_x as u32),
+					h: 1,
+				},
+				color: style.border,
+				clip,
+				corner_radius: 0.0,
+			});
+		}
+
+		// Label hover registers the row and offers the full label text —
+		// the label column truncates narrow panes without an ellipsis.
+		let row_id = widget_hash(_id, Some(rect));
+		if point_in_rect(state.input.pointer_x, state.input.pointer_y, label_rect) {
+			state.hovered = row_id;
+			state.tooltip_request = Some((row_id, label.to_string(), UiTooltipConfig::default()));
+		}
 
 		UiPropertyRegion {
 			row: rect,
 			label: label_rect,
 			value: value_rect,
 		}
+	}
+
+	/// Rounded card drawn behind a collapsing section's rows — the
+	/// "widget inside a widget" body the pane wraps its entries in.
+	/// Sits between the band's lifted fill and the fields' dim fill.
+	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
+	pub(crate) fn section_card(&mut self, rect: PixelRect) {
+		if rect.w == 0 || rect.h == 0 {
+			return;
+		}
+		let Some(state) = self.state.as_mut() else {
+			return;
+		};
+		let style = Self::current_style_ref(state).clone();
+		let clip = Self::compose_clip(state, rect);
+		if clip.w == 0 || clip.h == 0 {
+			return;
+		}
+		state.cmds.push(UiCmd::Rect {
+			rect,
+			color: Color::new(
+				(style.surface.r * 0.88).min(1.0),
+				(style.surface.g * 0.88).min(1.0),
+				(style.surface.b * 0.88).min(1.0),
+				1.0,
+			),
+			clip,
+			corner_radius: style.corner_radius,
+		});
+		state.cmds.push(UiCmd::RectOutline {
+			rect,
+			color: style.border,
+			thickness: 1,
+			clip,
+			corner_radius: style.corner_radius,
+		});
+	}
+
+	/// `[-]`/`[+]`/`[…]`/`[R]` buttons carved off a field rect's trailing
+	/// edge — the Maya-style row controls. `field` shrinks to the remaining
+	/// width; activation flags come back in the returned action. A Browse
+	/// press also raises the deferred file-dialog request the host pumps.
+	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
+	pub(crate) fn affixes(
+		&mut self,
+		id: &str,
+		field: &mut PixelRect,
+		buttons: &[UiAffixButton],
+	) -> UiAffixAction {
+		let mut action = UiAffixAction::default();
+		if buttons.is_empty() {
+			return action;
+		}
+		let Some(state) = self.state.as_mut() else {
+			return action;
+		};
+		let style = Self::current_style_ref(state).clone();
+		let clip = Self::compose_clip(state, *field);
+		let bw = (field.h as i32 - 2).clamp(10, 18);
+		let gap = 2i32;
+		let n = buttons.len() as i32;
+		let strip = n * bw + (n - 1) * gap + gap;
+		// Keep a usable field — a very narrow pane drops the buttons.
+		if field.w as i32 <= strip + 24 {
+			return action;
+		}
+		let mut x = field.x + field.w as i32 - (n * bw + (n - 1) * gap);
+		field.w = (field.w as i32 - strip).max(0) as u32;
+		let cfg = TextLayoutConfig {
+			font: FontId::Mono,
+			size: style.font_size - 1.0,
+			..TextLayoutConfig::default()
+		};
+		for (i, button) in buttons.iter().enumerate() {
+			let rect = PixelRect {
+				x,
+				y: field.y + 1,
+				w: bw as u32,
+				h: field.h.saturating_sub(2),
+			};
+			x += bw + gap;
+			let glyph = match button {
+				UiAffixButton::Minus => "-",
+				UiAffixButton::Plus => "+",
+				UiAffixButton::Browse => "…",
+				UiAffixButton::Reset => "R",
+			};
+			let bid = widget_hash(&format!("{id}##affix{i}"), Some(rect));
+			state.focusables.push(bid);
+			let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
+			if hovered {
+				state.hovered = bid;
+			}
+			if hovered && state.input.l_pressed {
+				state.pressed = bid;
+				state.focused = bid;
+			}
+			if (hovered && was_pressed_and_released(state, bid)) || take_activate(state, bid) {
+				match button {
+					UiAffixButton::Minus => action.minus = true,
+					UiAffixButton::Plus => action.plus = true,
+					UiAffixButton::Browse => {
+						action.browse = true;
+						state.file_dialog_request = true;
+					}
+					UiAffixButton::Reset => action.reset = true,
+				}
+			}
+			let lift = if state.pressed == bid {
+				0.7
+			} else if hovered {
+				1.3
+			} else {
+				1.05
+			};
+			state.cmds.push(UiCmd::Rect {
+				rect,
+				color: Color::new(
+					(style.surface.r * lift).min(1.0),
+					(style.surface.g * lift).min(1.0),
+					(style.surface.b * lift).min(1.0),
+					1.0,
+				),
+				clip,
+				corner_radius: style.corner_radius,
+			});
+			state.cmds.push(UiCmd::RectOutline {
+				rect,
+				color: if state.focused == bid {
+					style.accent
+				} else {
+					style.border
+				},
+				thickness: 1,
+				clip,
+				corner_radius: style.corner_radius,
+			});
+			let keys = TextLayout::shape(
+				&state.text_atlas,
+				glyph,
+				[0.0, 0.0],
+				cfg,
+				style.text_secondary,
+			)
+			.unwrap_or_default();
+			let gw = caret_x(&keys, glyph.len()).ceil() as i32;
+			let text_rect = PixelRect {
+				x: rect.x + (bw - gw) / 2,
+				w: gw.max(1) as u32,
+				..rect
+			};
+			Self::emit_text_or_record(state, glyph, text_rect, style.text_secondary, cfg);
+		}
+		action
 	}
 
 	// ── Popup system ───────────────────────────────────────────────────────────
@@ -3560,23 +4539,35 @@ impl<'runtime> Ui<'runtime> {
 		let popup_h = (if config.height > 0.0 {
 			config.height as i64
 		} else {
-			200
+			i64::from(state.popup_measured.get(&popup_id).copied().unwrap_or(400))
 		})
 		.clamp(1, (height - 2 * margin).max(1));
-		let below = i64::from(anchor.y) + i64::from(anchor.h) + config.gap.max(0.0) as i64;
-		let above = i64::from(anchor.y) - config.gap.max(0.0) as i64 - popup_h;
-		let y = if below + popup_h <= height - margin {
-			below
-		} else if above >= margin {
-			above
+		let gap = config.gap.max(0.0) as i64;
+		let below = i64::from(anchor.y) + i64::from(anchor.h) + gap;
+		let (y, popup_h) = if below + popup_h <= height - margin {
+			(below, popup_h)
+		} else if i64::from(anchor.y) - gap - popup_h >= margin {
+			(i64::from(anchor.y) - gap - popup_h, popup_h)
 		} else {
-			below.clamp(margin, (height - margin - popup_h).max(margin))
+			// Whole popup fits neither side — clamp its height to the
+			// roomier side rather than covering the anchor (which would
+			// phantom-activate the item under the pointer).
+			let room_below = (height - margin - below).max(1);
+			let room_above = (i64::from(anchor.y) - gap - margin).max(1);
+			if room_below >= room_above {
+				(below, popup_h.min(room_below))
+			} else {
+				(
+					i64::from(anchor.y) - gap - popup_h.min(room_above),
+					popup_h.min(room_above),
+				)
+			}
 		};
 		let popup_rect = PixelRect::new(
 			i64::from(anchor.x).clamp(margin, (width - margin - popup_w).max(margin)) as i32,
 			y as i32,
 			popup_w as u32,
-			popup_h as u32,
+			popup_h.max(1) as u32,
 		);
 		// A press on the anchor itself is the toggle press, not an outside
 		// click — exclude it as well as the popup body.
@@ -3588,6 +4579,9 @@ impl<'runtime> Ui<'runtime> {
 			return false;
 		}
 
+		// Popup commands emit deferred — widgets drawn after this point
+		// (sibling rows, sections) must not cover the popup.
+		state.popup_cmd_start = Some(state.cmds.cmds.len());
 		// Shadow / background.
 		state.cmds.push(UiCmd::Rect {
 			rect: popup_rect,
@@ -3617,12 +4611,110 @@ impl<'runtime> Ui<'runtime> {
 	/// Donor: `oa::Ui::endPopup`.
 	pub fn end_popup(&mut self) {
 		self.end_panel();
+		if let Some(state) = self.state.as_mut()
+			&& let Some(start) = state.popup_cmd_start.take()
+		{
+			state.popup_tail_start = state.popup_cmds.len();
+			let tail: Vec<UiCmd> = state.cmds.cmds.drain(start..).collect();
+			state.popup_cmds.extend(tail);
+		}
+	}
+
+	/// Begin a horizontal menu strip inside `rect` — `menu` calls place
+	/// top-level labels left-to-right; balanced by `end_menu_bar`.
+	pub fn begin_menu_bar(&mut self, _id: &str, rect: PixelRect) {
+		let Some(state) = self.state.as_mut() else {
+			return;
+		};
+		let style = Self::current_style_ref(state).clone();
+		let clip = state
+			.layout
+			.top()
+			.map_or(rect, |parent| parent.clip().clip(&rect));
+		state.cmds.push(UiCmd::Rect {
+			rect,
+			color: style.surface,
+			clip,
+			corner_radius: 0.0,
+		});
+		state.cmds.push(UiCmd::Rect {
+			rect: PixelRect {
+				x: rect.x,
+				y: rect.y + rect.h as i32 - 1,
+				w: rect.w,
+				h: 1,
+			},
+			color: style.border,
+			clip,
+			corner_radius: 0.0,
+		});
+		let layout = UiLayout {
+			direction: UiDirection::Row,
+			gap: 2.0 * state.content_scale,
+			padding: UiEdge::all(2.0 * state.content_scale),
+			..UiLayout::default()
+		};
+		let mut scope = PanelScope::new(rect, layout);
+		scope.clip_override = Some(clip);
+		state.layout.push(scope);
+	}
+
+	/// Close the innermost menu-bar scope.
+	pub fn end_menu_bar(&mut self) {
+		self.end_panel();
+	}
+
+	/// Right-press context menu over an arbitrary region — opens `id`'s
+	/// popup at the pointer. Returns `true` while open; emit `menu_item`s
+	/// then `end_popup`.
+	pub fn begin_context_menu(
+		&mut self,
+		id: &str,
+		rect: PixelRect,
+		width: f32,
+		item_count: u32,
+	) -> bool {
+		let Some(state) = self.state.as_mut() else {
+			return false;
+		};
+		if state.input.r_pressed && point_in_rect(state.input.pointer_x, state.input.pointer_y, rect) {
+			state.popup_open = widget_hash(id, None);
+			state.popup_anchor = PixelRect::new(
+				state.input.pointer_x as i32,
+				state.input.pointer_y as i32,
+				0,
+				0,
+			);
+		}
+		let style = Self::current_style_ref(state).clone();
+		let popup_h = (style.font_size + 8.0) * state.content_scale * item_count.max(1) as f32 + 8.0;
+		self.begin_popup(
+			id,
+			UiPopupConfig {
+				width,
+				height: popup_h,
+				gap: 2.0,
+				padding: 4.0,
+			},
+		)
 	}
 
 	/// Menu item inside an open popup.  Returns `true` when clicked.
 	///
 	/// Donor: `oa::Ui::menuItem`.
 	pub fn menu_item(&mut self, label: &str, selected: bool, enabled: bool) -> bool {
+		self.menu_item_ex(label, "", selected, enabled)
+	}
+
+	/// `menu_item` with a right-aligned shortcut column — `shortcut` draws
+	/// dimmed at the row's trailing edge (menu-bar / DCC convention).
+	pub fn menu_item_ex(
+		&mut self,
+		label: &str,
+		shortcut: &str,
+		selected: bool,
+		enabled: bool,
+	) -> bool {
 		let Some(state) = self.state.as_mut() else {
 			return false;
 		};
@@ -3633,12 +4725,18 @@ impl<'runtime> Ui<'runtime> {
 			.max(1.0) as u32;
 		let (rect, clip) = allocate_widget_explicit(state, style.padding, height);
 
+		if enabled {
+			state.focusables.push(id);
+		}
 		let hovered = enabled && point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered && state.input.l_pressed {
+			state.focused = id;
 			state.pressed = id;
 		}
+		let focused = enabled && state.focused == id;
 		let held = enabled && state.pressed == id && state.input.pointer_down;
-		let activated = hovered && state.input.l_released && state.pressed == id;
+		let activated =
+			(hovered && state.input.l_released && state.pressed == id) || take_activate(state, id);
 		if activated {
 			// Close popup on selection.
 			state.popup_open = 0;
@@ -3652,9 +4750,9 @@ impl<'runtime> Ui<'runtime> {
 				style.accent.r,
 				style.accent.g,
 				style.accent.b,
-				if hovered { 0.35 } else { 0.22 },
+				if hovered || focused { 0.35 } else { 0.22 },
 			)
-		} else if hovered || held {
+		} else if hovered || held || focused {
 			if held {
 				style.surface_active
 			} else {
@@ -3697,6 +4795,20 @@ impl<'runtime> Ui<'runtime> {
 			rect.h,
 		);
 		Self::emit_text_or_record(state, label, text_rect, text_color, cfg);
+		if !shortcut.is_empty() {
+			// Shortcut column — right-aligned inside the row, dimmed.
+			let keys = TextLayout::shape(&state.text_atlas, shortcut, [0.0, 0.0], cfg, text_color)
+				.unwrap_or_default();
+			let key_w = caret_x(&keys, shortcut.len()).ceil() as i32;
+			let pad_r = (6.0 * state.content_scale).round() as i32;
+			let key_rect = PixelRect {
+				x: (rect.x + rect.w as i32 - key_w - pad_r - 4).max(rect.x),
+				y: rect.y,
+				w: (key_w + 4).max(0) as u32,
+				h: rect.h,
+			};
+			Self::emit_text_or_record(state, shortcut, key_rect, style.text_disabled, cfg);
+		}
 		activated
 	}
 
@@ -3715,7 +4827,24 @@ impl<'runtime> Ui<'runtime> {
 		let id = widget_hash(label, state.layout.top().map(|s| s.outer));
 		let popup_id = widget_hash(&popup_label, None);
 
-		let (rect, clip) = allocate_widget(state, style.padding);
+		// In a Row scope (menu bar) the label cell hugs the text width;
+		// in Column flow the menu occupies a full row as before.
+		let (rect, clip) = if state
+			.layout
+			.top()
+			.is_some_and(|s| matches!(s.layout.direction, UiDirection::Row))
+		{
+			let clip = state.layout.top().map(|s| s.clip()).unwrap_or_default();
+			let Some(scope) = state.layout.top_mut() else {
+				return false;
+			};
+			let cell_w = ((label.len() as f32 * style.font_size * 0.55 + 16.0 * state.content_scale)
+				.ceil() as u32)
+				.max(1);
+			(scope.allocate(cell_w, scope.inner.h.max(1)), clip)
+		} else {
+			allocate_widget(state, style.padding)
+		};
 		state.focusables.push(id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered && state.input.l_pressed {
@@ -3729,6 +4858,11 @@ impl<'runtime> Ui<'runtime> {
 				state.popup_open = popup_id;
 				state.popup_anchor = rect;
 			}
+		} else if hovered && state.popup_open != 0 && state.popup_open != popup_id {
+			// Bar scrubbing — hovering a sibling label while a menu is
+			// open moves the open menu without another click.
+			state.popup_open = popup_id;
+			state.popup_anchor = rect;
 		}
 		if hovered {
 			state.hovered = id;
@@ -3770,6 +4904,7 @@ impl<'runtime> Ui<'runtime> {
 		if !open {
 			return false;
 		}
+		state.popup_measure_id = popup_id;
 		self.begin_popup(
 			&popup_label,
 			UiPopupConfig {
@@ -3781,9 +4916,31 @@ impl<'runtime> Ui<'runtime> {
 		)
 	}
 
-	/// End a menu opened by [`Ui::menu`].
+	/// End a menu opened by [`Ui::menu`]. Measures the emitted items and
+	/// patches the popup's background/outline to hug them; the measured
+	/// height feeds `begin_popup`'s auto-height path next frame.
 	pub fn end_menu(&mut self) {
+		let measured = self.state.as_mut().and_then(|state| {
+			state
+				.layout
+				.top()
+				.map(|scope| scope.cursor[1] - scope.outer.y + scope.layout.padding.bottom as i32)
+		});
 		self.end_popup();
+		if let (Some(state), Some(height)) = (self.state.as_mut(), measured) {
+			let height = height.max(1);
+			state.popup_measured.insert(state.popup_measure_id, height);
+			let start = state.popup_tail_start;
+			let end = (start + 2).min(state.popup_cmds.len());
+			for cmd in &mut state.popup_cmds[start..end] {
+				match cmd {
+					UiCmd::Rect { rect, .. } | UiCmd::RectOutline { rect, .. } => {
+						rect.h = height as u32;
+					}
+					_ => {}
+				}
+			}
+		}
 	}
 
 	// ── Tier 2: Dropdown ──────────────────────────────────────────────────────
@@ -3801,6 +4958,29 @@ impl<'runtime> Ui<'runtime> {
 		selected: &mut i32,
 		_config: UiDropdownConfig,
 	) -> bool {
+		self.dropdown_impl(label, None, items, selected)
+	}
+
+	/// Property-row dropdown — the button fills `rect`.
+	#[cfg(feature = "viewer")]
+	#[allow(dead_code)]
+	pub(crate) fn dropdown_field(
+		&mut self,
+		label: &str,
+		rect: PixelRect,
+		items: &[&str],
+		selected: &mut i32,
+	) -> bool {
+		self.dropdown_impl(label, Some(rect), items, selected)
+	}
+
+	fn dropdown_impl(
+		&mut self,
+		label: &str,
+		field: Option<PixelRect>,
+		items: &[&str],
+		selected: &mut i32,
+	) -> bool {
 		let Some(state) = self.state.as_mut() else {
 			return false;
 		};
@@ -3808,7 +4988,15 @@ impl<'runtime> Ui<'runtime> {
 		let id = widget_hash(label, state.layout.top().map(|s| s.outer));
 		let popup_id = widget_hash(&format!("__dd_{label}"), None);
 
-		let (rect, clip) = allocate_widget(state, style.padding);
+		let (rect, clip) = if let Some(rect) = field {
+			let clip = Self::compose_clip(state, rect);
+			if clip.w == 0 || clip.h == 0 {
+				return false;
+			}
+			(clip, clip)
+		} else {
+			allocate_widget(state, style.padding)
+		};
 		state.focusables.push(id);
 		let hovered = point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered {
@@ -4340,23 +5528,47 @@ impl<'runtime> Ui<'runtime> {
 	/// annotates; it is a no-op when nothing is hovered.
 	///
 	/// Donor: `oa::Ui::tooltip`.
-	pub fn tooltip(&mut self, text: &str, _config: UiTooltipConfig) {
+	pub fn tooltip(&mut self, text: &str, config: UiTooltipConfig) {
 		let Some(state) = self.state.as_mut() else {
 			return;
 		};
 		if state.hovered == 0 {
 			return;
 		}
+		state.tooltip_request = Some((state.hovered, text.to_string(), config));
+	}
+
+	/// `tooltip` bound to an exact widget — offers `text` only while the
+	/// pointer hovers `id`'s `rect`. Use when the describing call is not
+	/// the frame's last hovered widget.
+	pub fn tooltip_on(&mut self, id: &str, rect: PixelRect, text: &str, config: UiTooltipConfig) {
+		let Some(state) = self.state.as_mut() else {
+			return;
+		};
+		let widget_id = widget_hash(id, Some(rect));
+		if state.hovered != widget_id {
+			return;
+		}
+		state.tooltip_request = Some((widget_id, text.to_string(), config));
+	}
+
+	/// Draw the tooltip box near the pointer, clamped to the compose
+	/// bounds. Runs at `end_frame` so the box layers over every widget.
+	fn draw_tooltip(state: &mut UiState, text: &str, config: &UiTooltipConfig) {
 		let style = Self::current_style_ref(state).clone();
 		let px = state.input.pointer_x;
 		let py = state.input.pointer_y;
-		let pad = _config.padding;
-		let max_w = _config.max_width as u32;
-		let tip_h = (style.font_size + pad * 2.0) as u32;
+		let pad = config.padding;
+		let tip_w = (config.max_width.max(1.0) as u32).min(state.compose.width.max(1));
+		let tip_h = ((style.font_size + pad * 2.0).max(1.0) as u32).min(state.compose.height.max(1));
+		let x =
+			(px as i32 + config.gap as i32).clamp(0, (state.compose.width as i32 - tip_w as i32).max(0));
+		let y = (py as i32 - tip_h as i32 - config.gap as i32)
+			.clamp(0, (state.compose.height as i32 - tip_h as i32).max(0));
 		let tip_rect = PixelRect {
-			x: px as i32 + _config.gap as i32,
-			y: py as i32 - tip_h as i32 - _config.gap as i32,
-			w: max_w,
+			x,
+			y,
+			w: tip_w,
 			h: tip_h,
 		};
 		state.cmds.push(UiCmd::Rect {
@@ -4543,14 +5755,19 @@ impl<'runtime> Ui<'runtime> {
 			return false;
 		}
 		let widget_id = widget_hash(id, Some(rect));
+		if enabled {
+			state.focusables.push(widget_id);
+		}
 		let hovered = enabled && point_in_rect(state.input.pointer_x, state.input.pointer_y, rect);
 		if hovered {
 			state.hovered = widget_id;
 		}
 		if hovered && state.input.l_pressed {
+			state.focused = widget_id;
 			state.pressed = widget_id;
 		}
-		let activated = hovered && state.input.l_released && state.pressed == widget_id;
+		let activated = (hovered && state.input.l_released && state.pressed == widget_id)
+			|| take_activate(state, widget_id);
 		let held = enabled && state.pressed == widget_id && state.input.pointer_down;
 		let hover_mix = animate_hover(state, widget_id, hovered);
 		let window_control = style_kind == UiIconButtonStyle::WindowControl;
@@ -4616,7 +5833,7 @@ impl<'runtime> Ui<'runtime> {
 			.clip(&rect);
 		if clip.w != 0 && clip.h != 0 {
 			icons::draw(
-				&mut state.cmds,
+				state,
 				rect,
 				clip,
 				icon,
@@ -4941,7 +6158,7 @@ impl<'runtime> Ui<'runtime> {
 		if hovered {
 			state.hovered = widget_id;
 		}
-		if hovered && state.input.pointer_down {
+		if state.input.l_pressed && point_in_rect(state.press_origin[0], state.press_origin[1], rect) {
 			state.pressed = widget_id;
 		}
 
@@ -5616,6 +6833,106 @@ impl<'runtime> Ui<'runtime> {
 		self.state.as_ref().and_then(|s| s.ime_rect)
 	}
 
+	#[cfg(feature = "viewer")]
+	pub(crate) fn imgui_text_input_area(&mut self, caret: PixelRect) {
+		if let Some(state) = self.state.as_mut() {
+			state.focused = 0;
+			state.ime_rect = Some(caret);
+		}
+	}
+
+	/// OS cursor shape requested by the hovered/dragging widget this frame.
+	///
+	/// Resets to [`UiCursor::Default`] at each `begin_frame`; the window
+	/// owner applies it after `end_frame`.
+	pub fn cursor(&self) -> UiCursor {
+		self
+			.state
+			.as_ref()
+			.map_or(UiCursor::Default, |s| s.frame_cursor)
+	}
+
+	/// Record a non-default OS cursor shape requested by a native ImGui widget.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn set_cursor(&mut self, cursor: UiCursor) {
+		if cursor != UiCursor::Default
+			&& let Some(state) = self.state.as_mut()
+		{
+			state.frame_cursor = cursor;
+		}
+	}
+
+	/// Push clipboard content for the focused text widget to read.
+	///
+	/// The window owner calls this with the OS clipboard text before routing
+	/// the Ctrl+V key event; widgets read it during the next frame.
+	pub fn provide_clipboard(&mut self, text: String) {
+		if let Some(state) = self.state.as_mut() {
+			state.clipboard = text;
+		}
+	}
+
+	/// Take a clipboard write requested by a widget this frame.
+	///
+	/// The window owner applies it to the OS clipboard after `end_frame`.
+	pub fn take_clipboard_write(&mut self) -> Option<String> {
+		self.state.as_mut().and_then(|s| s.clipboard_write.take())
+	}
+
+	/// Take a clipboard read requested by a widget this frame.
+	///
+	/// When true, the window owner should call `provide_clipboard` with the
+	/// current OS clipboard text after `end_frame`; the requesting widget
+	/// applies it as a value paste on the next frame.
+	pub fn take_clipboard_read(&mut self) -> bool {
+		let Some(state) = self.state.as_mut() else {
+			return false;
+		};
+		std::mem::replace(&mut state.clipboard_read, false)
+	}
+
+	/// Take a file-dialog request made by a widget this frame.
+	/// Request the window owner to open the OS file dialog for a path field.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn request_file_dialog(&mut self) {
+		if let Some(state) = self.state.as_mut() {
+			state.file_dialog_request = true;
+		}
+	}
+
+	/// True once after an `[…]` browse button was clicked.
+	///
+	/// When true, the window owner should open the OS file dialog and call
+	/// `set_file_dialog_result` when the user picks a path; the requesting
+	/// widget applies it on the next frame.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn take_file_dialog_request(&mut self) -> bool {
+		let Some(state) = self.state.as_mut() else {
+			return false;
+		};
+		std::mem::replace(&mut state.file_dialog_request, false)
+	}
+
+	/// Deliver the path the OS file dialog produced.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn set_file_dialog_result(&mut self, path: String) {
+		if let Some(state) = self.state.as_mut() {
+			state.file_dialog_result = Some(path);
+		}
+	}
+
+	/// Consume the pending file-dialog path, if any.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn take_file_dialog_result(&mut self) -> Option<String> {
+		self
+			.state
+			.as_mut()
+			.and_then(|state| state.file_dialog_result.take())
+	}
+
 	/// Emit positioned glyph quads from a pre-shaped buffer.
 	///
 	/// `glyphs` is a slice of `(x, y, codepoint, color_rgba)` values built by
@@ -5642,6 +6959,7 @@ impl<'runtime> Ui<'runtime> {
 		state: &mut UiState,
 		text: &str,
 		rect: PixelRect,
+		clip: PixelRect,
 		color: Color,
 		config: TextLayoutConfig,
 	) -> Result<()> {
@@ -5687,7 +7005,6 @@ impl<'runtime> Ui<'runtime> {
 		if bytes.is_empty() {
 			return Ok(());
 		}
-		let clip = rect;
 		let storage = state.runtime.create_storage(&bytes)?;
 		let glyph_idx = state.runtime.storage_descriptor_index(&storage)?;
 		let count = u32::try_from(bytes.len() / 48)
@@ -5712,7 +7029,20 @@ impl<'runtime> Ui<'runtime> {
 		color: Color,
 		config: TextLayoutConfig,
 	) {
-		if let Err(error) = Self::emit_text(state, text, rect, color, config)
+		Self::emit_text_or_record_clip(state, text, rect, rect, color, config);
+	}
+
+	/// `emit_text_or_record` with an explicit clip — scrolled text keeps its
+	/// field's crop instead of overflowing past the edge it scrolled away from.
+	fn emit_text_or_record_clip(
+		state: &mut UiState,
+		text: &str,
+		rect: PixelRect,
+		clip: PixelRect,
+		color: Color,
+		config: TextLayoutConfig,
+	) {
+		if let Err(error) = Self::emit_text(state, text, rect, clip, color, config)
 			&& state.recording_error.is_none()
 		{
 			state.recording_error = Some(error);
@@ -6167,6 +7497,32 @@ impl<'runtime> Ui<'runtime> {
 					)?;
 				}
 			}
+			UiCmd::ImGui {
+				vertex_buffer,
+				index_buffer,
+				clip,
+				first_index,
+				vertex_offset,
+				count,
+				push,
+				..
+			} => {
+				let Some(scissor) = Self::scissor_rect(state, *clip) else {
+					return Ok(());
+				};
+				let pipeline = &state.pipelines.imgui;
+				let stages = vk::ShaderStageFlagBits::VERTEX_BIT | vk::ShaderStageFlagBits::FRAGMENT_BIT;
+				// SAFETY: the upload validates each indexed draw against its
+				// buffers and snapshots those owners through frame retirement.
+				unsafe {
+					device.cmd_bind_pipeline(cmd_buf, vk::PipelineBindPoint::GRAPHICS, pipeline.raw())?;
+					device.cmd_bind_vertex_buffers(cmd_buf, 0, &[*vertex_buffer], &[0])?;
+					device.cmd_bind_index_buffer(cmd_buf, *index_buffer, 0, vk::IndexType::UINT16)?;
+					device.cmd_set_scissor(cmd_buf, 0, &[scissor])?;
+					device.cmd_push_constants(cmd_buf, pipeline.layout(), stages, 0, push)?;
+					device.cmd_draw_indexed(cmd_buf, *count, 1, *first_index, *vertex_offset, 0)?;
+				}
+			}
 			UiCmd::BlitRgba {
 				src_w,
 				src_h,
@@ -6396,6 +7752,7 @@ impl<'runtime> Ui<'runtime> {
 			state.text_atlas.clone(),
 			state.frame_matrices.clone(),
 			state.frame_textures.clone(),
+			state.frame_geometry.clone(),
 			state.frame_storages.clone(),
 			bindings.clone(),
 		);
@@ -6461,6 +7818,7 @@ impl<'runtime> Ui<'runtime> {
 			state.text_atlas.clone(),
 			state.frame_matrices.clone(),
 			state.frame_textures.clone(),
+			state.frame_geometry.clone(),
 			state.frame_storages.clone(),
 			bindings.clone(),
 		));
@@ -6806,3 +8164,174 @@ fn write_i32(buf: &mut [u8], offset: usize, val: i32) {
 fn write_f32(buf: &mut [u8], offset: usize, val: f32) {
 	buf[offset..offset + 4].copy_from_slice(&val.to_bits().to_ne_bytes());
 }
+
+// ── Text editing ─────────────────────────────────────────────────────────────
+
+/// Key press queued for the focused widget's editing shortcuts.
+struct UiKeyPress {
+	key: Key,
+	shift: bool,
+	ctrl: bool,
+}
+
+/// Per-widget single-line text-editing session. `caret`/`anchor` are byte
+/// offsets kept on char boundaries; a collapsed caret has `anchor == caret`.
+/// `scroll_x` is the horizontal offset applied to the text inside its field;
+/// `blink_ms` resets on every caret move/edit so the caret is solid while
+/// actively typing.
+#[derive(Clone, Default)]
+struct UiTextEdit {
+	caret: usize,
+	anchor: usize,
+	undo: Option<String>,
+	scroll_x: f32,
+	blink_ms: f32,
+}
+
+impl UiTextEdit {
+	fn sel(&self) -> std::ops::Range<usize> {
+		self.caret.min(self.anchor)..self.caret.max(self.anchor)
+	}
+
+	fn move_caret(&mut self, pos: usize, extend: bool) {
+		self.caret = pos;
+		if !extend {
+			self.anchor = pos;
+		}
+		self.blink_ms = 0.0;
+	}
+
+	fn delete_sel(&mut self, value: &mut String) -> bool {
+		if self.caret == self.anchor {
+			return false;
+		}
+		let range = self.sel();
+		value.replace_range(range.clone(), "");
+		self.caret = range.start;
+		self.anchor = range.start;
+		self.blink_ms = 0.0;
+		true
+	}
+
+	fn insert(&mut self, value: &mut String, text: &str) {
+		self.delete_sel(value);
+		value.insert_str(self.caret, text);
+		self.caret += text.len();
+		self.anchor = self.caret;
+		self.blink_ms = 0.0;
+	}
+
+	fn backspace(&mut self, value: &mut String) -> bool {
+		if self.delete_sel(value) {
+			return true;
+		}
+		if self.caret == 0 {
+			return false;
+		}
+		let prev = text_prev_boundary(value, self.caret);
+		value.replace_range(prev..self.caret, "");
+		self.caret = prev;
+		self.anchor = prev;
+		self.blink_ms = 0.0;
+		true
+	}
+
+	fn delete_forward(&mut self, value: &mut String) -> bool {
+		if self.delete_sel(value) {
+			return true;
+		}
+		if self.caret >= value.len() {
+			return false;
+		}
+		let next = text_next_boundary(value, self.caret);
+		value.replace_range(self.caret..next, "");
+		self.blink_ms = 0.0;
+		true
+	}
+
+	/// Snap caret/anchor back inside `value` after it changed externally.
+	fn clamp(&mut self, value: &str) {
+		self.caret = text_boundary_before(value, self.caret);
+		self.anchor = text_boundary_before(value, self.anchor);
+	}
+}
+
+fn text_prev_boundary(value: &str, offset: usize) -> usize {
+	value[..offset]
+		.chars()
+		.next_back()
+		.map_or(0, |c| offset - c.len_utf8())
+}
+
+fn text_next_boundary(value: &str, offset: usize) -> usize {
+	value[offset..]
+		.chars()
+		.next()
+		.map_or(value.len(), |c| offset + c.len_utf8())
+}
+
+fn text_boundary_before(value: &str, offset: usize) -> usize {
+	let mut i = offset.min(value.len());
+	while !value.is_char_boundary(i) {
+		i -= 1;
+	}
+	i
+}
+
+fn text_word_left(value: &str, offset: usize) -> usize {
+	let mut i = offset;
+	while i > 0 && !value[..i].chars().next_back().unwrap().is_alphanumeric() {
+		i = text_prev_boundary(value, i);
+	}
+	while i > 0 && value[..i].chars().next_back().unwrap().is_alphanumeric() {
+		i = text_prev_boundary(value, i);
+	}
+	i
+}
+
+fn text_word_right(value: &str, offset: usize) -> usize {
+	let mut i = offset;
+	while i < value.len() && !value[i..].chars().next().unwrap().is_alphanumeric() {
+		i = text_next_boundary(value, i);
+	}
+	while i < value.len() && value[i..].chars().next().unwrap().is_alphanumeric() {
+		i = text_next_boundary(value, i);
+	}
+	i
+}
+
+/// X position of the caret at `offset` in shaped text, relative to the text
+/// origin — the glyph boundary whose cluster starts at or after `offset`.
+fn caret_x(glyphs: &[text::PositionedGlyph], offset: usize) -> f32 {
+	let mut end = 0.0;
+	for glyph in glyphs {
+		if glyph.cluster as usize >= offset {
+			return glyph.x;
+		}
+		end = glyph.x + glyph.advance;
+	}
+	end
+}
+
+/// Byte offset of the caret boundary nearest `x` in shaped text.
+fn offset_at_x(glyphs: &[text::PositionedGlyph], len: usize, x: f32) -> usize {
+	let mut best = (0usize, x.abs());
+	for glyph in glyphs {
+		let d = (glyph.x - x).abs();
+		if d < best.1 {
+			best = (glyph.cluster as usize, d);
+		}
+	}
+	if let Some(last) = glyphs.last() {
+		let end = last.x + last.advance;
+		let d = (end - x).abs();
+		if d < best.1 {
+			best = (len, d);
+		}
+	}
+	best.0
+}
+
+#[cfg(test)]
+#[path = "../../../test/rs/lib/render/ui_unit.rs"]
+mod unit_tests;

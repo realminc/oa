@@ -246,5 +246,5 @@ impl fmt::Debug for Event {
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/event_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/event_unit.rs"]
 mod tests;

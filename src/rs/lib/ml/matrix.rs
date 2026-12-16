@@ -118,7 +118,7 @@ pub use rope::rope;
 pub(in crate::ml) use rope::rope_backward;
 pub(in crate::ml) use upsample::upsample_2d_backward;
 pub use upsample::{UpsampleMode, upsample_2d};
-pub use vq::{VqEmaState, detach, vq_assign, vq_ema_update, vq_lookup};
+pub use vq::{VqEmaState, detach, vq_assign, vq_ema_update, vq_ema_update_inplace, vq_lookup};
 
 pub use swiglu::{silu_mul, swiglu};
 pub(in crate::ml) use swiglu::{silu_mul_backward, swiglu_backward};

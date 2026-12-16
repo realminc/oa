@@ -103,7 +103,9 @@ pub(in crate::runtime) use device::logical::timestamp::TimestampPair;
 pub(crate) use device::logical::video::NativeDecodedFrame;
 #[cfg(feature = "video")]
 pub(in crate::runtime) use device::logical::video::{DecodeSession, EncodeSession};
-pub(crate) use device::logical::{SceneDrawCmd, SceneGridDraw, ScenePostDraw, SceneShadowDraw};
+pub(crate) use device::logical::{
+	SceneDrawCmd, SceneGridDraw, ScenePostDraw, SceneSelectionMaskDraw, SceneShadowDraw,
+};
 pub(in crate::runtime) use instance::Instance;
 #[cfg(feature = "window")]
 pub use presentation::PresentationSurface;
@@ -117,13 +119,14 @@ pub(crate) use device::logical::pipeline::ui::{UiLayouts, UiPipelines};
 pub(crate) use device::logical::pipeline::{GraphicsPipeline, decode_spirv_bytes};
 
 pub(crate) use device::logical::image::{NativeRgbaImage, RenderTarget};
+pub(crate) use device::logical::transparency::SceneTransparency;
 
 #[cfg(test)]
-#[path = "../../../test/rs/runtime/bounded_add_unit.rs"]
+#[path = "../../../test/rs/lib/runtime/bounded_add_unit.rs"]
 mod bounded_add_unit;
 
 #[cfg(test)]
-#[path = "../../../test/rs/runtime/compatibility_runtime_unit.rs"]
+#[path = "../../../test/rs/lib/runtime/compatibility_runtime_unit.rs"]
 mod compatibility_runtime_unit;
 
 #[cfg(feature = "window")]

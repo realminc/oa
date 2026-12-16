@@ -368,5 +368,5 @@ fn pack_rgba(
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/vision/screen_capture_unit.rs"]
+#[path = "../../../../../test/rs/lib/vision/screen_capture_unit.rs"]
 mod tests;

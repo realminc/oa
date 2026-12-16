@@ -9,7 +9,7 @@
 use crate::{
 	Error, Result,
 	core::transform::Transform,
-	vlm::{Mat4, Vec3},
+	vlm::{Mat4, Ray, Vec3, Viewport},
 };
 
 /// Projection kind for a [`Camera`].
@@ -17,6 +17,57 @@ use crate::{
 pub enum CameraProjection {
 	Perspective,
 	Orthographic,
+}
+
+/// Physical sensor dimensions (filmback / camera aperture) in millimeters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraFilmback {
+	pub name: &'static str,
+	pub sensor_width_mm: f32,
+	pub sensor_height_mm: f32,
+}
+
+impl CameraFilmback {
+	pub const FULL_FRAME_35MM: Self = Self {
+		name: "35mm Full Frame",
+		sensor_width_mm: 36.0,
+		sensor_height_mm: 24.0,
+	};
+	pub const SUPER_35MM: Self = Self {
+		name: "Super 35mm",
+		sensor_width_mm: 24.89,
+		sensor_height_mm: 18.66,
+	};
+	pub const APS_C: Self = Self {
+		name: "APS-C",
+		sensor_width_mm: 23.5,
+		sensor_height_mm: 15.6,
+	};
+	pub const DIGITAL_16_9: Self = Self {
+		name: "16:9 Digital",
+		sensor_width_mm: 36.0,
+		sensor_height_mm: 20.25,
+	};
+	pub const MICRO_FOUR_THIRDS: Self = Self {
+		name: "Micro 4/3",
+		sensor_width_mm: 17.3,
+		sensor_height_mm: 13.0,
+	};
+	pub const IMAX_70MM: Self = Self {
+		name: "IMAX 70mm",
+		sensor_width_mm: 70.41,
+		sensor_height_mm: 52.63,
+	};
+
+	/// Standard cinema and photography filmback presets.
+	pub const PRESETS: [Self; 6] = [
+		Self::FULL_FRAME_35MM,
+		Self::SUPER_35MM,
+		Self::APS_C,
+		Self::DIGITAL_16_9,
+		Self::MICRO_FOUR_THIRDS,
+		Self::IMAX_70MM,
+	];
 }
 
 /// Semantic camera value.
@@ -40,7 +91,11 @@ pub struct Camera {
 	zoom: f32,
 	offset_x: f32,
 	offset_y: f32,
-	/// Pivot used by the orbit helpers.
+	/// Physical sensor width in millimeters (default: 35mm full-frame = 36 mm).
+	sensor_width_mm: f32,
+	/// Physical sensor height in millimeters (default: 35mm full-frame = 24 mm).
+	sensor_height_mm: f32,
+	/// Pivot used by the orbit helpers and Depth of Field `Aim` focus mode.
 	orbit_target: Vec3,
 }
 
@@ -101,11 +156,9 @@ impl Camera {
 			zoom: 1.0,
 			offset_x: 0.0,
 			offset_y: 0.0,
-			orbit_target: Vec3 {
-				x: 0.0,
-				y: 0.0,
-				z: 0.0,
-			},
+			sensor_width_mm: CameraFilmback::FULL_FRAME_35MM.sensor_width_mm,
+			sensor_height_mm: CameraFilmback::FULL_FRAME_35MM.sensor_height_mm,
+			orbit_target: target,
 		}
 	}
 
@@ -143,6 +196,8 @@ impl Camera {
 			zoom: 1.0,
 			offset_x: 0.0,
 			offset_y: 0.0,
+			sensor_width_mm: CameraFilmback::FULL_FRAME_35MM.sensor_width_mm,
+			sensor_height_mm: CameraFilmback::FULL_FRAME_35MM.sensor_height_mm,
 			orbit_target: Vec3 {
 				x: 0.0,
 				y: 0.0,
@@ -263,20 +318,82 @@ impl Camera {
 		self.zoom
 	}
 
+	// ── Physical filmback & lens optics ──────────────────────────────────────
+
+	/// Return the physical sensor width in millimeters.
+	pub const fn sensor_width_mm(&self) -> f32 {
+		self.sensor_width_mm
+	}
+
+	/// Return the physical sensor height in millimeters.
+	pub const fn sensor_height_mm(&self) -> f32 {
+		self.sensor_height_mm
+	}
+
+	/// Return the equivalent focal length in millimeters derived from the
+	/// current vertical FOV and sensor height (`f = H / (2 * tan(fov_y / 2))`).
+	pub fn focal_length_mm(&self) -> f32 {
+		let half_tan = (self.fov_y.clamp(1.0, 179.0) * 0.5).to_radians().tan();
+		(self.sensor_height_mm / (2.0 * half_tan.max(1.0e-5))).clamp(1.0, 2000.0)
+	}
+
+	/// Set the focal length in millimeters, updating `fov_y` for the active
+	/// filmback sensor height.
+	pub fn set_focal_length_mm(&mut self, focal_length_mm: f32) {
+		if !focal_length_mm.is_finite() || focal_length_mm <= 0.0 {
+			return;
+		}
+		let f = focal_length_mm.clamp(4.0, 1000.0);
+		let fov = (2.0 * (self.sensor_height_mm / (2.0 * f)).atan()).to_degrees();
+		self.fov_y = fov.clamp(5.0, 150.0);
+	}
+
+	/// Update the physical sensor dimensions in millimeters while preserving
+	/// the current mounted focal length (adjusting `fov_y` for crop factor,
+	/// matching Unreal CineCamera and Maya Physical Camera).
+	pub fn set_sensor_size_mm(&mut self, width_mm: f32, height_mm: f32) {
+		if !width_mm.is_finite() || !height_mm.is_finite() || width_mm <= 0.0 || height_mm <= 0.0 {
+			return;
+		}
+		let focal = self.focal_length_mm();
+		self.sensor_width_mm = width_mm.clamp(1.0, 200.0);
+		self.sensor_height_mm = height_mm.clamp(1.0, 200.0);
+		self.set_focal_length_mm(focal);
+	}
+
+	/// Apply a named filmback preset, preserving the mounted focal length.
+	pub fn set_filmback(&mut self, filmback: CameraFilmback) {
+		self.set_sensor_size_mm(filmback.sensor_width_mm, filmback.sensor_height_mm);
+	}
+
+	/// Return the matching filmback preset, if any.
+	pub fn matching_filmback(&self) -> Option<CameraFilmback> {
+		CameraFilmback::PRESETS.into_iter().find(|preset| {
+			(preset.sensor_width_mm - self.sensor_width_mm).abs() < 0.05
+				&& (preset.sensor_height_mm - self.sensor_height_mm).abs() < 0.05
+		})
+	}
+
+	/// Return the orbit/aim pivot point.
+	pub const fn orbit_target(&self) -> Vec3 {
+		self.orbit_target
+	}
+
+	/// Return the Euclidean distance from the camera eye to the orbit/aim target.
+	pub fn aim_distance(&self) -> f32 {
+		(self.transform.position() - self.orbit_target).length()
+	}
+
 	// ── Matrix derivation ─────────────────────────────────────────────────────
 
 	/// Compute the row-vector view matrix from the placement transform.
 	///
-	/// The camera faces its local -Z axis (OA convention). Returns an identity
-	/// view when the forward vector is degenerate.
+	/// The camera faces its local -Z axis and uses its local +Y axis as up
+	/// (OA convention), supporting exact top/bottom views and camera roll.
 	pub fn get_view_matrix(&self) -> Mat4 {
 		let eye = self.transform.position();
 		let fwd = self.transform.forward();
-		let up = Vec3 {
-			x: 0.0,
-			y: 1.0,
-			z: 0.0,
-		};
+		let up = self.transform.up();
 		let center = Vec3 {
 			x: eye.x + fwd.x,
 			y: eye.y + fwd.y,
@@ -315,6 +432,45 @@ impl Camera {
 		self.get_view_matrix() * self.get_projection_matrix()
 	}
 
+	/// Cast a world-space ray through viewport pixel `(x, y)`.
+	///
+	/// Unprojects the pixel at the near and far depth planes and returns the
+	/// ray through both points, which is correct for both perspective and
+	/// orthographic projections. `x`, `y` are physical pixels in `viewport`'s
+	/// top-origin coordinate space. `tolerance` is the singularity tolerance
+	/// forwarded to [`Viewport::try_unproject`].
+	///
+	/// The camera's projection carries the Vulkan raster Y flip
+	/// (`m[1][1] < 0`), while `try_unproject` pairs top-origin pixels with
+	/// unflipped NDC. The pixel row is mirrored here so the ray matches the
+	/// rasterized image.
+	///
+	/// Returns `None` when `viewport` is invalid, the view-projection matrix
+	/// is singular, or the ray is degenerate.
+	pub fn try_view_ray(&self, viewport: Viewport, x: f32, y: f32, tolerance: f32) -> Option<Ray> {
+		let world_view_projection = self.get_view_projection_matrix();
+		let flipped_y = 2.0 * viewport.y + viewport.height - y;
+		let near = viewport.try_unproject(
+			Vec3 {
+				x,
+				y: flipped_y,
+				z: viewport.min_depth,
+			},
+			world_view_projection,
+			tolerance,
+		)?;
+		let far = viewport.try_unproject(
+			Vec3 {
+				x,
+				y: flipped_y,
+				z: viewport.max_depth,
+			},
+			world_view_projection,
+			tolerance,
+		)?;
+		Ray::try_new(near, far - near)
+	}
+
 	// ── Orbit helpers ─────────────────────────────────────────────────────────
 
 	/// Set the orbit pivot.
@@ -333,16 +489,10 @@ impl Camera {
 				y: dir.y / len,
 				z: dir.z / len,
 			};
+			let up = self.transform.up();
 			let new_pos = self.orbit_target + normalized * distance;
 			self.transform.set_position(new_pos);
-			self.transform.look_at(
-				self.orbit_target,
-				Vec3 {
-					x: 0.0,
-					y: 1.0,
-					z: 0.0,
-				},
-			);
+			self.transform.look_at(self.orbit_target, up);
 		}
 	}
 

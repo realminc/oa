@@ -110,8 +110,16 @@ fn install_pinch_watch() {
 pub fn window_pixel_scale(window: &sdl3::video::Window) -> (f32, f32) {
 	let (lw, lh) = window.size();
 	let (pw, ph) = window.size_in_pixels();
-	let sx = if lw > 0 { pw as f32 / lw as f32 } else { 1.0 };
-	let sy = if lh > 0 { ph as f32 / lh as f32 } else { 1.0 };
+	let sx = if lw > 0 && pw > 0 {
+		pw as f32 / lw as f32
+	} else {
+		1.0
+	};
+	let sy = if lh > 0 && ph > 0 {
+		ph as f32 / lh as f32
+	} else {
+		1.0
+	};
 	(sx, sy)
 }
 

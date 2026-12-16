@@ -149,6 +149,9 @@ const UI_CANVAS_GRID_VERT: &str = "src/slang/ui/canvas_grid.vert.slang";
 const UI_CANVAS_GRID_FRAG: &str = "src/slang/ui/canvas_grid.frag.slang";
 const RENDER_SURFACE_MATERIAL: &str = "src/slang/render/surface_material.slang";
 const RENDER_SCENE_SHADOW_FRAG: &str = "src/slang/render/scene_shadow.frag.slang";
+const RENDER_SELECTION_MASK_FRAG: &str = "src/slang/render/selection_mask.frag.slang";
+const RENDER_SCENE_GBUFFER_FRAG: &str = "src/slang/render/scene_gbuffer.frag.slang";
+const RENDER_SCENE_PEEL_FRAG: &str = "src/slang/render/scene_peel.frag.slang";
 const RENDER_SURFACE_FRAG: &str = "src/slang/render/surface.frag.slang";
 
 const UI_RASTER_FULLSCREEN_VERT: &str = "src/slang/ui/fullscreen.vert.slang";
@@ -240,7 +243,11 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		RENDER_UNLIT_FRAG,
 		RENDER_SURFACE_VERT,
 		RENDER_SURFACE_MATERIAL,
+		"src/slang/render/surface_push.slang",
 		RENDER_SCENE_SHADOW_FRAG,
+		RENDER_SELECTION_MASK_FRAG,
+		RENDER_SCENE_GBUFFER_FRAG,
+		RENDER_SCENE_PEEL_FRAG,
 		RENDER_SURFACE_FRAG,
 		RENDER_SCENE_GRID_VERT,
 		RENDER_SCENE_GRID_FRAG,
@@ -700,6 +707,38 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		&render_build,
 	)?;
 	build_graphics_shader(
+		"selection_mask_frag",
+		RENDER_SELECTION_MASK_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_gbuffer_frag",
+		RENDER_SCENE_GBUFFER_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_peel_frag",
+		RENDER_SCENE_PEEL_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader_variant(
+		"scene_peel_msaa_frag",
+		RENDER_SCENE_PEEL_FRAG,
+		"fragment",
+		Some("PEEL_MULTISAMPLE"),
+		&render_build,
+	)?;
+	build_graphics_shader_variant(
+		"scene_peel_composite_frag",
+		RENDER_SURFACE_FRAG,
+		"fragment",
+		Some("SURFACE_PEEL_COMPOSITE"),
+		&render_build,
+	)?;
+	build_graphics_shader(
 		"scene_grid_vert",
 		RENDER_SCENE_GRID_VERT,
 		"vertex",
@@ -797,6 +836,12 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 			"fragment",
 			UI_RASTER_RECT_OUTLINES_FRAG,
 		),
+	] {
+		build_graphics_shader(stem, source, stage, &ui_build)?;
+	}
+	for (stem, stage, source) in [
+		("ui_imgui_vert", "vertex", "src/slang/ui/imgui.vert.slang"),
+		("ui_imgui_frag", "fragment", "src/slang/ui/imgui.frag.slang"),
 	] {
 		build_graphics_shader(stem, source, stage, &ui_build)?;
 	}
@@ -968,6 +1013,16 @@ fn build_graphics_shader(
 	stage: &str,
 	build: &ShaderBuild<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+	build_graphics_shader_variant(stem, source, stage, None, build)
+}
+
+fn build_graphics_shader_variant(
+	stem: &str,
+	source: &str,
+	stage: &str,
+	define: Option<&str>,
+	build: &ShaderBuild<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
 	let spirv = build.output_directory.join(format!("render_{stem}.spv"));
 	if build.stub {
 		return write_stub_spirv(&spirv);
@@ -982,6 +1037,7 @@ fn build_graphics_shader(
 	};
 	let output = Command::new(build.slangc)
 		.arg(source)
+		.args(define.map(|name| format!("-D{name}=1")))
 		.args([
 			"-entry",
 			"main",
@@ -1732,5 +1788,5 @@ fn require_equal(actual: &Value, expected: &Value, label: &str) -> Result<(), St
 }
 
 #[cfg(test)]
-#[path = "test/rs/runtime/build_profile_unit.rs"]
+#[path = "test/rs/lib/runtime/build_profile_unit.rs"]
 mod build_profile_tests;

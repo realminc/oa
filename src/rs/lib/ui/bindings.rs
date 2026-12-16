@@ -46,6 +46,14 @@ impl UiFrameBindings {
 		let mut bindings = Vec::with_capacity(commands.len());
 		for command in commands {
 			let indices: Vec<u32> = match command {
+				#[cfg(feature = "viewer")]
+				UiCmd::ImGui { view, .. } => {
+					bindings.push(CmdBinding::Image {
+						view: *view,
+						sampler: layouts.samplers[1],
+					});
+					continue;
+				}
 				UiCmd::BlitRgba { view, linear, .. } => {
 					bindings.push(CmdBinding::Image {
 						view: *view,

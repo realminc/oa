@@ -12,7 +12,7 @@
 #define OA_LIGHTS_SLANG
 
 static const int MAX_DIRECTIONAL_LIGHTS = 8;
-static const int MAX_POINT_LIGHTS       = 4;
+static const int MAX_POINT_LIGHTS       = 16;
 
 // ── Light structures (std140 layout) ─────────────────────────────────────────
 
@@ -42,19 +42,35 @@ struct SceneLights {
 	float3           camera_position; // world-space GLB preview eye
 	int              use_key_shadow;
 	row_major float4x4 key_view_projection;
+	float4 orthographic_view; // xyz toward camera, w set for orthographic projection
+	float ground_shadow_softness; // floor filter spacing in shadow-map texels
+	float tone_mapping_strength; // scene resolve blend, 0 to 1
+	float ambient_occlusion_softness; // bilateral filter spacing in pixels
+	float bloom_strength; // HDR bloom additive strength
+	float bloom_threshold; // HDR bloom soft-knee luminance threshold
+	float indirect_strength; // screen-space indirect bounce strength
+	float indirect_radius; // screen-space indirect sampling radius multiplier
+	float ssr_strength; // screen-space specular reflection strength
+	row_major float4x4 view_projection; // camera world-to-clip matrix for SSR
+	float4 gi_grid_min; // xyz = probe grid min, w = world GI strength
+	float4 gi_grid_inv_cell; // xyz = 1 / cell_size, w = mean cell_size
+	int4 gi_grid_dims; // xyz = probe counts (nx, ny, nz), w = world GI enabled (0/1)
+	float4 ssr_params; // x = max_roughness, y = max_distance, z = thickness_scale, w = reserved
+	float4 dof_params; // x = focus_distance, y = coc_scale_px, z = max_blur_px, w = aperture_blades
 };
 
 // ── Distance attenuation ──────────────────────────────────────────────────────
 
 // Smooth window falloff matching Unreal / Filament:
-//   atten = (1 - (d/r)^4)^2 / (d^2 + 1)
-// Falls to 0 at d == r; 1 at d == 0.
+//   atten = (1 - (d/r)^4)^2 / (d^2 + soft^2)
+// Falls to 0 at d == r; soft radius scales with the light's influence range.
 float point_attenuation(float dist_sq, float radius) {
 	if (radius <= 0.0) { return 1.0 / (dist_sq + 1.0); }
 	float r2 = radius * radius;
-	float t  = dist_sq / (r2 * r2);       // (d/r)^4
-	float w  = saturate(1.0 - t);
-	return (w * w) / (dist_sq + 1.0);
+	float ratio = dist_sq / max(r2, 1e-8);
+	float w = saturate(1.0 - ratio * ratio);
+	float soft_sq = max(r2 * 0.015, 1e-6);
+	return (w * w) / (dist_sq + soft_sq);
 }
 
 // ── Directional light contribution ───────────────────────────────────────────
@@ -66,19 +82,15 @@ float3 evaluate_directional(
 	float3           base_color,
 	float3           f0,
 	float            alpha,
-	float            metalness
+	float            metalness,
+	float            diffuse_roughness,
+	float4           tangent,
+	float4           scattering,
+	float3           wrap,
+	float4           fuzz
 ) {
 	float3 l = normalize(light.direction);
-	float  n_dot_l = saturate(dot(normal, l));
-	if (n_dot_l <= 0.0) return float3(0.0, 0.0, 0.0);
-
-	float3 h       = normalize(view_dir + l);
-	float  n_dot_v = saturate(dot(normal, view_dir));
-	float  n_dot_h = saturate(dot(normal, h));
-	float  v_dot_h = saturate(dot(view_dir, h));
-
-	// brdf_direct already multiplies by n_dot_l
-	float3 brdf = brdf_direct(base_color, f0, n_dot_v, n_dot_l, n_dot_h, v_dot_h, alpha, metalness);
+	float3 brdf = brdf_direct(base_color, f0, normal, view_dir, l, alpha, metalness, diffuse_roughness, tangent, scattering, wrap, fuzz);
 	return brdf * light.color * light.intensity;
 }
 
@@ -92,21 +104,18 @@ float3 evaluate_point(
 	float3     base_color,
 	float3     f0,
 	float      alpha,
-	float      metalness
+	float      metalness,
+	float      diffuse_roughness,
+	float4     tangent,
+	float4     scattering,
+	float3     wrap,
+	float4     fuzz
 ) {
 	float3 delta  = light.position - surface_pos;
 	float  dist_sq = dot(delta, delta);
 	float3 l       = delta / sqrt(max(dist_sq, 1e-8));
-	float  n_dot_l = saturate(dot(normal, l));
-	if (n_dot_l <= 0.0) return float3(0.0, 0.0, 0.0);
-
-	float  atten   = point_attenuation(dist_sq, light.radius);
-	float3 h       = normalize(view_dir + l);
-	float  n_dot_v = saturate(dot(normal, view_dir));
-	float  n_dot_h = saturate(dot(normal, h));
-	float  v_dot_h = saturate(dot(view_dir, h));
-
-	float3 brdf = brdf_direct(base_color, f0, n_dot_v, n_dot_l, n_dot_h, v_dot_h, alpha, metalness);
+	float atten = point_attenuation(dist_sq, light.radius);
+	float3 brdf = brdf_direct(base_color, f0, normal, view_dir, l, alpha, metalness, diffuse_roughness, tangent, scattering, wrap, fuzz);
 	return brdf * light.color * light.intensity * atten;
 }
 
@@ -121,7 +130,12 @@ float3 evaluate_all_lights(
 	float3      f0,
 	float       alpha,
 	float       metalness,
-	float       key_visibility = 1.0
+	float       key_visibility = 1.0,
+	float       diffuse_roughness = 0.0,
+	float4      tangent = float4(0.0),
+	float4      scattering = float4(0.0),
+	float3      wrap = float3(0.0),
+	float4      fuzz = float4(0.0, 0.0, 0.0, -1.0)
 ) {
 	float3 radiance = float3(0.0, 0.0, 0.0);
 
@@ -129,7 +143,7 @@ float3 evaluate_all_lights(
 	for (int i = 0; i < num_dir; ++i)	{
 		radiance += evaluate_directional(
 			lights.directional[i], normal, view_dir,
-			base_color, f0, alpha, metalness
+			base_color, f0, alpha, metalness, diffuse_roughness, tangent, scattering, wrap, fuzz
 		) * (i == 0 ? key_visibility : 1.0);
 	}
 
@@ -137,7 +151,7 @@ float3 evaluate_all_lights(
 	for (int j = 0; j < num_pt; ++j) {
 		radiance += evaluate_point(
 			lights.point[j], surface_pos, normal, view_dir,
-			base_color, f0, alpha, metalness
+			base_color, f0, alpha, metalness, diffuse_roughness, tangent, scattering, wrap, fuzz
 		);
 	}
 

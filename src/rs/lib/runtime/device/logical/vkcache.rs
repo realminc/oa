@@ -1008,5 +1008,5 @@ pub(in crate::runtime) mod jit {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/vkcache_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/vkcache_unit.rs"]
 mod tests;

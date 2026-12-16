@@ -36,10 +36,12 @@ pub struct Transform {
 	scale: Vec3,
 	/// Dimensionless row-basis shear factors: XY, XZ, and YZ.
 	shear: Vec3,
+	/// Optional local-space rotation/scale pivot (`T(-pivot) * S * Shear * R * T(pivot) * T(translation)`).
+	pivot: Vec3,
 }
 
 impl Default for Transform {
-	/// Identity transform: zero translation, identity rotation, unit scale, no shear.
+	/// Identity transform: zero translation, identity rotation, unit scale, no shear, zero pivot.
 	fn default() -> Self {
 		Self {
 			translation: Vec3::default(),
@@ -50,6 +52,7 @@ impl Default for Transform {
 				z: 1.0,
 			},
 			shear: Vec3::default(),
+			pivot: Vec3::default(),
 		}
 	}
 }
@@ -66,6 +69,7 @@ impl Transform {
 			rotation: rotation.try_normalized().unwrap_or(Quat::identity()),
 			scale,
 			shear,
+			pivot: Vec3::default(),
 		}
 	}
 
@@ -91,6 +95,21 @@ impl Transform {
 		self.shear = shear;
 	}
 
+	/// Set the local-space rotation and scale pivot.
+	pub fn set_pivot(&mut self, pivot: Vec3) {
+		self.pivot = pivot;
+	}
+
+	/// Update the local-space pivot while keeping [`Self::get_matrix`] unchanged.
+	///
+	/// For identity rotation/scale/shear this leaves [`Self::position`] unchanged;
+	/// otherwise it compensates translation so the composed world pose does not jump.
+	pub fn set_pivot_preserving_matrix(&mut self, pivot: Vec3) {
+		let matrix = self.get_matrix();
+		self.pivot = pivot;
+		let _ = self.set_matrix(matrix);
+	}
+
 	// ── Getters ───────────────────────────────────────────────────────────────
 
 	/// Return the translation.
@@ -111,6 +130,11 @@ impl Transform {
 	/// Return the row-basis shear (XY, XZ, YZ).
 	pub const fn shear(&self) -> Vec3 {
 		self.shear
+	}
+
+	/// Return the local-space rotation and scale pivot.
+	pub const fn pivot(&self) -> Vec3 {
+		self.pivot
 	}
 
 	// ── Derived directions (OA: camera-forward = -Z) ──────────────────────────
@@ -189,16 +213,26 @@ impl Transform {
 
 	// ── Matrix conversion ─────────────────────────────────────────────────────
 
-	/// Compute the row-vector TRS+shear matrix.
+	/// Compute the row-vector TRS+shear matrix (with optional local pivot).
 	///
-	/// The matrix is: S × Shear × R × T (row-major, row-vector convention).
+	/// When `pivot == 0`, this is `S × Shear × R × T` (row-major, row-vector
+	/// convention). Otherwise it applies `T(-pivot) × S × Shear × R × T(pivot) × T`.
 	/// Returns [`Mat4::identity`] for a default transform.
 	pub fn get_matrix(&self) -> Mat4 {
-		trs_shear_to_mat4(self.translation, self.rotation, self.scale, self.shear)
+		if self.pivot == Vec3::default() {
+			return trs_shear_to_mat4(self.translation, self.rotation, self.scale, self.shear);
+		}
+		let mut out = trs_shear_to_mat4(Vec3::default(), self.rotation, self.scale, self.shear);
+		let effective_translation = self.translation + self.pivot - self.pivot * out.linear_part();
+		out.m[3][0] = effective_translation.x;
+		out.m[3][1] = effective_translation.y;
+		out.m[3][2] = effective_translation.z;
+		out
 	}
 
 	/// Decompose a finite non-singular affine matrix into this transform.
 	///
+	/// Preserves [`Self::pivot`] and solves for [`Self::position`] accordingly.
 	/// Leaves the transform unchanged on failure.
 	///
 	/// # Errors
@@ -221,7 +255,11 @@ impl Transform {
 				"core::Transform::set_matrix produced a degenerate rotation quaternion",
 			)
 		})?;
-		self.translation = d.translation;
+		self.translation = if self.pivot == Vec3::default() {
+			d.translation
+		} else {
+			d.translation - self.pivot + self.pivot * matrix.linear_part()
+		};
 		self.rotation = rotation;
 		self.scale = d.scale;
 		self.shear = d.shear;
@@ -237,6 +275,7 @@ impl Transform {
 			&& self.rotation.is_finite()
 			&& self.scale.is_finite()
 			&& self.shear.is_finite()
+			&& self.pivot.is_finite()
 			&& self.rotation.try_normalized().is_some()
 	}
 

@@ -400,5 +400,5 @@ impl ExecutionPlan {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/plan_serialization_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/plan_serialization_unit.rs"]
 mod tests;

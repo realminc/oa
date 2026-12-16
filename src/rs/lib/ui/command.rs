@@ -55,6 +55,16 @@ pub(crate) enum UiCmd {
 	},
 	/// Donor decimal grid and gradient in one image dispatch.
 	CanvasGrid { rect: PixelRect, push: [u32; 30] },
+	ImGui {
+		vertex_buffer: vk::Buffer,
+		index_buffer: vk::Buffer,
+		view: vk::ImageView,
+		clip: PixelRect,
+		first_index: u32,
+		vertex_offset: i32,
+		count: u32,
+		push: [u8; 20],
+	},
 	/// Blit a sampled RGBA8 image into the compose image at `(dst_x, dst_y)`.
 	BlitRgba {
 		/// Sampled-image view of the source; the owning `Texture` is retained

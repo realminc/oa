@@ -841,5 +841,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/audio/playback_clock_unit.rs"]
+#[path = "../../../../test/rs/lib/audio/playback_clock_unit.rs"]
 mod tests;

@@ -917,5 +917,5 @@ fn padded_size(bytes: usize) -> Result<u64> {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/secret_buffer_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/secret_buffer_unit.rs"]
 mod tests;

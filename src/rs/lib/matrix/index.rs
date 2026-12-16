@@ -2740,5 +2740,5 @@ pub(crate) fn transpose_backward(
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/matrix/index_replay_unit.rs"]
+#[path = "../../../../test/rs/lib/matrix/index_replay_unit.rs"]
 mod index_replay_unit_tests;

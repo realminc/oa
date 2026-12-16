@@ -8,7 +8,7 @@
 // matrix_reduce_sha256=12a02e351479af1f60fb6c783c17c0a4834cbc5f513691df32e782777ded56bc
 // matrix_rng_sha256=191d3df46a9ac8c82c7b461f6a01be1aab91821890599d32344ed97e0cb5747f
 // matrix_index_sha256=3af2a22d5d958bba3246d8ade8e5cafb8f51de44d1c36155cc41e324fbea3fdb
-// ml_training_sha256=74734eb16cb1b7a888bc8cc70af2da2bd3eae7a276b6ec9d30b5f2b1d12e90ec
+// ml_training_sha256=7a42e6f1ccb62d731e105886b53639ff3f7d1ff74ce236418c3b535d63b0be2d
 // audio_sha256=ccbcdc21a1f918d6478eb12c1abc998d1e235687df89427a9eeaae6d46a9fd82
 // cryptography_hash_sha256=346a7ffb863b1e9905cd924bf5b52ea0b452e06f9c1a0918d8d76e8ff4df2dc3
 // cryptography_pqc_sha256=9441f173ae3fc5bcaf8a3caaed9898980b1b14a891a29531cd538d1671b3cd93
@@ -3822,6 +3822,40 @@ pub mod ml {
 		OpAttributeSpec::new("seed", OpAttributeKind::UnsignedInteger),
 		OpAttributeSpec::new("normalize", OpAttributeKind::Boolean),
 	]);
+
+	pub const VQ_EMA_UPDATE_INPLACE: OperationContract = OperationContract::new(
+		"oa::ml::matrix::vq_ema_update_inplace",
+		0x48e4f455e32a6da5,
+		&[
+			OpValueKind::Matrix,
+			OpValueKind::Matrix,
+			OpValueKind::Matrix,
+			OpValueKind::Matrix,
+			OpValueKind::Matrix,
+			OpValueKind::Matrix,
+		],
+		&[
+			OpValueKind::Matrix,
+			OpValueKind::Matrix,
+			OpValueKind::Matrix,
+		],
+	)
+	.with_shape_rule(OpShapeRule::Explicit)
+	.with_dtype_rule(OpDTypeRule::Explicit)
+	.with_differentiation(OpDifferentiation::None)
+	.with_lowering(OpLowering::Dispatch)
+	.with_fusion_class(OpFusionClass::Effect)
+	.effects(OpEffect::READ_INPUTS.union(OpEffect::WRITE_OUTPUTS))
+	.attributes(&[
+		OpAttributeSpec::new("decay", OpAttributeKind::Float),
+		OpAttributeSpec::new("epsilon", OpAttributeKind::Float),
+		OpAttributeSpec::new("dead_threshold", OpAttributeKind::Float),
+		OpAttributeSpec::new("normalize", OpAttributeKind::Boolean),
+	])
+	.mutated_inputs(0x38)
+	.alias(0, 3)
+	.alias(1, 4)
+	.alias(2, 5);
 
 	pub const TRADING_RESET: OperationContract = OperationContract::new(
 		"oa::ml::environment::trading_reset",

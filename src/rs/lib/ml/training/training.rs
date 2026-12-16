@@ -1966,5 +1966,5 @@ fn normalize_epoch_schedule(config: &mut TrainingConfig) -> Result<Vec<u64>> {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/ml/training_timing_unit.rs"]
+#[path = "../../../../../test/rs/lib/ml/training_timing_unit.rs"]
 mod timing_tests;

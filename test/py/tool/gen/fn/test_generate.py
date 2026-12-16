@@ -500,9 +500,9 @@ class GeneratorTests(unittest.TestCase):
 				root / "src/rs/lib/ml/autograd/matrix/activation.gen.rs"
 			]
 			loss_autograd = outputs[root / "src/rs/lib/ml/autograd/loss.gen.rs"]
-			self.assertIn(root / "test/rs/matrix/test_elemwise.gen.rs", outputs)
-			self.assertIn(root / "test/rs/matrix/test_blas.gen.rs", outputs)
-			self.assertIn(root / "test/rs/matrix/test_reduce.gen.rs", outputs)
+			self.assertIn(root / "test/rs/lib/matrix/test_elemwise.gen.rs", outputs)
+			self.assertIn(root / "test/rs/lib/matrix/test_blas.gen.rs", outputs)
+			self.assertIn(root / "test/rs/lib/matrix/test_reduce.gen.rs", outputs)
 			for operation in self.schema["operations"]:
 				if operation.get("lowering_only", False):
 					self.assertIn(operation["kernel_id"], registry)

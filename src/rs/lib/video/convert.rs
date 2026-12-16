@@ -6,7 +6,7 @@
 //! point exists beside it. The fused kernels must match the reference order
 //! — crop, per-plane resize, color conversion, normalization, then layout —
 //! within the family tolerance checked against the FP64 host oracle in
-//! `test/rs/video/test_convert.rs`.
+//! `test/rs/lib/video/test_convert.rs`.
 
 use crate::{
 	DType, Error, ImageLayout, Matrix, OpAttribute, Result,

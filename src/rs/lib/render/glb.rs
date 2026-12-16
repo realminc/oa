@@ -16,13 +16,21 @@ use std::{
 
 use crate::{
 	Error, Result, Runtime, Transform,
+	anim::{
+		AnimInterpolation, AnimWrapMode, AnimationClip, AnimationClipData, Joint, Skeleton,
+		SkeletonJoint, SkinBinding, SkinInfluence, TrackSamples, TransformTrack,
+	},
 	runtime::{MaterialMipFilter, NativeRgbaImage, RuntimeHandle},
 	vlm::{INVERSE_TOLERANCE, Mat4, Quat, Vec2, Vec3, Vec4},
 };
 
 use super::{
-	Material, MaterialId, MeshData, MeshVertex, Scene, SceneMaterial, SceneMesh, SceneMeshId,
-	SceneNode, SceneNodeId, SurfaceMaterial, TextureHandle, compute_bounds, validate_scene,
+	Material, MaterialId, MeshData, MeshVertex, NamespaceDeleteMode, Scene, SceneAnimation,
+	SceneMaterial, SceneMesh, SceneMeshId, SceneNamespaces, SceneNode, SceneNodeId, SceneSkeleton,
+	SkinnedMeshBind, SurfaceMaterial, TextureHandle, compute_bounds, join_namespace, move_scene_node,
+	namespace::{rewrite_dag_name_namespace, unique_local_name},
+	namespace_is_same_or_descendant, normalize_namespace, parent_namespace, rewrite_namespace_prefix,
+	split_namespace, validate_namespace_segment, validate_scene,
 };
 
 use super::renderer::PreparedSceneGeometry;
@@ -36,10 +44,10 @@ const OA_MAX_PRIMITIVES: usize = 2048;
 const OA_MAX_NAME_BYTES: usize = 256;
 const OA_MAX_MATERIALS: usize = 64;
 const OA_MAX_IMAGES: usize = 64;
-const OA_MAX_IMAGE_EDGE: u32 = 4096;
-const OA_MAX_SOURCE_IMAGE_EDGE: u32 = 8192;
-const OA_MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-const OA_MAX_MATERIAL_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const OA_MAX_IMAGE_EDGE: u32 = 4096;
+pub(super) const OA_MAX_SOURCE_IMAGE_EDGE: u32 = 8192;
+pub(super) const OA_MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const OA_MAX_MATERIAL_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 const OA_MAX_VERTICES: usize = 1_250_000;
 const OA_MAX_INDICES: usize = 6_000_000;
 
@@ -56,17 +64,31 @@ pub enum GlbDisplayMode {
 	Shaded = 3,
 	/// Base-color textures and factors under the same point light.
 	Textured = 4,
-	/// Studio-lit PBR preview with tone mapping and display transfer.
+	/// Studio-lit PBR preview with optional post effects.
 	Rendered = 5,
 }
 
-/// One validated static GLB scene with decoded, host-owned material images.
+impl GlbDisplayMode {
+	#[doc(hidden)]
+	pub fn is_lit(self) -> bool {
+		matches!(self, Self::Shaded | Self::Textured | Self::Rendered)
+	}
+
+	pub(super) fn uses_camera_light(self) -> bool {
+		matches!(self, Self::Shaded | Self::Textured)
+	}
+}
+
+/// One validated GLB/glTF/USD scene with decoded material images and optional
+/// skeletal/animation data.
 pub struct GlbAsset {
 	scene: Scene,
 	images: Vec<Option<DecodedImage>>,
 	materials: Vec<GlbMaterial>,
 	mesh_shading: Vec<GlbMeshShading>,
 	inspection: GlbInspection,
+	animation: SceneAnimation,
+	namespaces: SceneNamespaces,
 }
 
 #[derive(Default)]
@@ -78,17 +100,24 @@ pub(crate) struct GlbInspection {
 }
 
 #[derive(Clone, Copy, Default)]
-struct ImageUsage {
-	srgb: bool,
-	linear: bool,
-	srgb_mips: bool,
-	linear_mips: bool,
+pub(super) struct ImageUsage {
+	pub srgb: bool,
+	pub linear: bool,
+	pub srgb_mips: bool,
+	pub linear_mips: bool,
+	/// Decoded on host for material conversion without direct GPU upload.
+	pub host_decode: bool,
 }
 
 impl ImageUsage {
-	fn resident_bytes(self, mut width: u32, mut height: u32) -> usize {
-		let mut bytes =
-			width as usize * height as usize * 4 * (usize::from(self.srgb) + usize::from(self.linear));
+	pub(super) fn resident_bytes(self, mut width: u32, mut height: u32) -> usize {
+		let gpu_variants = usize::from(self.srgb) + usize::from(self.linear);
+		let base_variants = if gpu_variants == 0 && self.host_decode {
+			1
+		} else {
+			gpu_variants
+		};
+		let mut bytes = width as usize * height as usize * 4 * base_variants;
 		let mip_variants = usize::from(self.srgb_mips) + usize::from(self.linear_mips);
 		if mip_variants != 0 {
 			while width > 1 || height > 1 {
@@ -101,34 +130,270 @@ impl ImageUsage {
 	}
 }
 
-struct DecodedImage {
-	usage: ImageUsage,
-	rgba: Vec<u8>,
-	width: u32,
-	height: u32,
+pub(super) struct DecodedImage {
+	pub usage: ImageUsage,
+	pub rgba: Vec<u8>,
+	pub width: u32,
+	pub height: u32,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct GlbMaterial {
 	pub double_sided: bool,
-	/// Metallic-roughness, normal, occlusion and emission, in sampler order.
-	pub maps: [Option<usize>; 4],
-	pub mip_filters: [MaterialMipFilter; 5],
+	/// Lighting texture indices in material sampler order after base color.
+	pub maps: [Option<usize>; 9],
+	pub mip_filters: [MaterialMipFilter; 10],
 	pub occlusion_strength: f32,
+	/// The imported volume uses the authored base-color transmission tint.
+	pub authored_volume: bool,
+	pub coat_normal_scale: f32,
+	/// Bitmask (`1 << (16 + slot)`) selecting the secondary UV stream (`uv1`)
+	/// for each of the 10 texture slots (`0 = base_color`, `1..=9 = maps`).
+	pub uv1_mask: u32,
 }
 
 pub(super) struct GlbMeshShading {
 	pub has_normals: bool,
 	pub tangents: Option<Vec<Vec4>>,
+	/// Optional secondary UV stream (`TEXCOORD_1` or second distinct material UV set).
+	pub uv1: Option<Vec<Vec2>>,
 }
 
 #[derive(Default)]
 struct GlbImage {
 	srgb: Option<Rc<NativeRgbaImage>>,
 	linear: Option<Rc<NativeRgbaImage>>,
+	mean_linear: [f32; 3],
 }
 
-/// A static GLB scene with sampled images uploaded to one Runtime.
+pub(super) fn srgb_u8_to_linear(v: u8) -> f32 {
+	let s = f32::from(v) / 255.0;
+	if s <= 0.04045 {
+		s / 12.92
+	} else {
+		((s + 0.055) / 1.055).powf(2.4)
+	}
+}
+
+pub(super) fn linear_to_srgb_u8(v: f32) -> u8 {
+	let c = v.clamp(0.0, 1.0);
+	let s = if c <= 0.003_130_8 {
+		c * 12.92
+	} else {
+		1.055 * c.powf(1.0 / 2.4) - 0.055
+	};
+	(s * 255.0 + 0.5) as u8
+}
+
+const DIELECTRIC_SPECULAR: f32 = 0.04;
+
+fn perceived_brightness(c: [f32; 3]) -> f32 {
+	(0.299 * c[0] * c[0] + 0.587 * c[1] * c[1] + 0.114 * c[2] * c[2]).sqrt()
+}
+
+/// Khronos `KHR_materials_pbrSpecularGlossiness` to metallic-roughness metallic solver.
+fn solve_metallic(diffuse_b: f32, specular_b: f32, one_minus_specular_strength: f32) -> f32 {
+	if specular_b < DIELECTRIC_SPECULAR {
+		return 0.0;
+	}
+	let a = DIELECTRIC_SPECULAR;
+	let b = diffuse_b * one_minus_specular_strength / (1.0 - DIELECTRIC_SPECULAR) + specular_b
+		- 2.0 * DIELECTRIC_SPECULAR;
+	let c = DIELECTRIC_SPECULAR - specular_b;
+	let d = (b * b - 4.0 * a * c).max(0.0);
+	((-b + d.sqrt()) / (2.0 * a)).clamp(0.0, 1.0)
+}
+
+/// Convert linear `KHR_materials_pbrSpecularGlossiness` parameters to
+/// linear metallic-roughness `(base_color, metalness, roughness)`.
+pub(super) fn spec_gloss_to_metal_rough(
+	diffuse: [f32; 3],
+	specular: [f32; 3],
+	glossiness: f32,
+) -> ([f32; 3], f32, f32) {
+	const EPSILON: f32 = 1.0e-6;
+	let one_minus_specular_strength = 1.0 - specular[0].max(specular[1]).max(specular[2]);
+	let metallic = solve_metallic(
+		perceived_brightness(diffuse),
+		perceived_brightness(specular),
+		one_minus_specular_strength,
+	);
+	let base_color = if metallic <= EPSILON {
+		let scale = one_minus_specular_strength / (1.0 - DIELECTRIC_SPECULAR);
+		[
+			(diffuse[0] * scale).clamp(0.0, 1.0),
+			(diffuse[1] * scale).clamp(0.0, 1.0),
+			(diffuse[2] * scale).clamp(0.0, 1.0),
+		]
+	} else {
+		let denom = (1.0 - DIELECTRIC_SPECULAR) * (1.0 - metallic).max(EPSILON);
+		let diff_scale = one_minus_specular_strength / denom;
+		let m2 = metallic * metallic;
+		std::array::from_fn(|ch| {
+			let from_diffuse = diffuse[ch] * diff_scale;
+			let from_specular = (specular[ch] - DIELECTRIC_SPECULAR * (1.0 - metallic)) / metallic;
+			(from_diffuse * (1.0 - m2) + from_specular * m2).clamp(0.0, 1.0)
+		})
+	};
+	let roughness = (1.0 - glossiness).clamp(0.0, 1.0);
+	(base_color, metallic, roughness)
+}
+
+struct PendingSpecGlossBake {
+	base_color_index: usize,
+	orm_index: usize,
+	base_color_mips: bool,
+	orm_mips: bool,
+	diffuse_image: Option<usize>,
+	sg_image: Option<usize>,
+	diffuse_factor: [f32; 4],
+	specular_factor: [f32; 3],
+	glossiness_factor: f32,
+}
+
+fn bake_specular_glossiness(
+	bake: &PendingSpecGlossBake,
+	diffuse_img: Option<&DecodedImage>,
+	sg_img: Option<&DecodedImage>,
+) -> (DecodedImage, DecodedImage) {
+	const SRGB_LUT_STEPS: usize = 4096;
+	let srgb_lut: [f32; 256] = std::array::from_fn(|i| srgb_u8_to_linear(i as u8));
+	let lin_to_srgb_lut: Vec<u8> = (0..=SRGB_LUT_STEPS)
+		.map(|i| linear_to_srgb_u8(i as f32 / SRGB_LUT_STEPS as f32))
+		.collect();
+	let encode_srgb = |v: f32| -> u8 {
+		let idx = (v.clamp(0.0, 1.0) * SRGB_LUT_STEPS as f32 + 0.5) as usize;
+		lin_to_srgb_lut[idx.min(SRGB_LUT_STEPS)]
+	};
+	let (w_d, h_d) = diffuse_img.map_or((1, 1), |img| (img.width, img.height));
+	let (w_s, h_s) = sg_img.map_or((1, 1), |img| (img.width, img.height));
+	let width = w_d.max(w_s);
+	let height = h_d.max(h_s);
+	let pixel_count = width as usize * height as usize;
+	let mut bc_rgba = vec![0_u8; pixel_count * 4];
+	let mut orm_rgba = vec![0_u8; pixel_count * 4];
+	let same_diff = diffuse_img.is_some_and(|img| img.width == width && img.height == height);
+	let same_sg = sg_img.is_some_and(|img| img.width == width && img.height == height);
+	for y in 0..height as usize {
+		for x in 0..width as usize {
+			let dst = (y * width as usize + x) * 4;
+			let (diffuse, alpha) = if let Some(img) = diffuse_img {
+				let off = if same_diff {
+					dst
+				} else {
+					let sx = (x * img.width as usize) / width as usize;
+					let sy = (y * img.height as usize) / height as usize;
+					(sy * img.width as usize + sx) * 4
+				};
+				(
+					[
+						srgb_lut[img.rgba[off] as usize] * bake.diffuse_factor[0],
+						srgb_lut[img.rgba[off + 1] as usize] * bake.diffuse_factor[1],
+						srgb_lut[img.rgba[off + 2] as usize] * bake.diffuse_factor[2],
+					],
+					(f32::from(img.rgba[off + 3]) / 255.0) * bake.diffuse_factor[3],
+				)
+			} else {
+				(
+					[
+						bake.diffuse_factor[0],
+						bake.diffuse_factor[1],
+						bake.diffuse_factor[2],
+					],
+					bake.diffuse_factor[3],
+				)
+			};
+			let (specular, glossiness) = if let Some(img) = sg_img {
+				let off = if same_sg {
+					dst
+				} else {
+					let sx = (x * img.width as usize) / width as usize;
+					let sy = (y * img.height as usize) / height as usize;
+					(sy * img.width as usize + sx) * 4
+				};
+				(
+					[
+						srgb_lut[img.rgba[off] as usize] * bake.specular_factor[0],
+						srgb_lut[img.rgba[off + 1] as usize] * bake.specular_factor[1],
+						srgb_lut[img.rgba[off + 2] as usize] * bake.specular_factor[2],
+					],
+					(f32::from(img.rgba[off + 3]) / 255.0) * bake.glossiness_factor,
+				)
+			} else {
+				(bake.specular_factor, bake.glossiness_factor)
+			};
+			let (base_rgb, metallic, roughness) =
+				spec_gloss_to_metal_rough(diffuse, specular, glossiness);
+			bc_rgba[dst] = encode_srgb(base_rgb[0]);
+			bc_rgba[dst + 1] = encode_srgb(base_rgb[1]);
+			bc_rgba[dst + 2] = encode_srgb(base_rgb[2]);
+			bc_rgba[dst + 3] = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+			orm_rgba[dst] = 255;
+			orm_rgba[dst + 1] = (roughness.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+			orm_rgba[dst + 2] = (metallic.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+			orm_rgba[dst + 3] = 255;
+		}
+	}
+	(
+		DecodedImage {
+			usage: ImageUsage {
+				srgb: true,
+				srgb_mips: bake.base_color_mips,
+				..ImageUsage::default()
+			},
+			rgba: bc_rgba,
+			width,
+			height,
+		},
+		DecodedImage {
+			usage: ImageUsage {
+				linear: true,
+				linear_mips: bake.orm_mips,
+				..ImageUsage::default()
+			},
+			rgba: orm_rgba,
+			width,
+			height,
+		},
+	)
+}
+
+fn compute_mean_linear_srgb(rgba: &[u8], width: u32, height: u32) -> [f32; 3] {
+	let w = width as usize;
+	let h = height as usize;
+	if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+		return [1.0; 3];
+	}
+	let step_x = (w / 64).max(1);
+	let step_y = (h / 64).max(1);
+	let mut sum = [0.0_f64; 3];
+	let mut count = 0_u64;
+	let mut y = 0;
+	while y < h {
+		let mut x = 0;
+		while x < w {
+			let off = (y * w + x) * 4;
+			sum[0] += f64::from(srgb_u8_to_linear(rgba[off]));
+			sum[1] += f64::from(srgb_u8_to_linear(rgba[off + 1]));
+			sum[2] += f64::from(srgb_u8_to_linear(rgba[off + 2]));
+			count += 1;
+			x += step_x;
+		}
+		y += step_y;
+	}
+	if count == 0 {
+		return [1.0; 3];
+	}
+	let inv = 1.0 / count as f64;
+	[
+		(sum[0] * inv) as f32,
+		(sum[1] * inv) as f32,
+		(sum[2] * inv) as f32,
+	]
+}
+
+/// An uploaded GLB/glTF/USD scene with sampled images and optional live skeletal
+/// animation state on one Runtime.
 pub struct GlbScene {
 	pub(super) scene: Scene,
 	pub(super) runtime: RuntimeHandle,
@@ -136,13 +401,89 @@ pub struct GlbScene {
 	pub(super) materials: Vec<GlbMaterial>,
 	pub(super) mesh_shading: Vec<GlbMeshShading>,
 	inspection: GlbInspection,
+	animation: SceneAnimation,
+	namespaces: SceneNamespaces,
 	geometry: OnceCell<PreparedSceneGeometry>,
 }
 
 impl GlbAsset {
+	/// Create a valid empty scene asset (zero meshes, zero skeletons) for
+	/// launching the Editor or resetting via `File → New`.
+	pub fn empty() -> Self {
+		Self {
+			scene: Scene::default(),
+			images: Vec::new(),
+			materials: Vec::new(),
+			mesh_shading: Vec::new(),
+			inspection: GlbInspection::default(),
+			animation: SceneAnimation::default(),
+			namespaces: SceneNamespaces::default(),
+		}
+	}
+
+	pub(super) fn from_parts(
+		scene: Scene,
+		images: Vec<Option<DecodedImage>>,
+		materials: Vec<GlbMaterial>,
+		mesh_shading: Vec<GlbMeshShading>,
+		inspection: GlbInspection,
+		animation: SceneAnimation,
+	) -> Self {
+		let mut namespaces = SceneNamespaces::default();
+		for node in &scene.nodes {
+			let (ns, _) = split_namespace(&node.name);
+			if !ns.is_empty() {
+				namespaces.register(ns);
+			}
+		}
+		Self {
+			scene,
+			images,
+			materials,
+			mesh_shading,
+			inspection,
+			animation,
+			namespaces,
+		}
+	}
+
 	/// The validated scene snapshot, including primitive instances and material IDs.
 	pub const fn scene(&self) -> &Scene {
 		&self.scene
+	}
+
+	/// Imported skeletons, skinning bindings, and animation clips.
+	pub const fn animation(&self) -> &SceneAnimation {
+		&self.animation
+	}
+
+	/// True when the asset contains at least one imported skeleton.
+	pub fn has_skeletons(&self) -> bool {
+		!self.animation.skeletons.is_empty()
+	}
+
+	/// Evaluate clip `clip_index` at `time_seconds` on the host scene,
+	/// updating node transforms, skeleton world matrices, and skinned meshes.
+	pub fn evaluate_animation(
+		&mut self,
+		clip_index: usize,
+		time_seconds: f32,
+		wrap_mode: AnimWrapMode,
+	) -> bool {
+		self.animation.evaluate(
+			&mut self.scene,
+			&mut self.mesh_shading,
+			clip_index,
+			time_seconds,
+			wrap_mode,
+		)
+	}
+
+	/// Reset all nodes, skeletons, and skinned meshes to their imported rest pose.
+	pub fn reset_to_rest_pose(&mut self) -> bool {
+		self
+			.animation
+			.reset_to_rest_pose(&mut self.scene, &mut self.mesh_shading)
 	}
 
 	#[cfg(feature = "viewer")]
@@ -183,6 +524,9 @@ impl GlbAsset {
 					.srgb
 					.then(|| upload(true, image.usage.srgb_mips))
 					.transpose()?;
+				if image.usage.srgb {
+					uploaded.mean_linear = compute_mean_linear_srgb(&image.rgba, image.width, image.height);
+				}
 				uploaded.linear = image
 					.usage
 					.linear
@@ -198,6 +542,8 @@ impl GlbAsset {
 			materials: self.materials,
 			mesh_shading: self.mesh_shading,
 			inspection,
+			animation: self.animation,
+			namespaces: self.namespaces,
 			geometry: OnceCell::new(),
 		})
 	}
@@ -221,17 +567,461 @@ impl GlbScene {
 		}
 	}
 
+	pub(super) fn image_mean_linear(&self, index: usize) -> [f32; 3] {
+		self
+			.images
+			.get(index)
+			.map_or([1.0; 3], |img| img.mean_linear)
+	}
+
 	/// The scene snapshot used by [`super::Renderer::begin_frame_glb`].
 	pub const fn scene(&self) -> &Scene {
 		&self.scene
 	}
 
+	/// Imported skeletons, skinning bindings, and animation clips.
+	pub const fn animation(&self) -> &SceneAnimation {
+		&self.animation
+	}
+
+	/// True when the scene contains at least one imported skeleton.
+	pub fn has_skeletons(&self) -> bool {
+		!self.animation.skeletons.is_empty()
+	}
+
+	/// Evaluate clip `clip_index` at `time_seconds`, updating scene node
+	/// transforms, skeleton world matrices, and live skinned meshes.
+	///
+	/// Invalidates cached GPU mesh geometry only when visible meshes changed.
+	pub fn evaluate_animation(
+		&mut self,
+		clip_index: usize,
+		time_seconds: f32,
+		wrap_mode: AnimWrapMode,
+	) -> bool {
+		let mesh_dirty = self.animation.evaluate(
+			&mut self.scene,
+			&mut self.mesh_shading,
+			clip_index,
+			time_seconds,
+			wrap_mode,
+		);
+		if mesh_dirty {
+			self.geometry.take();
+		}
+		mesh_dirty
+	}
+
+	/// Evaluate all concurrently active scene clips (primary clip plus any
+	/// independent skeletons and disjoint animated objects) at `time_seconds`.
+	pub fn evaluate_scene_animation(
+		&mut self,
+		primary_clip_index: usize,
+		time_seconds: f32,
+		wrap_mode: AnimWrapMode,
+	) -> bool {
+		let mesh_dirty = self.animation.evaluate_scene(
+			&mut self.scene,
+			&mut self.mesh_shading,
+			primary_clip_index,
+			time_seconds,
+			wrap_mode,
+		);
+		if mesh_dirty {
+			self.geometry.take();
+		}
+		mesh_dirty
+	}
+
+	/// Reset all nodes, skeletons, and skinned meshes to their imported rest pose.
+	pub fn reset_to_rest_pose(&mut self) -> bool {
+		let mesh_dirty = self
+			.animation
+			.reset_to_rest_pose(&mut self.scene, &mut self.mesh_shading);
+		if mesh_dirty {
+			self.geometry.take();
+		}
+		mesh_dirty
+	}
+
+	/// Assign `clip_index` to `skeleton_index` (`None` holds only that skeleton
+	/// in bind/rest pose), leaving every other skeleton's active animation intact.
+	pub fn set_skeleton_active_clip(
+		&mut self,
+		skeleton_index: usize,
+		clip_index: Option<usize>,
+	) -> bool {
+		let mesh_dirty = self.animation.set_skeleton_active_clip(
+			&mut self.scene,
+			&mut self.mesh_shading,
+			skeleton_index,
+			clip_index,
+		);
+		if mesh_dirty {
+			self.geometry.take();
+		}
+		mesh_dirty
+	}
+
+	/// Scene namespace registry (explicit namespaces and active current namespace).
+	pub const fn namespaces(&self) -> &SceneNamespaces {
+		&self.namespaces
+	}
+
+	/// Active current namespace (`""` means root `:`).
+	pub fn current_namespace(&self) -> &str {
+		&self.namespaces.current
+	}
+
+	/// All namespaces present in the scene in Maya tree order, starting with root `""`.
+	pub fn all_namespaces(&self) -> Vec<String> {
+		self.namespaces.all_namespaces(&self.scene)
+	}
+
+	/// Return the next unused namespace path (e.g. `anim1`, `anim2`, …) under `parent_ns`.
+	pub fn next_available_namespace(&self, parent_ns: &str, base: &str) -> String {
+		self.namespaces.next_available(&self.scene, parent_ns, base)
+	}
+
+	/// Set Maya's current active namespace (`""` or `":"` for root).
+	///
+	/// # Errors
+	///
+	/// Returns an error if the namespace path is invalid or does not exist.
+	pub fn set_current_namespace(&mut self, ns: &str) -> Result<()> {
+		let norm = normalize_namespace(ns)?;
+		if !norm.is_empty() && !self.namespaces.contains(&self.scene, &norm) {
+			return Err(Error::not_found(format!(
+				"Namespace ':{norm}' does not exist"
+			)));
+		}
+		self.namespaces.current = norm;
+		Ok(())
+	}
+
+	/// Create a new namespace `name` under `parent_ns` (`""` for root) and return
+	/// its full normalized path.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `name` is invalid or the namespace already exists.
+	pub fn create_namespace(&mut self, parent_ns: &str, name: &str) -> Result<String> {
+		let parent = normalize_namespace(parent_ns)?;
+		let leaf = normalize_namespace(name)?;
+		if leaf.is_empty() {
+			return Err(Error::invalid_argument("Namespace name must not be empty"));
+		}
+		let full = if parent.is_empty() {
+			leaf
+		} else {
+			format!("{parent}:{leaf}")
+		};
+		if self.namespaces.contains(&self.scene, &full) {
+			return Err(Error::already_exists(format!(
+				"Namespace ':{full}' already exists"
+			)));
+		}
+		self.namespaces.register(&full);
+		Ok(full)
+	}
+
+	/// Rename a non-root namespace `old_ns` to sibling name `new_short_name`,
+	/// updating every node, child namespace, skeleton, joint, and namespaced clip.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `old_ns` is root/missing, `new_short_name` is invalid,
+	/// or the target namespace already exists.
+	pub fn rename_namespace(&mut self, old_ns: &str, new_short_name: &str) -> Result<String> {
+		let old = normalize_namespace(old_ns)?;
+		if old.is_empty() {
+			return Err(Error::invalid_argument(
+				"Cannot rename the root namespace ':'",
+			));
+		}
+		if !self.namespaces.contains(&self.scene, &old) {
+			return Err(Error::not_found(format!(
+				"Namespace ':{old}' does not exist"
+			)));
+		}
+		let new_leaf = validate_namespace_segment(new_short_name)?;
+		let parent = parent_namespace(&old);
+		let new_full = if parent.is_empty() {
+			new_leaf
+		} else {
+			format!("{parent}:{new_leaf}")
+		};
+		if new_full == old {
+			return Ok(new_full);
+		}
+		if self.namespaces.contains(&self.scene, &new_full) {
+			return Err(Error::already_exists(format!(
+				"Namespace ':{new_full}' already exists"
+			)));
+		}
+
+		// Update explicit namespace set & current namespace.
+		let mut next_explicit = std::collections::BTreeSet::new();
+		for entry in &self.namespaces.explicit {
+			if let Some(rewritten) = rewrite_namespace_prefix(entry, &old, &new_full) {
+				if !rewritten.is_empty() {
+					next_explicit.insert(rewritten);
+				}
+			} else {
+				next_explicit.insert(entry.clone());
+			}
+		}
+		next_explicit.insert(new_full.clone());
+		self.namespaces.explicit = next_explicit;
+		if let Some(rewritten) = rewrite_namespace_prefix(&self.namespaces.current, &old, &new_full) {
+			self.namespaces.current = rewritten;
+		}
+
+		// Update scene nodes.
+		for node in &mut self.scene.nodes {
+			if let Some(renamed) = rewrite_dag_name_namespace(&node.name, &old, &new_full) {
+				node.name = renamed;
+			}
+		}
+		// Update skeleton names and joint names.
+		for skel in &mut self.animation.skeletons {
+			if let Some(renamed) = rewrite_dag_name_namespace(skel.skeleton.name(), &old, &new_full) {
+				skel.skeleton.set_name(renamed);
+			}
+			for j in 0..skel.skeleton.joint_count() {
+				if let Some(renamed) =
+					rewrite_dag_name_namespace(&skel.skeleton.joints()[j].name, &old, &new_full)
+				{
+					skel.skeleton.set_joint_name(j, renamed);
+				}
+			}
+		}
+		// Update clip names whose prefix matches the renamed namespace.
+		for clip in &mut self.animation.clips {
+			if let Some(renamed) = rewrite_dag_name_namespace(&clip.name, &old, &new_full) {
+				clip.name = renamed;
+			}
+		}
+		Ok(new_full)
+	}
+
+	/// Move the specified scene nodes (promoting selected skeleton joints/roots
+	/// to include the entire skeleton rig and its clips) into `target_ns`.
+	///
+	/// Returns the number of nodes whose name changed.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `target_ns` is invalid.
+	pub fn move_nodes_to_namespace(
+		&mut self,
+		node_indices: &[usize],
+		target_ns: &str,
+	) -> Result<usize> {
+		let target = normalize_namespace(target_ns)?;
+		if !target.is_empty() {
+			self.namespaces.register(&target);
+		}
+		let count = self.scene.nodes.len();
+		let mut affected_nodes = vec![false; count];
+		let mut affected_skels = std::collections::HashSet::new();
+
+		for &idx in node_indices {
+			if idx >= count {
+				continue;
+			}
+			affected_nodes[idx] = true;
+			if let Some(skel_idx) = self.animation.skeleton_for_node(&self.scene, idx) {
+				affected_skels.insert(skel_idx);
+			}
+		}
+		// Keep every affected skeleton's root + joints together in one namespace.
+		for &skel_idx in &affected_skels {
+			if let Some(skel) = self.animation.skeletons.get(skel_idx) {
+				if let Some(root) = skel.root_node
+					&& root < count
+				{
+					affected_nodes[root] = true;
+				}
+				for &j_idx in skel.joint_nodes.iter().flatten() {
+					if j_idx < count {
+						affected_nodes[j_idx] = true;
+					}
+				}
+			}
+		}
+
+		// Track existing local names in `target` (excluding non-joint nodes being moved)
+		// so top-level roots/meshes don't collide on move.
+		let joint_node_set: std::collections::HashSet<usize> = self
+			.animation
+			.skeletons
+			.iter()
+			.flat_map(|s| s.joint_nodes.iter().flatten().copied())
+			.collect();
+		let mut used_in_target: std::collections::HashSet<String> = self
+			.scene
+			.nodes
+			.iter()
+			.enumerate()
+			.filter(|(i, n)| {
+				!affected_nodes[*i] && !joint_node_set.contains(i) && split_namespace(&n.name).0 == target
+			})
+			.map(|(_, n)| split_namespace(&n.name).1.to_owned())
+			.collect();
+
+		let mut changed = 0usize;
+		for (i, node) in self.scene.nodes.iter_mut().enumerate() {
+			if !affected_nodes[i] {
+				continue;
+			}
+			let (cur_ns, short) = split_namespace(&node.name);
+			if cur_ns == target {
+				continue;
+			}
+			let final_short = if joint_node_set.contains(&i) {
+				short.to_owned()
+			} else {
+				let unique = unique_local_name(&used_in_target, short);
+				used_in_target.insert(unique.clone());
+				unique
+			};
+			node.name = join_namespace(&target, &final_short);
+			changed += 1;
+		}
+
+		for &skel_idx in &affected_skels {
+			if let Some(skel) = self.animation.skeletons.get_mut(skel_idx) {
+				if let Some(root_idx) = skel.root_node
+					&& let Some(root_node) = self.scene.nodes.get(root_idx)
+				{
+					skel.skeleton.set_name(root_node.name.clone());
+				} else {
+					let short = split_namespace(skel.skeleton.name()).1.to_owned();
+					skel.skeleton.set_name(join_namespace(&target, &short));
+				}
+				for (j, node_opt) in skel.joint_nodes.iter().enumerate() {
+					let new_jname = if let Some(ni) = *node_opt
+						&& let Some(n) = self.scene.nodes.get(ni)
+					{
+						n.name.clone()
+					} else {
+						let short = split_namespace(&skel.skeleton.joints()[j].name)
+							.1
+							.to_owned();
+						join_namespace(&target, &short)
+					};
+					skel.skeleton.set_joint_name(j, new_jname);
+				}
+			}
+			for clip in &mut self.animation.clips {
+				if matches!(
+					&clip.data,
+					AnimationClipData::DenseSkeletal(d) if d.skeleton_index == skel_idx
+				) {
+					let short = split_namespace(&clip.name).1.to_owned();
+					clip.name = join_namespace(&target, &short);
+				}
+			}
+		}
+
+		Ok(changed)
+	}
+
+	/// Delete a non-root namespace using Maya's `MergeWithRoot`, `MergeWithParent`,
+	/// or `DeleteContents` rule. Returns the number of affected nodes.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `ns` is root `:` or does not exist.
 	#[cfg(feature = "viewer")]
-	pub(crate) fn set_visible(&mut self, node_index: usize, visible: bool) {
-		let node = &mut self.scene.nodes[node_index];
-		if node.visible != visible {
+	pub fn delete_namespace(&mut self, ns: &str, mode: NamespaceDeleteMode) -> Result<usize> {
+		let target = normalize_namespace(ns)?;
+		if target.is_empty() {
+			return Err(Error::invalid_argument(
+				"Cannot delete the root namespace ':'",
+			));
+		}
+		if !self.namespaces.contains(&self.scene, &target) {
+			return Err(Error::not_found(format!(
+				"Namespace ':{target}' does not exist"
+			)));
+		}
+
+		let matching_nodes: Vec<usize> = self
+			.scene
+			.nodes
+			.iter()
+			.enumerate()
+			.filter(|(_, n)| namespace_is_same_or_descendant(split_namespace(&n.name).0, &target))
+			.map(|(i, _)| i)
+			.collect();
+		let affected = matching_nodes.len();
+
+		match mode {
+			NamespaceDeleteMode::DeleteContents => {
+				if !matching_nodes.is_empty() {
+					let _ = self.delete_nodes(&matching_nodes);
+				}
+			}
+			NamespaceDeleteMode::MergeWithRoot => {
+				if !matching_nodes.is_empty() {
+					let _ = self.move_nodes_to_namespace(&matching_nodes, "")?;
+				}
+			}
+			NamespaceDeleteMode::MergeWithParent => {
+				let dest = parent_namespace(&target).to_owned();
+				if !matching_nodes.is_empty() {
+					let _ = self.move_nodes_to_namespace(&matching_nodes, &dest)?;
+				}
+			}
+		}
+
+		self
+			.namespaces
+			.explicit
+			.retain(|entry| !namespace_is_same_or_descendant(entry, &target));
+		if namespace_is_same_or_descendant(&self.namespaces.current, &target) {
+			self.namespaces.current = match mode {
+				NamespaceDeleteMode::MergeWithParent => parent_namespace(&target).to_owned(),
+				_ => String::new(),
+			};
+		}
+		Ok(affected)
+	}
+
+	/// Recompute skeleton world matrices and skinned meshes after interactive
+	/// node/joint edits (e.g. from Transform Gizmo or Properties).
+	pub fn sync_skeletons_from_scene(&mut self) {
+		self.animation.sync_skeleton_worlds_from_scene(&self.scene);
+		if self
+			.animation
+			.apply_skinning(&mut self.scene, &mut self.mesh_shading)
+		{
+			self.geometry.take();
+		}
+	}
+
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn set_visible(&mut self, node_index: usize, visible: bool) {
+		if let Some(node) = self.scene.nodes.get_mut(node_index)
+			&& node.visible != visible
+		{
 			node.visible = visible;
 			self.geometry.take();
+		}
+	}
+
+	/// Edit an imported Surface material's parameters for subsequent rendered
+	/// frames. The material keeps its identity and imported lighting maps.
+	///
+	/// Returns `None` if the material ID is absent. Frame preparation validates
+	/// the edited parameters before submitting work.
+	pub fn surface_material_mut(&mut self, id: MaterialId) -> Option<&mut SurfaceMaterial> {
+		match &mut self.material_mut(id)?.data {
+			Material::Surface(surface) => Some(surface),
+			_ => None,
 		}
 	}
 
@@ -240,9 +1030,601 @@ impl GlbScene {
 	/// `None` when `id` is not in the scene's material library.  Edits take
 	/// effect on the next `begin_frame_glb` call; material parameters are
 	/// re-serialized per frame.
-	#[cfg(feature = "viewer")]
-	pub(crate) fn material_mut(&mut self, id: MaterialId) -> Option<&mut SceneMaterial> {
+	#[doc(hidden)]
+	pub fn material_mut(&mut self, id: MaterialId) -> Option<&mut SceneMaterial> {
 		self.scene.materials.iter_mut().find(|entry| entry.id == id)
+	}
+
+	/// The mutable node record for viewer transform editing.
+	///
+	/// `None` when `index` is out of range. Invalidates the cached compiled
+	/// geometry so transform edits take effect live on the very next frame.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn node_mut(&mut self, index: usize) -> Option<&mut SceneNode> {
+		if index >= self.scene.nodes.len() {
+			return None;
+		}
+		self.geometry.take();
+		self.scene.nodes.get_mut(index)
+	}
+
+	/// Move `index` under `new_parent` at sibling position `position`,
+	/// preserving the node's world transform — see [`move_scene_node`].
+	///
+	/// # Errors
+	///
+	/// Returns an error when `new_parent`'s world transform is singular
+	/// and the keep-world recompute cannot run.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn move_node(
+		&mut self,
+		index: usize,
+		new_parent: Option<usize>,
+		position: usize,
+	) -> Result<bool> {
+		let old_ids: Vec<SceneNodeId> = self.scene.nodes.iter().map(|n| n.id).collect();
+		let moved_id = self.scene.nodes.get(index).map(|n| n.id);
+		let moved = move_scene_node(&mut self.scene, index, new_parent, position)?;
+		if moved {
+			self.remap_animation_after_reorder(&old_ids, moved_id);
+			self.geometry.take();
+		}
+		Ok(moved)
+	}
+
+	/// Create a new root group node (`group_name`). When `selected_indices` is
+	/// non-empty, reparents the top-level selected nodes (promoting selected
+	/// skeleton joints to their skeleton's `root_node`) under the new group
+	/// while preserving world transforms. Returns the new group's node index.
+	///
+	/// # Errors
+	///
+	/// Returns an error if reparenting encounters a singular transform.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn group_nodes(&mut self, group_name: &str, selected_indices: &[usize]) -> Result<usize> {
+		let count = self.scene.nodes.len();
+		// Map selected indices to top-level SceneNodeIds (promoting skeleton joints
+		// to their owning skeleton container so rig hierarchies stay intact).
+		let mut promoted: Vec<usize> = Vec::with_capacity(selected_indices.len());
+		for &raw_idx in selected_indices {
+			if raw_idx >= count {
+				continue;
+			}
+			let node_id = self.scene.nodes[raw_idx].id;
+			let target_idx = self
+				.animation
+				.joint_for_node(node_id)
+				.and_then(|(skel_idx, _)| self.animation.skeletons.get(skel_idx))
+				.and_then(|skel| skel.root_node)
+				.unwrap_or(raw_idx);
+			if !promoted.contains(&target_idx) {
+				promoted.push(target_idx);
+			}
+		}
+
+		let promoted_ids: std::collections::HashSet<SceneNodeId> = promoted
+			.iter()
+			.map(|&idx| self.scene.nodes[idx].id)
+			.collect();
+		let id_to_idx: std::collections::HashMap<SceneNodeId, usize> = self
+			.scene
+			.nodes
+			.iter()
+			.enumerate()
+			.map(|(i, n)| (n.id, i))
+			.collect();
+		let mut target_ids: Vec<SceneNodeId> = Vec::with_capacity(promoted.len());
+		for &idx in &promoted {
+			let mut cursor = self.scene.nodes[idx].parent;
+			let mut has_selected_ancestor = false;
+			let mut guard = 0usize;
+			while cursor.0 != 0 && guard < count {
+				if promoted_ids.contains(&cursor) {
+					has_selected_ancestor = true;
+					break;
+				}
+				cursor = id_to_idx
+					.get(&cursor)
+					.map_or(SceneNodeId(0), |&pi| self.scene.nodes[pi].parent);
+				guard += 1;
+			}
+			if !has_selected_ancestor {
+				target_ids.push(self.scene.nodes[idx].id);
+			}
+		}
+
+		let group_id = SceneNodeId(
+			self
+				.scene
+				.nodes
+				.iter()
+				.map(|n| n.id.0)
+				.max()
+				.unwrap_or(0)
+				.saturating_add(1),
+		);
+		self.scene.nodes.push(SceneNode {
+			id: group_id,
+			name: group_name.to_owned(),
+			parent: SceneNodeId(0),
+			mesh: SceneMeshId(0),
+			material: None,
+			local_transform: Transform::default(),
+			visible: true,
+		});
+		self
+			.animation
+			.rest_node_transforms
+			.push(Transform::default());
+
+		for (child_pos, target_id) in target_ids.into_iter().enumerate() {
+			let Some(target_idx) = self.scene.nodes.iter().position(|n| n.id == target_id) else {
+				continue;
+			};
+			let Some(group_idx) = self.scene.nodes.iter().position(|n| n.id == group_id) else {
+				break;
+			};
+			let old_ids: Vec<SceneNodeId> = self.scene.nodes.iter().map(|n| n.id).collect();
+			if move_scene_node(&mut self.scene, target_idx, Some(group_idx), child_pos)? {
+				self.remap_animation_after_reorder(&old_ids, Some(target_id));
+			}
+		}
+
+		self.sync_skeletons_from_scene();
+		self.geometry.take();
+		let final_idx = self
+			.scene
+			.nodes
+			.iter()
+			.position(|n| n.id == group_id)
+			.unwrap_or(self.scene.nodes.len().saturating_sub(1));
+		Ok(final_idx)
+	}
+
+	#[cfg(feature = "viewer")]
+	fn remap_animation_after_reorder(
+		&mut self,
+		old_ids: &[SceneNodeId],
+		reparented_id: Option<SceneNodeId>,
+	) {
+		let id_to_new: std::collections::HashMap<SceneNodeId, usize> = self
+			.scene
+			.nodes
+			.iter()
+			.enumerate()
+			.map(|(i, n)| (n.id, i))
+			.collect();
+		let map_idx = |old_idx: usize| -> Option<usize> {
+			let id = *old_ids.get(old_idx)?;
+			id_to_new.get(&id).copied()
+		};
+		for skel in &mut self.animation.skeletons {
+			skel.root_node = skel.root_node.and_then(&map_idx);
+			for slot in &mut skel.joint_nodes {
+				*slot = slot.and_then(&map_idx);
+			}
+		}
+		for skin in &mut self.animation.skins {
+			if let Some(new_idx) = map_idx(skin.node_index) {
+				skin.node_index = new_idx;
+			}
+		}
+		for clip in &mut self.animation.clips {
+			if let AnimationClipData::NodeTracks(tracks) = &mut clip.data {
+				for track in tracks {
+					if let Some(new_idx) = map_idx(track.target_index) {
+						track.target_index = new_idx;
+					}
+				}
+			}
+		}
+		let old_rest_by_id: std::collections::HashMap<SceneNodeId, Transform> = old_ids
+			.iter()
+			.copied()
+			.zip(self.animation.rest_node_transforms.iter().copied())
+			.collect();
+		self.animation.rest_node_transforms = self
+			.scene
+			.nodes
+			.iter()
+			.map(|node| {
+				if Some(node.id) == reparented_id {
+					node.local_transform
+				} else {
+					old_rest_by_id
+						.get(&node.id)
+						.copied()
+						.unwrap_or(node.local_transform)
+				}
+			})
+			.collect();
+		self.animation.sync_skeleton_worlds_from_scene(&self.scene);
+	}
+
+	/// Capture a reversible `(Scene, SceneAnimation, SceneNamespaces)` snapshot for Editor undo/redo.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn skeleton_animation_snapshot(&self) -> (Scene, SceneAnimation, SceneNamespaces) {
+		(
+			self.scene.clone(),
+			self.animation.clone(),
+			self.namespaces.clone(),
+		)
+	}
+
+	/// Restore a previously captured `(Scene, SceneAnimation, SceneNamespaces)` snapshot.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn restore_skeleton_animation_snapshot(
+		&mut self,
+		scene: Scene,
+		mut animation: SceneAnimation,
+		namespaces: SceneNamespaces,
+	) {
+		animation.reset_eval_cache();
+		self.scene = scene;
+		self.animation = animation;
+		self.namespaces = namespaces;
+		self.geometry.take();
+	}
+
+	/// Append a new animated skeleton rig and its clip to the live scene,
+	/// returning `(root_node_index, skeleton_index, clip_index)`.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `clip` is not a dense skeletal clip.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn append_skeleton_clip(
+		&mut self,
+		root_name: &str,
+		skeleton: Skeleton,
+		mut clip: AnimationClip,
+	) -> Result<(usize, usize, usize)> {
+		let AnimationClipData::DenseSkeletal(dense) = &mut clip.data else {
+			return Err(Error::invalid_argument(
+				"append_skeleton_clip requires a DenseSkeletal animation clip",
+			));
+		};
+		let preserved_rest = self.animation.rest_node_transforms.clone();
+		let mut next_id = self
+			.scene
+			.nodes
+			.iter()
+			.map(|n| n.id.0)
+			.max()
+			.unwrap_or(0)
+			.saturating_add(1);
+		let root_idx = self.scene.nodes.len();
+		let root_id = SceneNodeId(next_id);
+		next_id = next_id.saturating_add(1);
+		self.scene.nodes.push(SceneNode {
+			id: root_id,
+			name: root_name.to_owned(),
+			parent: SceneNodeId(0),
+			mesh: SceneMeshId(0),
+			material: None,
+			local_transform: Transform::default(),
+			visible: true,
+		});
+
+		let mut joint_nodes = Vec::with_capacity(skeleton.joint_count());
+		for joint in skeleton.joints() {
+			let j_idx = self.scene.nodes.len();
+			let j_id = SceneNodeId(next_id);
+			next_id = next_id.saturating_add(1);
+			let parent_id = match joint.parent {
+				Some(pj) => joint_nodes
+					.get(pj as usize)
+					.and_then(|opt: &Option<usize>| *opt)
+					.map_or(root_id, |idx| self.scene.nodes[idx].id),
+				None => root_id,
+			};
+			self.scene.nodes.push(SceneNode {
+				id: j_id,
+				name: joint.name.clone(),
+				parent: parent_id,
+				mesh: SceneMeshId(0),
+				material: None,
+				local_transform: joint.rest_transform,
+				visible: true,
+			});
+			joint_nodes.push(Some(j_idx));
+		}
+
+		let (root_ns, _) = split_namespace(root_name);
+		if !root_ns.is_empty() {
+			self.namespaces.register(root_ns);
+		}
+		let skel_idx = self.animation.skeletons.len();
+		dense.skeleton_index = skel_idx;
+		let clip_idx = self.animation.clips.len();
+		self.animation.skeletons.push(SceneSkeleton {
+			skeleton,
+			root_node: Some(root_idx),
+			joint_nodes,
+			joint_display_radii: Vec::new(),
+			rest_scale: 1.0,
+			joint_bind_frames: Vec::new(),
+			active_clip: Some(clip_idx),
+		});
+		self.animation.clips.push(clip);
+		self.animation.finalize(&self.scene);
+		let restore_len = preserved_rest
+			.len()
+			.min(self.animation.rest_node_transforms.len());
+		self.animation.rest_node_transforms[..restore_len]
+			.clone_from_slice(&preserved_rest[..restore_len]);
+		self.animation.reset_eval_cache();
+		self.geometry.take();
+		Ok((root_idx, skel_idx, clip_idx))
+	}
+
+	/// Replace or attach a dense skeletal animation clip on an existing skeleton
+	/// (`skeleton_index`), keeping the scene's skeleton count unchanged.
+	///
+	/// Returns the active clip index.
+	///
+	/// # Errors
+	///
+	/// Returns an error when `skeleton_index` is out of bounds or `clip` is not
+	/// a dense skeletal clip.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn replace_skeleton_clip(
+		&mut self,
+		skeleton_index: usize,
+		mut clip: AnimationClip,
+	) -> Result<usize> {
+		if skeleton_index >= self.animation.skeletons.len() {
+			return Err(Error::out_of_range(
+				"replace_skeleton_clip skeleton index is out of range",
+			));
+		}
+		let AnimationClipData::DenseSkeletal(dense) = &mut clip.data else {
+			return Err(Error::invalid_argument(
+				"replace_skeleton_clip requires a DenseSkeletal animation clip",
+			));
+		};
+		dense.skeleton_index = skeleton_index;
+		let existing = self.animation.clips.iter().rposition(|c| {
+			matches!(
+				&c.data,
+				AnimationClipData::DenseSkeletal(d) if d.skeleton_index == skeleton_index
+			)
+		});
+		let clip_idx = match existing {
+			Some(idx) => {
+				self.animation.clips[idx] = clip;
+				idx
+			}
+			None => {
+				let idx = self.animation.clips.len();
+				self.animation.clips.push(clip);
+				idx
+			}
+		};
+		if let Some(skel) = self.animation.skeletons.get_mut(skeleton_index) {
+			skel.active_clip = Some(clip_idx);
+		}
+		self.animation.reset_eval_cache();
+		Ok(clip_idx)
+	}
+
+	/// Delete the specified scene node indices along with their descendants and
+	/// any skeletons owned by deleted nodes, remapping surviving skeleton, skin,
+	/// and animation clip indices cleanly.
+	///
+	/// Returns `true` when at least one node was removed.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn delete_nodes(&mut self, indices: &[usize]) -> bool {
+		let count = self.scene.nodes.len();
+		if count == 0 || indices.is_empty() {
+			return false;
+		}
+		let mut removed = vec![false; count];
+		let mut any = false;
+		for &idx in indices {
+			if idx < count && !removed[idx] {
+				removed[idx] = true;
+				any = true;
+			}
+		}
+		if !any {
+			return false;
+		}
+
+		// Cascade removal to descendants and to any skeleton whose root or joint is removed.
+		loop {
+			let mut changed = false;
+			for i in 0..count {
+				if removed[i] {
+					continue;
+				}
+				let parent_id = self.scene.nodes[i].parent;
+				if parent_id.0 != 0
+					&& let Some(p_idx) = self.scene.nodes.iter().position(|n| n.id == parent_id)
+					&& removed[p_idx]
+				{
+					removed[i] = true;
+					changed = true;
+				}
+			}
+			for skel in &self.animation.skeletons {
+				let root_removed = skel
+					.root_node
+					.is_some_and(|idx| idx < count && removed[idx]);
+				let any_joint_removed = skel
+					.joint_nodes
+					.iter()
+					.flatten()
+					.any(|&idx| idx < count && removed[idx]);
+				if root_removed || any_joint_removed {
+					if let Some(root_idx) = skel.root_node
+						&& root_idx < count
+						&& !removed[root_idx]
+					{
+						removed[root_idx] = true;
+						changed = true;
+					}
+					for &j_idx in skel.joint_nodes.iter().flatten() {
+						if j_idx < count && !removed[j_idx] {
+							removed[j_idx] = true;
+							changed = true;
+						}
+					}
+				}
+			}
+			if !changed {
+				break;
+			}
+		}
+
+		let old_rest = self.animation.rest_node_transforms.clone();
+		let mut old_to_new: Vec<Option<usize>> = vec![None; count];
+		let mut new_nodes = Vec::with_capacity(count);
+		let mut new_rest = Vec::with_capacity(count);
+		for (old_idx, node) in self.scene.nodes.drain(..).enumerate() {
+			if removed[old_idx] {
+				continue;
+			}
+			let new_idx = new_nodes.len();
+			old_to_new[old_idx] = Some(new_idx);
+			new_rest.push(
+				old_rest
+					.get(old_idx)
+					.copied()
+					.unwrap_or(node.local_transform),
+			);
+			new_nodes.push(node);
+		}
+		self.scene.nodes = new_nodes;
+
+		// Remap surviving skeletons.
+		let mut skel_old_to_new: Vec<Option<usize>> = vec![None; self.animation.skeletons.len()];
+		let mut new_skeletons = Vec::with_capacity(self.animation.skeletons.len());
+		for (old_skel, mut skel) in self.animation.skeletons.drain(..).enumerate() {
+			let root_removed = skel
+				.root_node
+				.is_some_and(|idx| idx >= count || removed[idx]);
+			let any_joint_removed = skel
+				.joint_nodes
+				.iter()
+				.flatten()
+				.any(|&idx| idx >= count || removed[idx]);
+			if root_removed || any_joint_removed {
+				continue;
+			}
+			skel.root_node = skel.root_node.and_then(|idx| old_to_new[idx]);
+			for slot in &mut skel.joint_nodes {
+				*slot = slot.and_then(|idx| old_to_new[idx]);
+			}
+			let new_skel_idx = new_skeletons.len();
+			skel_old_to_new[old_skel] = Some(new_skel_idx);
+			new_skeletons.push(skel);
+		}
+		self.animation.skeletons = new_skeletons;
+
+		// Remap surviving skins.
+		let mut new_skins = Vec::with_capacity(self.animation.skins.len());
+		for mut skin in self.animation.skins.drain(..) {
+			if let (Some(new_node), Some(new_skel)) = (
+				old_to_new.get(skin.node_index).copied().flatten(),
+				skel_old_to_new
+					.get(skin.binding.skeleton_index)
+					.copied()
+					.flatten(),
+			) {
+				skin.node_index = new_node;
+				skin.binding.skeleton_index = new_skel;
+				new_skins.push(skin);
+			}
+		}
+		self.animation.skins = new_skins;
+
+		// Remap surviving animation clips.
+		let mut clip_old_to_new: Vec<Option<usize>> = vec![None; self.animation.clips.len()];
+		let mut new_clips = Vec::with_capacity(self.animation.clips.len());
+		for (old_clip_idx, mut clip) in self.animation.clips.drain(..).enumerate() {
+			match &mut clip.data {
+				AnimationClipData::DenseSkeletal(dense) => {
+					if let Some(new_skel) = skel_old_to_new.get(dense.skeleton_index).copied().flatten() {
+						dense.skeleton_index = new_skel;
+						let new_clip_idx = new_clips.len();
+						clip_old_to_new[old_clip_idx] = Some(new_clip_idx);
+						new_clips.push(clip);
+					}
+				}
+				AnimationClipData::NodeTracks(tracks) => {
+					tracks.retain_mut(|track| {
+						if let Some(new_idx) = old_to_new.get(track.target_index).copied().flatten() {
+							track.target_index = new_idx;
+							true
+						} else {
+							false
+						}
+					});
+					if !tracks.is_empty() {
+						let new_clip_idx = new_clips.len();
+						clip_old_to_new[old_clip_idx] = Some(new_clip_idx);
+						new_clips.push(clip);
+					}
+				}
+			}
+		}
+		self.animation.clips = new_clips;
+		for skel in &mut self.animation.skeletons {
+			skel.active_clip = skel
+				.active_clip
+				.and_then(|old_ci| clip_old_to_new.get(old_ci).copied().flatten());
+		}
+		if self.animation.default_clip >= self.animation.clips.len() {
+			self.animation.default_clip = 0;
+		}
+		self.animation.finalize(&self.scene);
+		if new_rest.len() == self.animation.rest_node_transforms.len() {
+			self.animation.rest_node_transforms = new_rest;
+		}
+		self.animation.reset_eval_cache();
+		self.geometry.take();
+		true
+	}
+
+	/// Export the full live scene (groups, meshes, materials, skeletons, skins,
+	/// and animations) to a standards-compliant `.usda`, `.usd`, or `.usdz` file.
+	///
+	/// # Errors
+	///
+	/// Returns an error on non-finite scene data or filesystem failure.
+	#[cfg(feature = "viewer")]
+	pub fn export_usd(&self, path: impl AsRef<Path>) -> Result<()> {
+		super::export_usd_file(path.as_ref(), &self.scene, &self.animation, None)
+	}
+
+	/// Export the selected scene node(s) (plus descendants, promoted skeletons,
+	/// referenced meshes/materials, skins, and animations) to a `.usda`, `.usd`,
+	/// or `.usdz` file.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `selected_nodes` contains no valid nodes or on export failure.
+	#[cfg(feature = "viewer")]
+	pub fn export_usd_selection(
+		&self,
+		path: impl AsRef<Path>,
+		selected_nodes: &[usize],
+	) -> Result<()> {
+		super::export_usd_file(
+			path.as_ref(),
+			&self.scene,
+			&self.animation,
+			Some(selected_nodes),
+		)
 	}
 
 	/// Whether the asset has lighting maps for the rendered preview.
@@ -350,20 +1732,85 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 	let mut scene = Scene::default();
 	let mut materials = Vec::with_capacity(document.materials.len());
 	let mut image_usage = vec![ImageUsage::default(); document.images.len()];
+	let mut next_image_index = document.images.len();
+	let mut pending_bakes = Vec::new();
 	let mut material_uv_sets = Vec::with_capacity(document.materials.len());
 	let mut inspection = GlbInspection::default();
 	for (index, material) in document.materials.iter().enumerate() {
+		let extensions = material.extensions.as_ref();
+		let spec_gloss = extensions.and_then(|e| e.pbr_specular_glossiness.as_ref());
 		let pbr = material.pbr_metallic_roughness.as_ref();
-		let factor = pbr.and_then(|m| m.base_color_factor).unwrap_or([1.0; 4]);
-		let metalness = pbr.and_then(|m| m.metallic_factor).unwrap_or(1.0);
-		let roughness = pbr.and_then(|m| m.roughness_factor).unwrap_or(1.0);
-		if factor
-			.into_iter()
-			.chain([metalness, roughness])
-			.any(|value| !(0.0..=1.0).contains(&value))
+		let (factor, metalness, roughness, slot0_binding, slot1_binding, sg_bake_needed) = if let Some(
+			sg,
+		) =
+			spec_gloss
 		{
-			return Err(invalid("material factors must be in [0, 1]"));
-		}
+			let diffuse_factor = sg.diffuse_factor.unwrap_or([1.0; 4]);
+			let specular_factor = sg.specular_factor.unwrap_or([1.0; 3]);
+			let glossiness_factor = sg.glossiness_factor.unwrap_or(1.0);
+			if diffuse_factor
+				.into_iter()
+				.chain(specular_factor)
+				.chain([glossiness_factor])
+				.any(|value| !(0.0..=1.0).contains(&value))
+			{
+				return Err(invalid("material factors must be in [0, 1]"));
+			}
+			let diff_tex = sg.diffuse_texture.as_ref();
+			let sg_tex = sg.specular_glossiness_texture.as_ref();
+			let needs_bake = sg_tex.is_some()
+				|| (diff_tex.is_some() && perceived_brightness(specular_factor) >= DIELECTRIC_SPECULAR);
+			if needs_bake {
+				if let (Some(d), Some(s)) = (diff_tex, sg_tex)
+					&& d.tex_coord != s.tex_coord
+				{
+					return Err(invalid(
+						"KHR_materials_pbrSpecularGlossiness diffuseTexture and specularGlossinessTexture must share a UV set",
+					));
+				}
+				(
+					[1.0; 4],
+					1.0,
+					1.0,
+					diff_tex.or(sg_tex),
+					sg_tex.or(diff_tex),
+					Some((diffuse_factor, specular_factor, glossiness_factor)),
+				)
+			} else {
+				let (base_rgb, metalness, roughness) = spec_gloss_to_metal_rough(
+					[diffuse_factor[0], diffuse_factor[1], diffuse_factor[2]],
+					specular_factor,
+					glossiness_factor,
+				);
+				(
+					[base_rgb[0], base_rgb[1], base_rgb[2], diffuse_factor[3]],
+					metalness,
+					roughness,
+					diff_tex,
+					None,
+					None,
+				)
+			}
+		} else {
+			let factor = pbr.and_then(|m| m.base_color_factor).unwrap_or([1.0; 4]);
+			let metalness = pbr.and_then(|m| m.metallic_factor).unwrap_or(1.0);
+			let roughness = pbr.and_then(|m| m.roughness_factor).unwrap_or(1.0);
+			if factor
+				.into_iter()
+				.chain([metalness, roughness])
+				.any(|value| !(0.0..=1.0).contains(&value))
+			{
+				return Err(invalid("material factors must be in [0, 1]"));
+			}
+			(
+				factor,
+				metalness,
+				roughness,
+				pbr.and_then(|m| m.base_color_texture.as_ref()),
+				pbr.and_then(|m| m.metallic_roughness_texture.as_ref()),
+				None,
+			)
+		};
 		let alpha_mode = match material.alpha_mode.as_deref().unwrap_or("OPAQUE") {
 			"OPAQUE" => super::AlphaMode::Opaque,
 			"MASK" => super::AlphaMode::AlphaTest,
@@ -381,7 +1828,48 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 		if emission.iter().any(|value| !(0.0..=1.0).contains(value)) {
 			return Err(invalid("emissive factors must be in [0, 1]"));
 		}
-		let extensions = material.extensions.as_ref();
+		let clearcoat = extensions.and_then(|e| e.clearcoat.as_ref());
+		let coat_weight = clearcoat.and_then(|c| c.clearcoat_factor).unwrap_or(0.0);
+		let coat_roughness = clearcoat
+			.and_then(|c| c.clearcoat_roughness_factor)
+			.unwrap_or(0.0);
+		if !(0.0..=1.0).contains(&coat_weight) || !(0.0..=1.0).contains(&coat_roughness) {
+			return Err(invalid("invalid clearcoat factor or roughness"));
+		}
+		let coat_texture = clearcoat.and_then(|c| c.clearcoat_texture.as_ref());
+		let coat_roughness_texture = clearcoat.and_then(|c| c.clearcoat_roughness_texture.as_ref());
+		let coat_normal_texture = clearcoat.and_then(|c| c.clearcoat_normal_texture.as_ref());
+		let coat_normal_scale = coat_normal_texture.and_then(|b| b.scale).unwrap_or(1.0);
+		if !coat_normal_scale.is_finite() {
+			return Err(invalid("coat normal texture scale must be finite"));
+		}
+		let volume = extensions.and_then(|e| e.volume.as_ref());
+		let thickness_texture = volume.and_then(|v| v.thickness_texture.as_ref());
+		let thickness = volume.and_then(|v| v.thickness_factor).unwrap_or(0.0);
+		let attenuation_distance = volume.and_then(|v| v.attenuation_distance);
+		let attenuation_color = volume.and_then(|v| v.attenuation_color).unwrap_or([1.0; 3]);
+		if !thickness.is_finite()
+			|| thickness < 0.0
+			|| attenuation_distance.is_some_and(|d| !d.is_finite() || d <= 0.0)
+			|| attenuation_color.iter().any(|c| !(0.0..=1.0).contains(c))
+		{
+			return Err(invalid("invalid volume thickness or attenuation"));
+		}
+		let transmission = extensions.and_then(|e| e.transmission.as_ref());
+		let transmission_factor = transmission
+			.and_then(|t| t.transmission_factor)
+			.unwrap_or(0.0);
+		let transmission_texture = transmission.and_then(|t| t.transmission_texture.as_ref());
+		let ior = extensions
+			.and_then(|e| e.ior.as_ref())
+			.and_then(|e| e.ior)
+			.unwrap_or(1.5);
+		if !(0.0..=1.0).contains(&transmission_factor) || !ior.is_finite() || (ior != 0.0 && ior < 1.0)
+		{
+			return Err(invalid("invalid material transmission factor or IOR"));
+		}
+		// glTF uses zero as the legacy perfect-Fresnel sentinel.
+		let ior = if ior == 0.0 { f32::MAX } else { ior };
 		let unlit = extensions.is_some_and(|e| e.unlit.is_some());
 		let emissive_strength = extensions
 			.and_then(|e| e.emissive_strength.as_ref())
@@ -393,12 +1881,8 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 		// shared UV transform; reject materials that need per-map variants.
 		let mut uv_transform = None;
 		let bindings = [
-			pbr
-				.and_then(|m| m.base_color_texture.as_ref())
-				.map(|b| (b.tex_coord, &b.extensions)),
-			pbr
-				.and_then(|m| m.metallic_roughness_texture.as_ref())
-				.map(|b| (b.tex_coord, &b.extensions)),
+			slot0_binding.map(|b| (b.tex_coord, &b.extensions)),
+			slot1_binding.map(|b| (b.tex_coord, &b.extensions)),
 			material
 				.normal_texture
 				.as_ref()
@@ -411,6 +1895,11 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 				.emissive_texture
 				.as_ref()
 				.map(|b| (b.tex_coord, &b.extensions)),
+			transmission_texture.map(|b| (b.tex_coord, &b.extensions)),
+			coat_texture.map(|b| (b.tex_coord, &b.extensions)),
+			coat_roughness_texture.map(|b| (b.tex_coord, &b.extensions)),
+			coat_normal_texture.map(|b| (b.tex_coord, &b.extensions)),
+			thickness_texture.map(|b| (b.tex_coord, &b.extensions)),
 		];
 		let mut uv_sets = Vec::new();
 		for (set, extensions) in bindings.into_iter().flatten() {
@@ -436,6 +1925,15 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 				uv_transform = Some(next);
 			}
 		}
+		let secondary_uv_set = uv_sets.get(1).copied();
+		let mut uv1_mask = 0_u32;
+		for (slot, binding) in bindings.iter().enumerate() {
+			if let Some((set, _)) = binding
+				&& Some(*set) == secondary_uv_set
+			{
+				uv1_mask |= 1_u32 << (16 + slot);
+			}
+		}
 		let (uv_scale, uv_offset, uv_rotation) =
 			uv_transform.map_or(([1.0; 2], [0.0; 2], 0.0), |transform| {
 				(
@@ -452,7 +1950,81 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 		{
 			return Err(invalid("KHR_texture_transform values must be finite"));
 		}
-		let mut mip_filters = [MaterialMipFilter::Base; 5];
+		let mut mip_filters = [MaterialMipFilter::Base; 10];
+		let (base_color_texture, orm) =
+			if let (Some(sg), Some((diffuse_factor, specular_factor, glossiness_factor))) =
+				(spec_gloss, sg_bake_needed)
+			{
+				let src_diffuse = sg
+					.diffuse_texture
+					.as_ref()
+					.map(|b| document.base_color_image(b))
+					.transpose()?;
+				let src_sg = sg
+					.specular_glossiness_texture
+					.as_ref()
+					.map(|b| document.base_color_image(b))
+					.transpose()?;
+				if let Some((img, _)) = src_diffuse {
+					image_usage[img].host_decode = true;
+				}
+				if let Some((img, _)) = src_sg {
+					image_usage[img].host_decode = true;
+				}
+				let bc_index = next_image_index;
+				let orm_index = next_image_index + 1;
+				next_image_index += 2;
+				let bc_mip = src_diffuse
+					.or(src_sg)
+					.map_or(MaterialMipFilter::Base, |(_, f)| f);
+				let orm_mip = src_sg
+					.or(src_diffuse)
+					.map_or(MaterialMipFilter::Base, |(_, f)| f);
+				mip_filters[0] = bc_mip;
+				mip_filters[1] = orm_mip;
+				pending_bakes.push(PendingSpecGlossBake {
+					base_color_index: bc_index,
+					orm_index,
+					base_color_mips: bc_mip != MaterialMipFilter::Base,
+					orm_mips: orm_mip != MaterialMipFilter::Base,
+					diffuse_image: src_diffuse.map(|(i, _)| i),
+					sg_image: src_sg.map(|(i, _)| i),
+					diffuse_factor,
+					specular_factor,
+					glossiness_factor,
+				});
+				(Some(bc_index), Some(orm_index))
+			} else {
+				let mut mark_pbr =
+					|binding: Option<(usize, MaterialMipFilter)>, srgb: bool, slot: usize| {
+						binding.map(|(image, mip_filter)| {
+							if srgb {
+								image_usage[image].srgb = true;
+								image_usage[image].srgb_mips |= mip_filter != MaterialMipFilter::Base;
+							} else {
+								image_usage[image].linear = true;
+								image_usage[image].linear_mips |= mip_filter != MaterialMipFilter::Base;
+							}
+							mip_filters[slot] = mip_filter;
+							image
+						})
+					};
+				let base_color_texture = mark_pbr(
+					slot0_binding
+						.map(|binding| document.base_color_image(binding))
+						.transpose()?,
+					true,
+					0,
+				);
+				let orm = mark_pbr(
+					slot1_binding
+						.map(|binding| document.base_color_image(binding))
+						.transpose()?,
+					false,
+					1,
+				);
+				(base_color_texture, orm)
+			};
 		let mut mark = |binding: Option<(usize, MaterialMipFilter)>, srgb: bool, slot: usize| {
 			binding.map(|(image, mip_filter)| {
 				if srgb {
@@ -466,22 +2038,6 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 				image
 			})
 		};
-		let base_color_texture = mark(
-			pbr
-				.and_then(|m| m.base_color_texture.as_ref())
-				.map(|binding| document.base_color_image(binding))
-				.transpose()?,
-			true,
-			0,
-		);
-		let orm = mark(
-			pbr
-				.and_then(|m| m.metallic_roughness_texture.as_ref())
-				.map(|binding| document.base_color_image(binding))
-				.transpose()?,
-			false,
-			1,
-		);
 		let normal = mark(
 			material
 				.normal_texture
@@ -525,7 +2081,52 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 			true,
 			4,
 		);
-		let maps = [orm, normal, occlusion, emission_map];
+		let transmission_map = mark(
+			transmission_texture
+				.map(|b| document.base_color_image(b))
+				.transpose()?,
+			false,
+			5,
+		);
+		let coat_map = mark(
+			coat_texture
+				.map(|b| document.base_color_image(b))
+				.transpose()?,
+			false,
+			6,
+		);
+		let coat_roughness_map = mark(
+			coat_roughness_texture
+				.map(|b| document.base_color_image(b))
+				.transpose()?,
+			false,
+			7,
+		);
+		let coat_normal_map = mark(
+			coat_normal_texture
+				.map(|b| document.texture_image(b.index))
+				.transpose()?,
+			false,
+			8,
+		);
+		let thickness_map = mark(
+			thickness_texture
+				.map(|b| document.base_color_image(b))
+				.transpose()?,
+			false,
+			9,
+		);
+		let maps = [
+			orm,
+			normal,
+			occlusion,
+			emission_map,
+			transmission_map,
+			coat_map,
+			coat_roughness_map,
+			coat_normal_map,
+			thickness_map,
+		];
 		let lighting_maps = maps.iter().any(Option::is_some);
 		inspection.lighting_maps |= lighting_maps;
 		material_uv_sets.push(uv_sets);
@@ -541,6 +2142,13 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 				metalness,
 				roughness,
 				normal_scale,
+				specular_ior: ior,
+				transmission_weight: transmission_factor,
+				transmission_thickness: thickness,
+				transmission_color: attenuation_color,
+				transmission_depth: attenuation_distance.unwrap_or(0.0),
+				coat_weight,
+				coat_roughness,
 				emission_color: emission,
 				emission_scale: if emission == [0.0; 3] {
 					0.0
@@ -566,17 +2174,42 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 			maps,
 			mip_filters,
 			occlusion_strength,
+			authored_volume: thickness > 0.0,
+			coat_normal_scale,
+			uv1_mask,
 		});
 	}
 
+	let mut skinned_meshes = std::collections::HashSet::new();
+	for node in &document.nodes {
+		if node.skin.is_some()
+			&& let Some(mesh_idx) = node.mesh
+		{
+			skinned_meshes.insert(mesh_idx);
+		}
+	}
 	let mut geometry = GeometryBudget::default();
 	let mut mesh_ranges = Vec::with_capacity(document.meshes.len());
 	let mut mesh_materials = Vec::new();
 	let mut mesh_shading = Vec::new();
+	let mut mesh_skin_influences: Vec<Option<Vec<SkinInfluence>>> = Vec::new();
 	for (index, mesh) in document.meshes.iter().enumerate() {
+		let is_skinned = skinned_meshes.contains(&index);
 		let start = scene.meshes.len();
 		if mesh.primitives.is_empty() || mesh.primitives.len() > OA_MAX_PRIMITIVES - start {
 			return Err(invalid("missing primitives or primitive budget exceeded"));
+		}
+		if mesh.weights.iter().any(|w| !w.is_finite()) {
+			return Err(invalid("mesh morph weights must be finite"));
+		}
+		let target_count = mesh.primitives[0].targets.len();
+		if mesh
+			.primitives
+			.iter()
+			.any(|p| p.targets.len() != target_count)
+			|| (!mesh.weights.is_empty() && mesh.weights.len() != target_count)
+		{
+			return Err(invalid("mesh morph target count and weights must match"));
 		}
 		for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
 			let material = primitive
@@ -595,8 +2228,15 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 			let uv_sets = primitive
 				.material
 				.map_or(&[][..], |index| &material_uv_sets[index]);
-			let (data, shading) = document.mesh_primitive(primitive, buffers, uv_sets, &mut geometry)?;
+			let (data, shading) =
+				document.mesh_primitive(primitive, buffers, uv_sets, &mesh.weights, &mut geometry)?;
+			let influences = if is_skinned {
+				document.read_primitive_skin_influences(primitive, data.vertices.len(), buffers)?
+			} else {
+				None
+			};
 			mesh_shading.push(shading);
+			mesh_skin_influences.push(influences);
 			let name = mesh.name.clone().unwrap_or_else(|| format!("Mesh {index}"));
 			scene.meshes.push(SceneMesh {
 				id: SceneMeshId(resource_id(scene.meshes.len())),
@@ -631,6 +2271,10 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 		.collect();
 	let mut instances = GeometryBudget::default();
 	let mut draw_count = 0;
+	let mut gltf_node_to_scene_node: std::collections::HashMap<usize, usize> =
+		std::collections::HashMap::with_capacity(document.nodes.len());
+	let mut gltf_node_worlds: Vec<Mat4> = vec![Mat4::identity(); document.nodes.len()];
+	let mut pending_skinned_draws: Vec<(usize, usize, usize)> = Vec::new();
 	while let Some((index, parent_world)) = stack.pop() {
 		let source = &document.nodes[index];
 		let local = locals[index];
@@ -638,7 +2282,10 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 		if !world.is_finite() || world.try_normal_matrix(INVERSE_TOLERANCE).is_none() {
 			return Err(invalid("singular or nonfinite world transform"));
 		}
+		gltf_node_worlds[index] = world;
 		let id = SceneNodeId(resource_id(index));
+		let scene_node_idx = scene.nodes.len();
+		gltf_node_to_scene_node.insert(index, scene_node_idx);
 		scene.nodes.push(SceneNode {
 			id,
 			name: source
@@ -649,10 +2296,52 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 			mesh: SceneMeshId(0),
 			material: None,
 			local_transform: local,
-			visible: true,
+			visible: !source.is_hidden_zero_scale(),
 		});
-		if let Some(mesh) = source.mesh {
-			for primitive in mesh_ranges[mesh].clone() {
+		if let Some(mesh_index) = source.mesh {
+			let range = if !source.weights.is_empty()
+				&& source.weights != document.meshes[mesh_index].weights
+			{
+				let mesh_def = &document.meshes[mesh_index];
+				let start = scene.meshes.len();
+				if mesh_def.primitives.len() > OA_MAX_PRIMITIVES - start {
+					return Err(exhausted("primitive budget exceeded"));
+				}
+				let base_name = mesh_def
+					.name
+					.clone()
+					.unwrap_or_else(|| format!("Mesh {mesh_index}"));
+				for (primitive_index, primitive) in mesh_def.primitives.iter().enumerate() {
+					if primitive.is_line_list() {
+						continue;
+					}
+					let material = primitive
+						.material
+						.map(|mat_idx| scene.materials[mat_idx].id);
+					let uv_sets = primitive
+						.material
+						.map_or(&[][..], |mat_idx| &material_uv_sets[mat_idx]);
+					let (data, shading) =
+						document.mesh_primitive(primitive, buffers, uv_sets, &source.weights, &mut geometry)?;
+					let influences = if source.skin.is_some() {
+						document.read_primitive_skin_influences(primitive, data.vertices.len(), buffers)?
+					} else {
+						None
+					};
+					mesh_shading.push(shading);
+					mesh_skin_influences.push(influences);
+					scene.meshes.push(SceneMesh {
+						id: SceneMeshId(resource_id(scene.meshes.len())),
+						name: format!("{base_name} / {primitive_index}"),
+						data,
+					});
+					mesh_materials.push(material);
+				}
+				start..scene.meshes.len()
+			} else {
+				mesh_ranges[mesh_index].clone()
+			};
+			for primitive in range {
 				let mesh = &scene.meshes[primitive];
 				instances.charge(mesh.data.vertices.len(), mesh.data.indices.len())?;
 				if draw_count >= OA_MAX_PRIMITIVES {
@@ -666,6 +2355,7 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 				{
 					return Err(invalid("world-space vertex is nonfinite"));
 				}
+				let draw_node_idx = scene.nodes.len();
 				scene.nodes.push(SceneNode {
 					id: SceneNodeId(resource_id(document.nodes.len() + draw_count)),
 					name: mesh.name.clone(),
@@ -675,23 +2365,298 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 					local_transform: Transform::default(),
 					visible: true,
 				});
+				if let Some(skin_idx) = source.skin {
+					pending_skinned_draws.push((primitive, draw_node_idx, skin_idx));
+				}
 				draw_count += 1;
 			}
 		}
 		stack.extend(source.children.iter().rev().map(|&child| (child, world)));
 	}
-	if draw_count == 0 {
+	let animation = build_gltf_animation(
+		&document,
+		buffers,
+		&parents,
+		&locals,
+		&gltf_node_worlds,
+		&gltf_node_to_scene_node,
+		&mut scene,
+		&mut mesh_shading,
+		&mesh_skin_influences,
+		&pending_skinned_draws,
+	)?;
+	if draw_count == 0 && !animation.has_skeletons() {
 		return Err(invalid("selected scene contains no indexed geometry"));
 	}
 	validate_scene(&scene)?;
-	let images = document.decode_images(buffers, &resolved.images, &image_usage, &mut inspection)?;
-	Ok(GlbAsset {
+	let mut images =
+		document.decode_images(buffers, &resolved.images, &image_usage, &mut inspection)?;
+	if !pending_bakes.is_empty() {
+		images.resize_with(next_image_index, || None);
+		for bake in &pending_bakes {
+			let diffuse_img = bake.diffuse_image.and_then(|i| images[i].as_ref());
+			let sg_img = bake.sg_image.and_then(|i| images[i].as_ref());
+			let (bc, orm) = bake_specular_glossiness(bake, diffuse_img, sg_img);
+			images[bake.base_color_index] = Some(bc);
+			images[bake.orm_index] = Some(orm);
+		}
+		for (slot, usage) in images.iter_mut().zip(&image_usage) {
+			if !usage.srgb && !usage.linear {
+				*slot = None;
+			}
+		}
+	}
+	Ok(GlbAsset::from_parts(
 		scene,
 		images,
 		materials,
 		mesh_shading,
 		inspection,
-	})
+		animation,
+	))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gltf_animation(
+	document: &Document,
+	buffers: &[Vec<u8>],
+	parents: &[Option<usize>],
+	locals: &[Transform],
+	gltf_node_worlds: &[Mat4],
+	gltf_node_to_scene_node: &std::collections::HashMap<usize, usize>,
+	scene: &mut Scene,
+	mesh_shading: &mut [GlbMeshShading],
+	mesh_skin_influences: &[Option<Vec<SkinInfluence>>],
+	pending_skinned_draws: &[(usize, usize, usize)],
+) -> Result<SceneAnimation> {
+	let mut animation = SceneAnimation::default();
+	let mut skin_remaps: Vec<Vec<u32>> = Vec::with_capacity(document.skins.len());
+
+	for (skin_idx, skin) in document.skins.iter().enumerate() {
+		let ibm_list = match skin.inverse_bind_matrices {
+			Some(acc_idx) => document.read_mat4_list(acc_idx, buffers)?,
+			None => vec![Mat4::identity(); skin.joints.len()],
+		};
+		let mut gltf_to_joint: std::collections::HashMap<usize, u32> =
+			std::collections::HashMap::with_capacity(skin.joints.len());
+		for (j, &gltf_node) in skin.joints.iter().enumerate() {
+			gltf_to_joint.insert(gltf_node, j as u32);
+		}
+
+		let mut raw_joints = Vec::with_capacity(skin.joints.len());
+		for (j, &gltf_node) in skin.joints.iter().enumerate() {
+			// Walk ancestors until hitting another joint in this skin (handles intermediate empty nodes).
+			let mut cur = parents[gltf_node];
+			let mut parent_joint = None;
+			while let Some(anc) = cur {
+				if let Some(&pj) = gltf_to_joint.get(&anc) {
+					parent_joint = Some(pj);
+					break;
+				}
+				cur = parents[anc];
+			}
+			let name = document.nodes[gltf_node]
+				.name
+				.clone()
+				.unwrap_or_else(|| format!("Joint {j}"));
+			let rest = locals[gltf_node];
+			let inv_bind = ibm_list.get(j).copied().unwrap_or_else(Mat4::identity);
+			let bind = inv_bind
+				.try_affine_inverse(INVERSE_TOLERANCE)
+				.or_else(|| inv_bind.try_inverse(INVERSE_TOLERANCE))
+				.unwrap_or(gltf_node_worlds[gltf_node]);
+			raw_joints.push(SkeletonJoint {
+				name: name.clone(),
+				path: name,
+				parent: parent_joint,
+				depth: 0,
+				joint: Joint::from(rest),
+				rest_transform: rest,
+				bind_transform: bind,
+				inverse_bind_matrix: inv_bind,
+				bone_length: rest.position().length(),
+			});
+		}
+
+		let skel_name = skin
+			.name
+			.clone()
+			.unwrap_or_else(|| format!("Skeleton {skin_idx}"));
+		let (skeleton, old_to_new) = Skeleton::new(skin_idx as u32, skel_name, raw_joints)?;
+		let mut joint_nodes = vec![None; skeleton.joint_count()];
+		for (old_j, &gltf_node) in skin.joints.iter().enumerate() {
+			let new_j = old_to_new[old_j] as usize;
+			joint_nodes[new_j] = gltf_node_to_scene_node.get(&gltf_node).copied();
+		}
+		let root_node = skin
+			.skeleton
+			.and_then(|r| gltf_node_to_scene_node.get(&r).copied());
+		animation.skeletons.push(SceneSkeleton {
+			skeleton,
+			root_node,
+			joint_nodes,
+			joint_display_radii: Vec::new(),
+			rest_scale: 1.0,
+			joint_bind_frames: Vec::new(),
+			active_clip: None,
+		});
+		skin_remaps.push(old_to_new);
+	}
+
+	// Bind skinned meshes with remapped topological joint indices.
+	for &(mesh_idx, draw_node_idx, skin_idx) in pending_skinned_draws {
+		let Some(Some(raw_influences)) = mesh_skin_influences.get(mesh_idx) else {
+			continue;
+		};
+		let Some(remap) = skin_remaps.get(skin_idx) else {
+			continue;
+		};
+		let remapped_influences: Vec<SkinInfluence> = raw_influences
+			.iter()
+			.map(|inf| {
+				let joints = inf.joints.map(|j| {
+					remap
+						.get(j as usize)
+						.and_then(|&nj| u16::try_from(nj).ok())
+						.unwrap_or(0)
+				});
+				SkinInfluence {
+					joints,
+					weights: inf.weights,
+				}
+			})
+			.collect();
+		let mesh = &scene.meshes[mesh_idx];
+		let bind_positions = mesh.data.vertices.iter().map(|v| v.position).collect();
+		let bind_normals = mesh.data.vertices.iter().map(|v| v.normal).collect();
+		let bind_tangents = mesh_shading.get(mesh_idx).and_then(|s| s.tangents.clone());
+		animation.skins.push(SkinnedMeshBind {
+			mesh_index: mesh_idx,
+			node_index: draw_node_idx,
+			binding: SkinBinding {
+				skeleton_index: skin_idx,
+				geom_bind_transform: Mat4::identity(),
+				influences: remapped_influences,
+			},
+			bind_positions,
+			bind_normals,
+			bind_tangents,
+		});
+	}
+
+	// Decode glTF 2.0 animations into NodeTracks clips.
+	for (anim_idx, wire_anim) in document.animations.iter().enumerate() {
+		let mut tracks_by_node: std::collections::BTreeMap<usize, TransformTrack> =
+			std::collections::BTreeMap::new();
+		let mut min_time = f32::INFINITY;
+		let mut max_time = f32::NEG_INFINITY;
+
+		for channel in &wire_anim.channels {
+			let Some(gltf_node) = channel.target.node else {
+				continue;
+			};
+			let Some(&scene_node_idx) = gltf_node_to_scene_node.get(&gltf_node) else {
+				continue;
+			};
+			let Some(sampler) = wire_anim.samplers.get(channel.sampler) else {
+				continue;
+			};
+			let interpolation = match sampler.interpolation.as_deref().unwrap_or("LINEAR") {
+				"STEP" => AnimInterpolation::Step,
+				"CUBICSPLINE" => AnimInterpolation::CubicSpline,
+				_ => AnimInterpolation::Linear,
+			};
+			let Ok(times) = document.read_scalar_f32(sampler.input, buffers) else {
+				continue;
+			};
+			if times.is_empty() {
+				continue;
+			}
+			let t0 = times[0];
+			let t1 = *times.last().unwrap_or(&t0);
+			min_time = min_time.min(t0);
+			max_time = max_time.max(t1);
+
+			let track = tracks_by_node
+				.entry(scene_node_idx)
+				.or_insert_with(|| TransformTrack {
+					target_index: scene_node_idx,
+					translation: None,
+					rotation: None,
+					scale: None,
+				});
+			match channel.target.path.as_str() {
+				"translation" => {
+					if let Ok(values) = document.read_vec3_list(sampler.output, buffers) {
+						let ts = TrackSamples {
+							times,
+							values,
+							interpolation,
+						};
+						if ts.validate().is_ok() {
+							track.translation = Some(ts);
+						}
+					}
+				}
+				"rotation" => {
+					if let Ok(values) = document.read_quat_list(sampler.output, buffers) {
+						let ts = TrackSamples {
+							times,
+							values,
+							interpolation,
+						};
+						if ts.validate().is_ok() {
+							track.rotation = Some(ts);
+						}
+					}
+				}
+				"scale" => {
+					if let Ok(values) = document.read_vec3_list(sampler.output, buffers) {
+						let ts = TrackSamples {
+							times,
+							values,
+							interpolation,
+						};
+						if ts.validate().is_ok() {
+							track.scale = Some(ts);
+						}
+					}
+				}
+				_ => {}
+			}
+		}
+
+		let tracks: Vec<TransformTrack> = tracks_by_node.into_values().collect();
+		if tracks.is_empty() {
+			continue;
+		}
+		let fps = 30.0_f32;
+		let t_start = if min_time.is_finite() { min_time } else { 0.0 };
+		let t_end = if max_time.is_finite() {
+			max_time.max(t_start)
+		} else {
+			t_start
+		};
+		let start_frame = (t_start * fps).round() as i32;
+		let end_frame = (t_end * fps).round().max(start_frame as f32) as i32;
+		let name = wire_anim
+			.name
+			.clone()
+			.filter(|s| !s.trim().is_empty())
+			.unwrap_or_else(|| format!("Animation {}", anim_idx + 1));
+		animation.clips.push(AnimationClip {
+			name,
+			frames_per_second: fps,
+			start_frame,
+			end_frame,
+			duration_seconds: (t_end - t_start).max(0.0),
+			data: AnimationClipData::NodeTracks(tracks),
+		});
+	}
+
+	animation.bind_default_skeleton_clips();
+	animation.finalize(scene);
+	Ok(animation)
 }
 
 fn node_hierarchy(document: &Document) -> Result<(Vec<Option<usize>>, Vec<Transform>)> {
@@ -700,6 +2665,20 @@ fn node_hierarchy(document: &Document) -> Result<(Vec<Option<usize>>, Vec<Transf
 	for (index, node) in document.nodes.iter().enumerate() {
 		if node.mesh.is_some_and(|mesh| mesh >= document.meshes.len()) {
 			return Err(invalid("node references a missing mesh"));
+		}
+		if !node.weights.is_empty() {
+			let Some(mesh_index) = node.mesh else {
+				return Err(invalid("node morph weights require a mesh"));
+			};
+			let target_count = document.meshes[mesh_index]
+				.primitives
+				.first()
+				.map_or(0, |p| p.targets.len());
+			if node.weights.len() != target_count || node.weights.iter().any(|w| !w.is_finite()) {
+				return Err(invalid(
+					"node morph weights must be finite and match mesh morph targets",
+				));
+			}
 		}
 		for &child in &node.children {
 			let parent = parents

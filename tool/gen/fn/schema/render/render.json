@@ -33,13 +33,13 @@
       "stable_id": 693, "name": "surface_vert", "fusion_class": "opaque", "kernel_id": "RenderSurfaceVert",
       "source": "src/slang/render/surface.vert.slang",
       "stage": "vertex",
-      "push_fields": [["model_view_projection", "float4x4"], ["model_matrix", "float4x4"]]
+      "push_fields": [["world_to_clip", "float4x4"], ["world_to_mesh", "float3x4"], ["face_pass", "uint32"], ["peel_previous", "uint32"]]
     },
     {
       "stable_id": 694, "name": "surface_frag", "fusion_class": "opaque", "kernel_id": "RenderSurfaceFrag",
       "source": "src/slang/render/surface.frag.slang",
       "stage": "fragment",
-      "push_fields": []
+      "push_fields": [["world_to_clip", "float4x4"], ["world_to_mesh", "float3x4"], ["face_pass", "uint32"], ["peel_previous", "uint32"]]
     },
     {
       "stable_id": 695, "name": "vertex_color_lit_vert", "fusion_class": "opaque", "kernel_id": "RenderVertexColorLitVert",
@@ -82,6 +82,38 @@
       "source": "src/slang/render/scene_shadow.frag.slang",
       "stage": "fragment",
       "push_fields": []
+    },
+    {
+      "stable_id": 831, "name": "scene_peel_frag", "fusion_class": "opaque", "kernel_id": "RenderScenePeelFrag",
+      "source": "src/slang/render/scene_peel.frag.slang",
+      "stage": "fragment",
+      "push_fields": [["world_to_clip", "float4x4"], ["world_to_mesh", "float3x4"], ["face_pass", "uint32"], ["peel_previous", "uint32"]]
+    },
+    {
+      "stable_id": 832, "name": "scene_peel_msaa_frag", "fusion_class": "opaque", "kernel_id": "RenderScenePeelMsaaFrag",
+      "source": "src/slang/render/scene_peel.frag.slang",
+      "defines": {"PEEL_MULTISAMPLE": 1},
+      "stage": "fragment",
+      "push_fields": [["world_to_clip", "float4x4"], ["world_to_mesh", "float3x4"], ["face_pass", "uint32"], ["peel_previous", "uint32"]]
+    },
+    {
+      "stable_id": 833, "name": "scene_peel_composite_frag", "fusion_class": "opaque", "kernel_id": "RenderScenePeelCompositeFrag",
+      "source": "src/slang/render/surface.frag.slang",
+      "defines": {"SURFACE_PEEL_COMPOSITE": 1},
+      "stage": "fragment",
+      "push_fields": [["world_to_clip", "float4x4"], ["world_to_mesh", "float3x4"], ["face_pass", "uint32"], ["peel_previous", "uint32"]]
+    },
+    {
+      "stable_id": 836, "name": "selection_mask_frag", "fusion_class": "opaque", "kernel_id": "RenderSelectionMaskFrag",
+      "source": "src/slang/render/selection_mask.frag.slang",
+      "stage": "fragment",
+      "push_fields": [["world_to_clip", "float4x4"], ["world_to_mesh", "float3x4"], ["face_pass", "uint32"], ["peel_previous", "uint32"]]
+    },
+    {
+      "stable_id": 837, "name": "scene_gbuffer_frag", "fusion_class": "opaque", "kernel_id": "RenderSceneGbufferFrag",
+      "source": "src/slang/render/scene_gbuffer.frag.slang",
+      "stage": "fragment",
+      "push_fields": [["world_to_clip", "float4x4"], ["world_to_mesh", "float3x4"], ["face_pass", "uint32"], ["peel_previous", "uint32"]]
     }
   ]
 }

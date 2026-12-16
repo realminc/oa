@@ -13,6 +13,11 @@ use super::{
 };
 pub use crate::runtime::types::PresentationCapabilities;
 
+enum SurfaceWindow<'window> {
+	Borrowed(PhantomData<&'window SdlWindow>),
+	Owned(SdlWindow),
+}
+
 pub struct PresentationSurface<'window> {
 	_device: Arc<Device>,
 	handle: vk::SurfaceKHR,
@@ -21,7 +26,7 @@ pub struct PresentationSurface<'window> {
 	/// The queue-family index that can present to this surface.
 	/// May differ from the graphics queue family on some devices.
 	present_queue_family: Option<u32>,
-	_window: PhantomData<&'window SdlWindow>,
+	window: SurfaceWindow<'window>,
 }
 
 impl<'window> PresentationSurface<'window> {
@@ -36,62 +41,34 @@ impl<'window> PresentationSurface<'window> {
 		device: &Arc<Device>,
 		window: &'window SdlWindow,
 	) -> Result<Self> {
-		let instance = device.instance();
-		// SAFETY: the SDL window and Vulkan instance are retained by the two
-		// lifetimes carried by this object; SDL received the required extensions.
-		// SDL's surface factory takes the raw VkInstance handle.
-		let handle = unsafe {
-			window
-				.window
-				.vulkan_create_surface(instance.raw().handle().0.cast())
-		}
-		.map_err(|source| Error::backend_failure("SDL3", "Vulkan surface creation", source))?;
-		let handle = vk::SurfaceKHR(handle as u64);
+		create_surface_with_owner(device, window, SurfaceWindow::Borrowed(PhantomData))
+	}
 
-		// Determine whether the graphics queue family can present to this surface.
-		// If it cannot, search all queue families for one that can.
-		let physical = device.physical();
-		let graphics_family = physical.graphics_queue_family;
-		let graphics_present_supported = graphics_family
-			.map(|family| surface_support(instance.raw(), physical.handle, family, handle))
-			.transpose()
-			.map_err(|source| Error::backend_failure("Vulkan", "surface present-support query", source))?
-			.unwrap_or(false);
-
-		// Find a dedicated present family when the graphics family cannot present.
-		// Enumerate all queue families and pick the first that supports presenting
-		// to this surface (including the graphics family itself as a fallback).
-		let present_queue_family = if graphics_present_supported {
-			graphics_family
-		} else {
-			let queue_families = unsafe {
-				instance
-					.raw()
-					.get_physical_device_queue_family_properties(physical.handle)
-			}
-			.map_err(|source| Error::backend_failure("Vulkan", "queue-family property query", source))?;
-			let mut found = None;
-			for (index, _props) in queue_families.iter().enumerate() {
-				let supported =
-					surface_support(instance.raw(), physical.handle, index as u32, handle).unwrap_or(false);
-				if supported {
-					found = Some(index as u32);
-					break;
-				}
-			}
-			found
-		};
-
-		Ok(Self {
+	/// Create a surface taking ownership of `window` so it drops strictly after
+	/// `vkDestroySurfaceKHR` runs in `Drop`.
+	#[cfg(feature = "viewer")]
+	pub(in crate::runtime) fn create_owned(
+		device: &Arc<Device>,
+		window: SdlWindow,
+	) -> Result<PresentationSurface<'static>> {
+		let (handle, graphics_present_supported, prefer_transparent, present_queue_family) =
+			create_surface_parts(device, &window)?;
+		Ok(PresentationSurface {
 			_device: device.clone(),
 			handle,
 			graphics_present_supported,
-			prefer_transparent: window.window.window_flags().0
-				& sdl3::sys::video::SDL_WINDOW_TRANSPARENT.0
-				!= 0,
+			prefer_transparent,
 			present_queue_family,
-			_window: PhantomData,
+			window: SurfaceWindow::Owned(window),
 		})
+	}
+
+	#[cfg(feature = "viewer")]
+	pub(in crate::runtime) fn owned_window(&self) -> Option<&SdlWindow> {
+		match &self.window {
+			SurfaceWindow::Owned(window) => Some(window),
+			SurfaceWindow::Borrowed(_) => None,
+		}
 	}
 
 	/// Return the queue-family index that can present to this surface, if known.
@@ -327,6 +304,76 @@ impl Drop for PresentationSurface<'_> {
 				.destroy_surface_khr(self.handle, std::ptr::null());
 		}
 	}
+}
+
+fn create_surface_with_owner<'window>(
+	device: &Arc<Device>,
+	window: &SdlWindow,
+	owner: SurfaceWindow<'window>,
+) -> Result<PresentationSurface<'window>> {
+	let (handle, graphics_present_supported, prefer_transparent, present_queue_family) =
+		create_surface_parts(device, window)?;
+	Ok(PresentationSurface {
+		_device: device.clone(),
+		handle,
+		graphics_present_supported,
+		prefer_transparent,
+		present_queue_family,
+		window: owner,
+	})
+}
+
+fn create_surface_parts(
+	device: &Arc<Device>,
+	window: &SdlWindow,
+) -> Result<(vk::SurfaceKHR, bool, bool, Option<u32>)> {
+	let instance = device.instance();
+	// SAFETY: the SDL window and Vulkan instance are retained by the two
+	// lifetimes/owners carried by `PresentationSurface`; SDL received the required extensions.
+	let handle = unsafe {
+		window
+			.window
+			.vulkan_create_surface(instance.raw().handle().0.cast())
+	}
+	.map_err(|source| Error::backend_failure("SDL3", "Vulkan surface creation", source))?;
+	let handle = vk::SurfaceKHR(handle as u64);
+
+	let physical = device.physical();
+	let graphics_family = physical.graphics_queue_family;
+	let graphics_present_supported = graphics_family
+		.map(|family| surface_support(instance.raw(), physical.handle, family, handle))
+		.transpose()
+		.map_err(|source| Error::backend_failure("Vulkan", "surface present-support query", source))?
+		.unwrap_or(false);
+
+	let present_queue_family = if graphics_present_supported {
+		graphics_family
+	} else {
+		let queue_families = unsafe {
+			instance
+				.raw()
+				.get_physical_device_queue_family_properties(physical.handle)
+		}
+		.map_err(|source| Error::backend_failure("Vulkan", "queue-family property query", source))?;
+		let mut found = None;
+		for (index, _props) in queue_families.iter().enumerate() {
+			let supported =
+				surface_support(instance.raw(), physical.handle, index as u32, handle).unwrap_or(false);
+			if supported {
+				found = Some(index as u32);
+				break;
+			}
+		}
+		found
+	};
+	let prefer_transparent =
+		window.window.window_flags().0 & sdl3::sys::video::SDL_WINDOW_TRANSPARENT.0 != 0;
+	Ok((
+		handle,
+		graphics_present_supported,
+		prefer_transparent,
+		present_queue_family,
+	))
 }
 
 fn surface_support(

@@ -1,9 +1,25 @@
 //! Canvas background and grid overlays. Donor: `oa::Viewer::renderVisualWorkspace`.
 
 use super::config::{ViewerCanvasBackground, ViewerConfig};
+use crate::imgui::{Context, Display, Rect, RoundCorners, hex_rgba};
 use crate::input::Navigation;
-use crate::ui::{TextLayoutConfig, Ui, types::PixelRect};
+use crate::ui::{ImguiFont, Ui, types::PixelRect};
 use crate::{Color, Result};
+
+/// Cached native ImGui context and font strike for the viewer stats HUD badge.
+pub struct HudState {
+	context: Context,
+	font: Option<ImguiFont>,
+}
+
+impl Default for HudState {
+	fn default() -> Self {
+		Self {
+			context: Context::new("ViewerHud"),
+			font: None,
+		}
+	}
+}
 
 /// Preserve the donor's image-space guide geometry and background composition.
 /// Donor: `oa::Viewer::renderVisualWorkspace` (mechanical Rust adaptation).
@@ -73,40 +89,52 @@ pub fn draw_hud(
 	mode: &str,
 	bottom_inset: f32,
 	config: &ViewerConfig,
+	state: &mut HudState,
 ) -> Result<()> {
-	if !config.show_stats {
+	if !config.show_stats || viewport.w == 0 || viewport.h == 0 {
 		return Ok(());
 	}
 	let scale = ui.content_scale();
 	let text = format!("{mode}  {:.0}%", navigation.zoom() * 100.0);
-	let layout = TextLayoutConfig {
-		font: crate::ui::FontId::SansSemibold,
-		size: 24.0 * scale,
-		..Default::default()
+	let font_size = (24.0 * scale).round().max(11.0);
+	let font_owner = ui.imgui_font(&mut state.font, font_size)?;
+	let font = &font_owner.font;
+	let pad_x = (12.0 * scale).round();
+	let pad_y = (8.0 * scale).round();
+	let box_w = (font.line_width(&text, font_size) + 2.0 * pad_x)
+		.ceil()
+		.max(1.0);
+	let box_h = (font_size + 2.0 * pad_y).ceil().max(1.0);
+	let margin = (16.0 * scale).round();
+	let box_x = ((viewport.x + viewport.w as i32) as f32 - margin - box_w).round();
+	let box_y = ((viewport.y + viewport.h as i32) as f32 - bottom_inset - margin - box_h).round();
+	let rect = Rect::new([box_x, box_y], [box_x + box_w, box_y + box_h]);
+
+	let display = Display {
+		origin: [0.0; 2],
+		size: [viewport.w as f32, viewport.h as f32],
+		framebuffer_scale: [1.0; 2],
 	};
-	let pad_x = 12.0 * scale;
-	let pad_y = 8.0 * scale;
-	let box_w = ui.measure_text(&text, layout)? + 2.0 * pad_x;
-	let box_h = layout.size + 2.0 * pad_y;
-	let margin = 16.0 * scale;
-	let box_x = (viewport.x + viewport.w as i32) as f32 - margin - box_w;
-	let box_y = (viewport.y + viewport.h as i32) as f32 - bottom_inset - margin - box_h;
-	ui.rect(
-		PixelRect::new(
-			box_x.round() as i32,
-			box_y.round() as i32,
-			box_w.ceil().max(1.0) as u32,
-			box_h.ceil().max(1.0) as u32,
-		),
-		Color::new_from_u32(0x00000080),
-		6.0 * scale,
-	)?;
-	ui.text_at(
+	let full_clip = Rect::new([0.0; 2], [viewport.w as f32, viewport.h as f32]);
+	let mut frame = state.context.frame(display, full_clip);
+	frame.rect_filled_rounded(
+		rect,
+		hex_rgba(0x0000_0080),
+		(6.0 * scale).round(),
+		RoundCorners::ALL,
+		font.white,
+	);
+	frame.label(
 		&text,
-		[box_x + pad_x, box_y + pad_y + layout.size * 0.85],
-		layout,
-		Color::new_from_u32(0xFFFFFFFF),
-		viewport,
-	)?;
+		font,
+		font_size,
+		rect,
+		[0.5, 0.5],
+		hex_rgba(0xFFFF_FFFF),
+	);
+	let font_tex_id = font.white.texture;
+	ui.imgui_draw(frame.finish(), |id| {
+		(id == font_tex_id).then_some((&font_owner.texture, false))
+	})?;
 	Ok(())
 }

@@ -60,7 +60,7 @@ class InventoryTests(unittest.TestCase):
 				text = src.read_text()
 				for child in _UNIT_PATH.findall(text):
 					unit = (src.parent / child).resolve()
-					self.assertEqual(unit.parent.parent, ROOT / "test/rs", f"unit test is outside test/rs: {unit}")
+					self.assertTrue(unit.is_relative_to(ROOT / "test/rs"), f"unit test is outside test/rs: {unit}")
 					self.assertTrue(unit.is_file(), f"unit test source is missing: {unit}")
 					self.assertNotIn(unit, seen, f"test source registered twice: {unit}")
 					seen.add(unit)

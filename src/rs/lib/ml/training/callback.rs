@@ -14,12 +14,14 @@ use super::{
 
 mod checkpoint;
 mod csv;
+mod jsonl;
 mod phase;
 mod policy;
 mod validation;
 
 pub use checkpoint::CheckpointCallback;
 pub use csv::CsvLoggerCallback;
+pub use jsonl::JsonlLoggerCallback;
 pub use phase::{PhaseCallback, TrainingPhase};
 pub use policy::{EarlyStopMode, EarlyStoppingCallback, LearningRateCallback};
 pub use validation::{ValidationCallback, ValidationMetric};

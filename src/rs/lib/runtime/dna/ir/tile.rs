@@ -10861,7 +10861,7 @@ impl BlockProgram {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/ir_tile_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/ir_tile_unit.rs"]
 mod tests;
 
 /// The shared cooperative staging/accumulate body of the GEMM-family

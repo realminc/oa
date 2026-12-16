@@ -102,5 +102,5 @@ fn select_candidate<D, C>(
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/audio/device_unit.rs"]
+#[path = "../../../../test/rs/lib/audio/device_unit.rs"]
 mod tests;

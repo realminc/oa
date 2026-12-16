@@ -5,6 +5,10 @@
 
 use std::sync::OnceLock;
 
+#[path = "imgui_font.rs"]
+mod imgui_font;
+pub use imgui_font::BakedFont;
+
 pub use crate::ui::type_gen::{GlyphInfo, TextLayoutConfig};
 use crate::{
 	Color, Error, Result,
@@ -18,6 +22,7 @@ const METADATA: &str = include_str!("../../../font/metadata.json");
 const SANS: &[u8] = include_bytes!("../../../font/IBMPlexSans/IBMPlexSans-Regular.ttf");
 const MONO: &[u8] = include_bytes!("../../../font/IntelOneMono/IntelOneMono-Regular.ttf");
 const SANS_SEMIBOLD: &[u8] = include_bytes!("../../../font/IBMPlexSans/IBMPlexSans-SemiBold.ttf");
+const ICONS: &[u8] = include_bytes!("../../../font/Lucide/lucide.ttf");
 const GLYPH_RECORD_BYTES: usize = 40;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -27,6 +32,7 @@ pub enum FontId {
 	Sans = 0,
 	Mono = 1,
 	SansSemibold = 2,
+	Icons = 3,
 }
 
 struct AtlasMetadata {
@@ -34,6 +40,47 @@ struct AtlasMetadata {
 	height: u32,
 	strikes: Vec<u32>,
 	codepoints: Vec<u32>,
+}
+
+impl AtlasMetadata {
+	fn nearest_strike(&self, pixel_size: f32) -> Option<usize> {
+		self
+			.strikes
+			.iter()
+			.enumerate()
+			.min_by(|(_, a), (_, b)| {
+				((**a as f32 - pixel_size).abs()).total_cmp(&((**b as f32 - pixel_size).abs()))
+			})
+			.map(|(index, _)| index)
+	}
+
+	fn glyph(&self, font: FontId, cp_index: usize, strike_index: usize) -> Option<GlyphInfo> {
+		let font_index = font as usize;
+		if SUPPORT
+			.get(font_index * self.codepoints.len() + cp_index)
+			.copied()?
+			== 0
+		{
+			return None;
+		}
+		let index = (font_index * self.strikes.len() + strike_index) * self.codepoints.len() + cp_index;
+		let record = GLYPHS.get(index * GLYPH_RECORD_BYTES..(index + 1) * GLYPH_RECORD_BYTES)?;
+		let u32_at = |offset| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
+		let f32_at = |offset| f32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
+		Some(GlyphInfo {
+			codepoint: u32_at(8),
+			atlas_x: u32_at(12) as f32,
+			atlas_y: u32_at(16) as f32,
+			atlas_w: u32_at(20) as f32,
+			atlas_h: u32_at(24) as f32,
+			bearing_x: f32_at(28),
+			bearing_y: f32_at(32),
+			advance: f32_at(36),
+			ink_w: u32_at(20) as f32,
+			ink_h: u32_at(24) as f32,
+			raster_size: self.strikes[strike_index] as f32,
+		})
+	}
 }
 
 fn metadata() -> &'static AtlasMetadata {
@@ -94,39 +141,7 @@ impl TextAtlas {
 		}
 		let meta = metadata();
 		let cp_index = meta.codepoints.binary_search(&(codepoint as u32)).ok()?;
-		let font_index = font as usize;
-		if SUPPORT
-			.get(font_index * meta.codepoints.len() + cp_index)
-			.copied()?
-			== 0
-		{
-			return None;
-		}
-		let strike_index = meta
-			.strikes
-			.iter()
-			.enumerate()
-			.min_by(|(_, a), (_, b)| {
-				((**a as f32 - pixel_size).abs()).total_cmp(&((**b as f32 - pixel_size).abs()))
-			})?
-			.0;
-		let index = (font_index * meta.strikes.len() + strike_index) * meta.codepoints.len() + cp_index;
-		let record = GLYPHS.get(index * GLYPH_RECORD_BYTES..(index + 1) * GLYPH_RECORD_BYTES)?;
-		let u32_at = |offset| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
-		let f32_at = |offset| f32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
-		Some(GlyphInfo {
-			codepoint: u32_at(8),
-			atlas_x: u32_at(12) as f32,
-			atlas_y: u32_at(16) as f32,
-			atlas_w: u32_at(20) as f32,
-			atlas_h: u32_at(24) as f32,
-			bearing_x: f32_at(28),
-			bearing_y: f32_at(32),
-			advance: f32_at(36),
-			ink_w: u32_at(20) as f32,
-			ink_h: u32_at(24) as f32,
-			raster_size: meta.strikes[strike_index] as f32,
-		})
+		meta.glyph(font, cp_index, meta.nearest_strike(pixel_size)?)
 	}
 }
 
@@ -181,6 +196,7 @@ impl TextLayout {
 			FontId::Sans => SANS,
 			FontId::Mono => MONO,
 			FontId::SansSemibold => SANS_SEMIBOLD,
+			FontId::Icons => ICONS,
 		};
 		let face = rustybuzz::Face::from_slice(bytes, 0)
 			.ok_or_else(|| Error::failed_precondition("embedded UI font is invalid"))?;

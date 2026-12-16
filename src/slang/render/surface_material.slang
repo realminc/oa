@@ -9,6 +9,19 @@ struct MaterialParams {
 	float2 uv_scale;          float2 uv_offset;
 	float  occlusion_strength; float uv_rotation;
 	uint   unlit;             float alpha_cutoff;
+	float transmission;
+	float coat_weight;
+	float coat_roughness;
+	float coat_ior;
+	float coat_normal_scale;
+	float diffuse_roughness;
+	float volume_thickness;
+	float attenuation_distance;
+	float3 attenuation_color; float specular_anisotropy;
+	float3 coat_color; float specular_anisotropy_rotation;
+	float3 sheen_color; float sheen_weight;
+	float3 subsurface_color; float subsurface_weight;
+	float3 subsurface_radius; float sheen_roughness;
 };
 
 // Shader ABI for render::GlbDisplayMode and the per-material flags.
@@ -16,10 +29,29 @@ static const uint GLB_BASE_COLOR = 1;
 static const uint GLB_WIREFRAME = 2;
 static const uint GLB_SHADED = 3;
 static const uint GLB_TEXTURED = 4;
+static const uint GLB_RENDERED = 5;
 static const uint GLB_SINGLE_SIDED = 1 << 8;
 static const uint GLB_HAS_NORMAL = 1 << 9;
 static const uint GLB_ALPHA_MASK = 1 << 10;
 static const uint GLB_ALPHA_BLEND = 1 << 11;
+static const uint GLB_HAS_COAT_NORMAL = 1 << 12;
+static const uint GLB_AUTHORED_VOLUME = 1 << 13;
+// Per-map secondary UV channel selectors (bits 16..=25 mirror material texture slots 0..=9).
+static const uint GLB_UV1_BASE_COLOR = 1 << 16;
+static const uint GLB_UV1_ORM = 1 << 17;
+static const uint GLB_UV1_NORMAL = 1 << 18;
+static const uint GLB_UV1_OCCLUSION = 1 << 19;
+static const uint GLB_UV1_EMISSION = 1 << 20;
+static const uint GLB_UV1_TRANSMISSION = 1 << 21;
+static const uint GLB_UV1_COAT_WEIGHT = 1 << 22;
+static const uint GLB_UV1_COAT_ROUGHNESS = 1 << 23;
+static const uint GLB_UV1_COAT_NORMAL = 1 << 24;
+static const uint GLB_UV1_THICKNESS = 1 << 25;
+
+bool surface_rejects_face(MaterialParams material, bool front_face) {
+	return !front_face && ((material.inspection_mode & GLB_SINGLE_SIDED) != 0
+		|| material.volume_thickness > 0.0);
+}
 
 float2 surface_uv(float2 uv, MaterialParams material) {
 	// ── UV transform ─────────────────────────────────────────────────────────
@@ -31,4 +63,8 @@ float2 surface_uv(float2 uv, MaterialParams material) {
 		scaled_uv.x * uv_cos - scaled_uv.y * uv_sin,
 		scaled_uv.x * uv_sin + scaled_uv.y * uv_cos
 	) + material.uv_offset;
+}
+
+float2 surface_map_uv(float2 uv0, float2 uv1, uint uv1_flag, MaterialParams material) {
+	return surface_uv((material.inspection_mode & uv1_flag) != 0 ? uv1 : uv0, material);
 }

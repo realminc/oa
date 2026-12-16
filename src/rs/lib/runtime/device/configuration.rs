@@ -198,6 +198,7 @@ impl DeviceConfiguration {
 			))
 			.set_shader_int64(u32::from(features.shader_int64))
 			.set_shader_float64(u32::from(features.shader_float64))
+			.set_sample_rate_shading(u32::from(features.sample_rate_shading))
 	}
 
 	fn features11(&self) -> vk::PhysicalDeviceVulkan11Features<'static> {
@@ -323,5 +324,5 @@ fn add_arithmetic_extensions(
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/device_configuration_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/device_configuration_unit.rs"]
 mod tests;

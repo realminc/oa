@@ -1964,5 +1964,5 @@ fn read_result_envelope(message: &SatelliteMessage) -> Result<(Option<&[u8]>, u3
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/net/satellite_session_unit.rs"]
+#[path = "../../../../../test/rs/lib/net/satellite_session_unit.rs"]
 mod tests;

@@ -17,6 +17,13 @@
 
 pub mod runtime;
 
+#[path = "../port/vlm/lib.rs"]
+pub mod vlm;
+
+#[cfg(feature = "ui")]
+#[path = "../port/imgui/lib.rs"]
+mod imgui;
+
 mod linalg;
 
 #[cfg(feature = "anim")]
@@ -53,11 +60,12 @@ pub mod viewer;
 #[cfg(feature = "vision")]
 pub mod vision;
 
-pub use core::vlm;
-
 // Re-export the common public vocabulary.
 #[cfg(feature = "anim")]
-pub use anim::{AnimClip, AnimCurve, Joint, Keyframe, SkelPose};
+pub use anim::{
+	AnimClip, AnimCurve, AnimationClip, Joint, Keyframe, PlaybackLoopMode, PlaybackState, SkelPose,
+	Skeleton, SkeletonJoint, SkinBinding, SkinInfluence,
+};
 #[cfg(feature = "audio")]
 pub use audio::{Audio, AudioChannelLayout, AudioEncoder};
 #[cfg(feature = "audio-io")]

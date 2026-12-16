@@ -357,3 +357,138 @@ pub fn vq_ema_update(
 		codebook: next_codebook,
 	})
 }
+
+/// Advance EMA codebook state in place using a device-resident U32 revival seed.
+///
+/// Mutates `embed_sum`, `cluster_size`, and `codebook` in place so fixed-shape
+/// training programs can capture and replay EMA updates without reallocating
+/// persistent buffers or freezing host push-constant seeds.
+///
+/// # Errors
+///
+/// Returns an error for incompatible shapes, dtypes, runtimes, invalid numerical
+/// options, ABI overflow, or runtime recording failure.
+#[allow(
+	clippy::too_many_arguments,
+	reason = "publicly preserves the replay-safe VQ state transition"
+)]
+pub fn vq_ema_update_inplace(
+	latent: &Matrix,
+	indices: &Matrix,
+	seed: &Matrix,
+	embed_sum: &Matrix,
+	cluster_size: &Matrix,
+	codebook: &Matrix,
+	decay: f32,
+	epsilon: f32,
+	dead_threshold: f32,
+	normalize: bool,
+) -> Result<()> {
+	let contract = crate::core::operation::ml::VQ_EMA_UPDATE_INPLACE;
+	let operation = contract.name();
+	let [rows, code_dim] = latent.shape() else {
+		return Err(Error::invalid_argument(format!(
+			"{operation} latent must have shape [N,D]"
+		)));
+	};
+	let [num_codes, codebook_dim] = codebook.shape() else {
+		return Err(Error::invalid_argument(format!(
+			"{operation} codebook must have shape [K,D]"
+		)));
+	};
+	if *rows == 0
+		|| *code_dim == 0
+		|| *num_codes == 0
+		|| code_dim != codebook_dim
+		|| indices.shape() != [*rows]
+		|| indices.dtype() != DType::I32
+		|| seed.dtype() != DType::U32
+		|| seed.num_elements() != 1
+		|| embed_sum.shape() != codebook.shape()
+		|| cluster_size.shape() != [*num_codes]
+		|| !decay.is_finite()
+		|| !(0.0..=1.0).contains(&decay)
+		|| !epsilon.is_finite()
+		|| epsilon <= 0.0
+		|| !dead_threshold.is_finite()
+		|| dead_threshold < 0.0
+	{
+		return Err(Error::invalid_argument(format!(
+			"{operation} received invalid VQ state or options"
+		)));
+	}
+	validate_f32_same_runtime(operation, &[latent, embed_sum, cluster_size, codebook])?;
+	if !latent.runtime().same_as(indices.runtime()) || !latent.runtime().same_as(seed.runtime()) {
+		return Err(Error::invalid_argument(format!(
+			"{operation} inputs must belong to one runtime"
+		)));
+	}
+	let rows_u32 = shader_u32(*rows, "row count", operation)?;
+	let code_dim_u32 = shader_u32(*code_dim, "code dimension", operation)?;
+	let num_codes_u32 = shader_u32(*num_codes, "code count", operation)?;
+	let buffers = [
+		BufferBinding::read(latent.storage()),
+		BufferBinding::read(indices.storage()),
+		BufferBinding::read(seed.storage()),
+		BufferBinding::read_write(embed_sum.storage()),
+		BufferBinding::read_write(cluster_size.storage()),
+		BufferBinding::read_write(codebook.storage()),
+	];
+	let push_constants = [
+		PushConstant::U32(rows_u32),
+		PushConstant::U32(code_dim_u32),
+		PushConstant::U32(num_codes_u32),
+		PushConstant::F32(decay),
+		PushConstant::F32(epsilon),
+		PushConstant::F32(dead_threshold),
+		PushConstant::U32(u32::from(normalize)),
+	];
+	let attributes = [
+		OpAttribute::Float {
+			name: "decay".into(),
+			value: f64::from(decay),
+		},
+		OpAttribute::Float {
+			name: "epsilon".into(),
+			value: f64::from(epsilon),
+		},
+		OpAttribute::Float {
+			name: "dead_threshold".into(),
+			value: f64::from(dead_threshold),
+		},
+		OpAttribute::Boolean {
+			name: "normalize".into(),
+			value: normalize,
+		},
+	];
+	let inputs: &[&Matrix] = &[latent, indices, seed, embed_sum, cluster_size, codebook];
+	let outputs: &[&Matrix] = &[embed_sum, cluster_size, codebook];
+	let max_width = 65_535_u32;
+	let workgroups = if num_codes_u32 <= max_width {
+		[num_codes_u32, 1, 1]
+	} else {
+		[max_width, num_codes_u32.div_ceil(max_width), 1]
+	};
+	let dispatch = ComputeDispatch {
+		kernel: KernelId::MlVqEmaUpdateInplaceF32,
+		buffers: &buffers,
+		push_constants: &push_constants,
+		workgroups,
+		indirect: None,
+	};
+	let contract = dispatch.kernel.semantic_contract().ok_or_else(|| {
+		Error::internal(format!(
+			"lowering-only kernel {} cannot own one semantic ML operation",
+			dispatch.kernel.report_name()
+		))
+	})?;
+	latent.runtime().record_semantic(
+		dispatch,
+		SemanticDispatch {
+			contract,
+			inputs,
+			outputs,
+			attributes: &attributes,
+		},
+	)
+}

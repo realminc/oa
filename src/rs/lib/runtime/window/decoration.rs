@@ -10,11 +10,12 @@ pub(crate) const MENU_SPACING: i32 = 6;
 pub(crate) const CONTROL_SPACING: i32 = 3;
 pub(crate) const CORNER_RADIUS: f32 = 15.0;
 
-pub(crate) fn control_at(x: i32, y: i32, width: i32) -> bool {
+pub(crate) fn control_at_with_menu(x: i32, y: i32, width: i32, menu_end_x: i32) -> bool {
 	if width <= 0 || x < 0 || x >= width || !(OUTER_MARGIN..OUTER_MARGIN + BUTTON_SIZE).contains(&y) {
 		return false;
 	}
-	if (OUTER_MARGIN..OUTER_MARGIN + BUTTON_SIZE).contains(&x) {
+	let left_end = (OUTER_MARGIN + BUTTON_SIZE).max(menu_end_x);
+	if (OUTER_MARGIN..left_end).contains(&x) {
 		return true;
 	}
 	let close = width - OUTER_MARGIN - BUTTON_SIZE;
@@ -26,13 +27,14 @@ pub(crate) fn control_at(x: i32, y: i32, width: i32) -> bool {
 		.any(|begin| (*begin..*begin + BUTTON_SIZE).contains(&x))
 }
 
-pub(crate) fn hit_test(
+pub(crate) fn hit_test_with_menu(
 	x: i32,
 	y: i32,
 	width: i32,
 	height: i32,
 	resizable: bool,
 	maximized: bool,
+	menu_end_x: i32,
 ) -> HitTestResult {
 	use HitTestResult::*;
 	if width <= 0 || height <= 0 || x < 0 || y < 0 || x >= width || y >= height {
@@ -72,7 +74,7 @@ pub(crate) fn hit_test(
 			return ResizeLeft;
 		}
 	}
-	if y < TITLE_HEIGHT && !control_at(x, y, width) {
+	if y < TITLE_HEIGHT && !control_at_with_menu(x, y, width, menu_end_x) {
 		Draggable
 	} else {
 		Normal
@@ -80,5 +82,5 @@ pub(crate) fn hit_test(
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/window_decoration_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/window_decoration_unit.rs"]
 mod tests;

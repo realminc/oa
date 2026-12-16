@@ -489,5 +489,5 @@ pub(super) fn us_to_frames(timestamp: u64, sample_rate: u32) -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/audio/decoder_unit.rs"]
+#[path = "../../../../test/rs/lib/audio/decoder_unit.rs"]
 mod tests;

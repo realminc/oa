@@ -21,6 +21,7 @@
 				"assign_operation": "matrix::vq_assign",
 				"detach_operation": "matrix::detach",
 				"ema_operation": "matrix::vq_ema_update",
+				"ema_inplace_operation": "matrix::vq_ema_update_inplace",
 				"lookup_operation": "matrix::vq_lookup",
 				"add_operation": "core_matrix::add",
 				"subtract_operation": "core_matrix::sub",

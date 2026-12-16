@@ -619,5 +619,5 @@ impl RegionCandidate {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/fusion_region_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/fusion_region_unit.rs"]
 mod tests;

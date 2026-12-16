@@ -264,5 +264,5 @@ impl Timer {
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/timer_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/timer_unit.rs"]
 mod tests;

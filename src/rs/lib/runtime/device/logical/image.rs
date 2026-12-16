@@ -2,10 +2,16 @@ use std::sync::Arc;
 
 use crate::{Error, Result};
 
-use super::pipeline::render::{RENDER_COLOR_FORMAT, RENDER_DEPTH_FORMAT, RENDER_HDR_FORMAT};
+use super::pipeline::render::{
+	RENDER_COLOR_FORMAT, RENDER_DEPTH_FORMAT, RENDER_HDR_FORMAT, RENDER_SELECTION_FORMAT,
+};
 use crate::runtime::Device;
 
 pub(crate) const SCENE_SHADOW_SIZE: u32 = 1024;
+pub(super) const PEEL_DEPTH_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+	vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT.as_raw()
+		| vk::ImageUsageFlagBits::SAMPLED_BIT.as_raw(),
+);
 
 /// One render target slot: device-local color (R8G8B8A8_UNORM + SAMPLED), a
 /// linear HDR intermediate (R16G16B16A16_SFLOAT) that scene frames render
@@ -22,6 +28,8 @@ pub(crate) struct RenderTarget {
 	color_allocation: Option<vk::mem::Allocation>,
 	pub(crate) hdr_image: vk::Image,
 	pub(crate) hdr_view: vk::ImageView,
+	pub(crate) hdr_sample_view: vk::ImageView,
+	pub(crate) hdr_mip_levels: u32,
 	hdr_allocation: Option<vk::mem::Allocation>,
 	pub(crate) depth_image: vk::Image,
 	pub(crate) depth_view: vk::ImageView,
@@ -36,8 +44,24 @@ pub(crate) struct RenderTarget {
 	pub(crate) color_layout: vk::ImageLayout,
 	/// Same tracking for the HDR intermediate.
 	pub(crate) hdr_layout: vk::ImageLayout,
+	/// Two-channel selection/hover silhouette mask (`R` = selection, `G` = hover).
+	pub(crate) selection: RenderAttachment,
+	/// Layout tracker for `selection`.
+	pub(crate) selection_layout: vk::ImageLayout,
+	/// Lazy single-sample G-buffer for SSR: `[normal_roughness, f0_mask, depth]`.
+	pub(crate) gbuffer: Option<[RenderAttachment; 3]>,
+	/// Layout tracker for `gbuffer[0..2]`.
+	pub(crate) gbuffer_layout: vk::ImageLayout,
+	/// Lazy single-sample depth buffer for translucent draws consumed by DoF.
+	pub(crate) dof_depth: Option<RenderAttachment>,
 	pub(crate) shadow: Option<RenderAttachment>,
+	pub(crate) refraction: Option<RenderAttachment>,
+	pub(crate) refraction_depth: Option<RenderAttachment>,
 	pub(crate) msaa: Option<[RenderAttachment; 2]>,
+	/// Sample count `msaa` was allocated for; recreated when it changes.
+	msaa_samples: vk::SampleCountFlags,
+	peel_depths: Vec<RenderAttachment>,
+	peel_samples: vk::SampleCountFlags,
 }
 
 impl RenderTarget {
@@ -62,12 +86,14 @@ impl RenderTarget {
 			RENDER_COLOR_FORMAT,
 			color_usage,
 			vk::SampleCountFlagBits::_1_BIT,
+			1,
 		)?;
 		let color_view = match create_view(
 			device.raw(),
 			color_image,
 			RENDER_COLOR_FORMAT,
 			vk::ImageAspectFlagBits::COLOR_BIT,
+			1,
 		) {
 			Ok(v) => v,
 			Err(e) => {
@@ -91,6 +117,7 @@ impl RenderTarget {
 			RENDER_DEPTH_FORMAT,
 			depth_usage,
 			vk::SampleCountFlagBits::_1_BIT,
+			1,
 		) {
 			Ok(pair) => pair,
 			Err(e) => {
@@ -108,6 +135,7 @@ impl RenderTarget {
 			depth_image,
 			RENDER_DEPTH_FORMAT,
 			vk::ImageAspectFlagBits::DEPTH_BIT,
+			1,
 		) {
 			Ok(v) => v,
 			Err(e) => {
@@ -162,11 +190,23 @@ impl RenderTarget {
 			}
 		};
 
-		// HDR intermediate: R16G16B16A16_SFLOAT — scene color attachment, sampled
-		// by the post resolve. Allocated eagerly so post descriptor sets can be
-		// written once at slot setup.
-		let hdr_usage =
-			vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT;
+		// HDR intermediate: R16G16B16A16_SFLOAT — scene color attachment (mip 0),
+		// downsampled into a mip chain before the post resolve for HDR bloom and
+		// screen-space indirect bounce sampling.
+		let mut hdr_usage = vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT
+			| vk::ImageUsageFlagBits::SAMPLED_BIT
+			| vk::ImageUsageFlagBits::TRANSFER_SRC_BIT;
+		let hdr_mip_levels = if device.optimal_format_supports(
+			RENDER_HDR_FORMAT,
+			vk::FormatFeatureFlagBits::BLIT_SRC_BIT
+				| vk::FormatFeatureFlagBits::BLIT_DST_BIT
+				| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+		) {
+			hdr_usage = hdr_usage | vk::ImageUsageFlagBits::TRANSFER_DST_BIT;
+			(width.max(height).ilog2() + 1).min(5)
+		} else {
+			1
+		};
 		let (hdr_image, mut hdr_alloc) = match alloc_image(
 			device,
 			width,
@@ -174,6 +214,7 @@ impl RenderTarget {
 			RENDER_HDR_FORMAT,
 			hdr_usage,
 			vk::SampleCountFlagBits::_1_BIT,
+			hdr_mip_levels,
 		) {
 			Ok(pair) => pair,
 			Err(e) => {
@@ -198,10 +239,72 @@ impl RenderTarget {
 			hdr_image,
 			RENDER_HDR_FORMAT,
 			vk::ImageAspectFlagBits::COLOR_BIT,
+			1,
 		) {
 			Ok(v) => v,
 			Err(e) => {
 				unsafe {
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(hdr_image, &mut hdr_alloc))??;
+					device.destroy_image_view(depth_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(depth_image, &mut depth_alloc))??;
+					device.destroy_image_view(color_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(color_image, &mut color_alloc))??;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_buffer(readback, &mut readback_alloc))??;
+				}
+				return Err(e);
+			}
+		};
+		let hdr_sample_view = match create_view(
+			device.raw(),
+			hdr_image,
+			RENDER_HDR_FORMAT,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+			hdr_mip_levels,
+		) {
+			Ok(v) => v,
+			Err(e) => {
+				unsafe {
+					device.destroy_image_view(hdr_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(hdr_image, &mut hdr_alloc))??;
+					device.destroy_image_view(depth_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(depth_image, &mut depth_alloc))??;
+					device.destroy_image_view(color_view, None)?;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(color_image, &mut color_alloc))??;
+					device
+						.allocator()
+						.with_allocator(|a| a.destroy_buffer(readback, &mut readback_alloc))??;
+				}
+				return Err(e);
+			}
+		};
+
+		let selection = match RenderAttachment::new(
+			device,
+			[width, height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_SELECTION_FORMAT,
+			vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		) {
+			Ok(att) => att,
+			Err(e) => {
+				unsafe {
+					device.destroy_image_view(hdr_sample_view, None)?;
+					device.destroy_image_view(hdr_view, None)?;
 					device
 						.allocator()
 						.with_allocator(|a| a.destroy_image(hdr_image, &mut hdr_alloc))??;
@@ -228,6 +331,8 @@ impl RenderTarget {
 			color_allocation: Some(color_alloc),
 			hdr_image,
 			hdr_view,
+			hdr_sample_view,
+			hdr_mip_levels,
 			hdr_allocation: Some(hdr_alloc),
 			depth_image,
 			depth_view,
@@ -238,7 +343,17 @@ impl RenderTarget {
 			height,
 			color_layout: vk::ImageLayout::UNDEFINED,
 			hdr_layout: vk::ImageLayout::UNDEFINED,
+			selection,
+			selection_layout: vk::ImageLayout::UNDEFINED,
+			gbuffer: None,
+			gbuffer_layout: vk::ImageLayout::UNDEFINED,
+			dof_depth: None,
 			msaa: None,
+			msaa_samples: vk::SampleCountFlagBits::_1_BIT,
+			peel_depths: Vec::new(),
+			peel_samples: vk::SampleCountFlagBits::_1_BIT,
+			refraction: None,
+			refraction_depth: None,
 			shadow: None,
 		})
 	}
@@ -247,6 +362,11 @@ impl RenderTarget {
 		&mut self,
 		samples: vk::SampleCountFlags,
 	) -> Result<()> {
+		if self.msaa.is_some() && self.msaa_samples != samples {
+			// A target reaches this call only after its last consumer has
+			// retired, so dropping the attachments frees them safely.
+			self.msaa = None;
+		}
 		if self.msaa.is_none() {
 			let color = RenderAttachment::new(
 				&self.device,
@@ -261,12 +381,146 @@ impl RenderTarget {
 				[self.width, self.height],
 				samples,
 				RENDER_DEPTH_FORMAT,
-				vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT,
+				if self
+					.device
+					.supports_multisampled_peeling([self.width, self.height], samples)
+				{
+					PEEL_DEPTH_USAGE
+				} else {
+					vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT
+				},
 				vk::ImageAspectFlagBits::DEPTH_BIT,
 			)?;
 			self.msaa = Some([color, depth]);
+			self.msaa_samples = samples;
 		}
 		Ok(())
+	}
+
+	pub(super) fn ensure_peel_depths(
+		&mut self,
+		samples: vk::SampleCountFlags,
+		layer_count: usize,
+	) -> Result<()> {
+		if self.peel_samples != samples {
+			// A slot reaches this call only after its last consumer has retired.
+			self.peel_depths.clear();
+			self.peel_samples = samples;
+		}
+		while self.peel_depths.len() < layer_count {
+			self.peel_depths.push(RenderAttachment::new(
+				&self.device,
+				[self.width, self.height],
+				samples,
+				RENDER_DEPTH_FORMAT,
+				PEEL_DEPTH_USAGE,
+				vk::ImageAspectFlagBits::DEPTH_BIT,
+			)?);
+		}
+		Ok(())
+	}
+
+	pub(super) fn peel_depths(&self, count: usize) -> &[RenderAttachment] {
+		&self.peel_depths[..count]
+	}
+
+	pub(crate) fn ensure_gbuffer(&mut self) -> Result<[vk::ImageView; 2]> {
+		if let Some([normal, f0, _]) = &self.gbuffer {
+			return Ok([normal.view, f0.view]);
+		}
+		let color_usage =
+			vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT;
+		let normal = RenderAttachment::new(
+			&self.device,
+			[self.width, self.height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_HDR_FORMAT,
+			color_usage,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		)?;
+		let f0 = RenderAttachment::new(
+			&self.device,
+			[self.width, self.height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_HDR_FORMAT,
+			color_usage,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		)?;
+		let depth = RenderAttachment::new(
+			&self.device,
+			[self.width, self.height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_DEPTH_FORMAT,
+			vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT,
+			vk::ImageAspectFlagBits::DEPTH_BIT,
+		)?;
+		let views = [normal.view, f0.view];
+		self.gbuffer = Some([normal, f0, depth]);
+		self.gbuffer_layout = vk::ImageLayout::UNDEFINED;
+		Ok(views)
+	}
+
+	pub(crate) fn ensure_dof_depth(&mut self) -> Result<vk::ImageView> {
+		if let Some(depth) = &self.dof_depth {
+			return Ok(depth.view);
+		}
+		let depth = RenderAttachment::new(
+			&self.device,
+			[self.width, self.height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_DEPTH_FORMAT,
+			vk::ImageUsageFlagBits::DEPTH_STENCIL_ATTACHMENT_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT,
+			vk::ImageAspectFlagBits::DEPTH_BIT,
+		)?;
+		let view = depth.view;
+		self.dof_depth = Some(depth);
+		Ok(view)
+	}
+
+	pub(crate) fn ensure_refraction_image(&mut self) -> Result<vk::ImageView> {
+		if let Some(image) = &self.refraction {
+			return Ok(image.view);
+		}
+		let mut usage = vk::ImageUsageFlagBits::TRANSFER_DST_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT;
+		let mut mip_levels = 1;
+		if self.device.optimal_format_supports(
+			RENDER_HDR_FORMAT,
+			vk::FormatFeatureFlagBits::BLIT_SRC_BIT
+				| vk::FormatFeatureFlagBits::BLIT_DST_BIT
+				| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+		) {
+			mip_levels = self.width.max(self.height).ilog2() + 1;
+			usage = usage | vk::ImageUsageFlagBits::TRANSFER_SRC_BIT;
+		}
+		let image = RenderAttachment::new_with_mips(
+			&self.device,
+			[self.width, self.height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_HDR_FORMAT,
+			usage,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+			mip_levels,
+		)?;
+		let view = image.view;
+		self.refraction = Some(image);
+		Ok(view)
+	}
+
+	pub(crate) fn ensure_refraction_depth(&mut self) -> Result<vk::ImageView> {
+		if let Some(image) = &self.refraction_depth {
+			return Ok(image.view);
+		}
+		let image = RenderAttachment::new(
+			&self.device,
+			[self.width, self.height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_DEPTH_FORMAT,
+			vk::ImageUsageFlagBits::TRANSFER_DST_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT,
+			vk::ImageAspectFlagBits::DEPTH_BIT,
+		)?;
+		let view = image.view;
+		self.refraction_depth = Some(image);
+		Ok(view)
 	}
 
 	pub(crate) fn ensure_shadow_map(&mut self) -> Result<vk::ImageView> {
@@ -336,6 +590,7 @@ impl Drop for RenderTarget {
 					.allocator()
 					.with_allocator(|a| a.destroy_image(self.color_image, &mut alloc));
 			}
+			let _ = self.device.destroy_image_view(self.hdr_sample_view, None);
 			let _ = self.device.destroy_image_view(self.hdr_view, None);
 			if let Some(mut alloc) = self.hdr_allocation.take() {
 				let _ = self
@@ -357,24 +612,39 @@ pub(crate) struct RenderAttachment {
 	device: Arc<Device>,
 	pub(crate) image: vk::Image,
 	pub(crate) view: vk::ImageView,
+	pub(crate) mip_levels: u32,
 	allocation: vk::mem::Allocation,
 }
 
 impl RenderAttachment {
 	fn new(
 		device: &Arc<Device>,
-		[width, height]: [u32; 2],
+		extent: [u32; 2],
 		samples: vk::SampleCountFlags,
 		format: vk::Format,
 		usage: vk::ImageUsageFlags,
 		aspect: vk::ImageAspectFlags,
 	) -> Result<Self> {
-		let (image, mut allocation) = alloc_image(device, width, height, format, usage, samples)?;
-		match create_view(device.raw(), image, format, aspect) {
+		Self::new_with_mips(device, extent, samples, format, usage, aspect, 1)
+	}
+
+	fn new_with_mips(
+		device: &Arc<Device>,
+		[width, height]: [u32; 2],
+		samples: vk::SampleCountFlags,
+		format: vk::Format,
+		usage: vk::ImageUsageFlags,
+		aspect: vk::ImageAspectFlags,
+		mip_levels: u32,
+	) -> Result<Self> {
+		let (image, mut allocation) =
+			alloc_image(device, width, height, format, usage, samples, mip_levels)?;
+		match create_view(device.raw(), image, format, aspect, mip_levels) {
 			Ok(view) => Ok(Self {
 				device: device.clone(),
 				image,
 				view,
+				mip_levels,
 				allocation,
 			}),
 			Err(error) => {
@@ -409,6 +679,7 @@ fn alloc_image(
 	format: vk::Format,
 	usage: vk::ImageUsageFlags,
 	samples: vk::SampleCountFlags,
+	mip_levels: u32,
 ) -> Result<(vk::Image, vk::mem::Allocation)> {
 	let info = vk::ImageCreateInfo::new()
 		.set_image_type(vk::ImageType::_2D)
@@ -418,7 +689,7 @@ fn alloc_image(
 			height,
 			depth: 1,
 		})
-		.set_mip_levels(1)
+		.set_mip_levels(mip_levels)
 		.set_array_layers(1)
 		.set_samples(samples)
 		.set_tiling(vk::ImageTiling::OPTIMAL)
@@ -442,10 +713,11 @@ fn create_view(
 	image: vk::Image,
 	format: vk::Format,
 	aspect: vk::ImageAspectFlags,
+	mip_levels: u32,
 ) -> Result<vk::ImageView> {
 	let range = vk::ImageSubresourceRange::new()
 		.set_aspect_mask(aspect)
-		.set_level_count(1)
+		.set_level_count(mip_levels)
 		.set_layer_count(1);
 	let info = vk::ImageViewCreateInfo::new()
 		.set_image(image)

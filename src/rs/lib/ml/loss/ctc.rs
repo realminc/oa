@@ -265,5 +265,5 @@ fn validate_ctc_inputs(
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/ml/ctc_replay_unit.rs"]
+#[path = "../../../../../test/rs/lib/ml/ctc_replay_unit.rs"]
 mod ctc_replay_unit_tests;

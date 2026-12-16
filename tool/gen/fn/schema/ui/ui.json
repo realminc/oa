@@ -119,6 +119,18 @@
       "source": "src/slang/ui/fullscreen.vert.slang",
       "stage": "vertex",
       "push_fields": []
+    },
+    {
+      "stable_id": 834, "name": "imgui_vert", "fusion_class": "opaque", "kernel_id": "UiImguiVert",
+      "source": "src/slang/ui/imgui.vert.slang",
+      "stage": "vertex",
+      "push_fields": [["scale", "float2"], ["translate", "float2"], ["premultiplied", "uint32"]]
+    },
+    {
+      "stable_id": 835, "name": "imgui_frag", "fusion_class": "opaque", "kernel_id": "UiImguiFrag",
+      "source": "src/slang/ui/imgui.frag.slang",
+      "stage": "fragment",
+      "push_fields": [["scale", "float2"], ["translate", "float2"], ["premultiplied", "uint32"]]
     }
   ]
 }

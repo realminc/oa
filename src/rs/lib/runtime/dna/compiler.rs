@@ -48,5 +48,5 @@ fn jit_error(message: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/jit_compiler_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/jit_compiler_unit.rs"]
 pub(in crate::runtime) mod tests;

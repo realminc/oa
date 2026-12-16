@@ -16,8 +16,9 @@
 //! display space — logarithmic axes pan and zoom on transformed values and
 //! write back through the axis scale.
 
+use crate::imgui::{Context, Display, Rect, RoundCorners, col_from_f32};
 use crate::input::{InputEvent, InputEventKind, Key};
-use crate::ui::{PixelRect, TextLayoutConfig, Ui};
+use crate::ui::{ImguiFont, PixelRect, Ui};
 #[cfg(feature = "viewer")]
 use crate::viewer::{ViewerLiveCapabilities, ViewerLiveSource};
 use crate::{Color, Error, Result, Runtime};
@@ -104,6 +105,8 @@ pub struct FigureView {
 	show_crosshair: bool,
 	/// Cached transition duration resolved from `Ui`'s motion speed.
 	motion_ms: f32,
+	imgui: Context,
+	font: Option<ImguiFont>,
 }
 
 impl FigureView {
@@ -143,6 +146,8 @@ impl FigureView {
 			name: String::new(),
 			show_crosshair: true,
 			motion_ms: VIEW_ANIM_MS,
+			imgui: Context::new("FigureView"),
+			font: None,
 		}
 	}
 
@@ -504,86 +509,170 @@ impl FigureView {
 	/// Crosshair, nearest-sample tooltip, legend hover, and box-zoom overlay.
 	fn render_overlay(&mut self, ui: &mut Ui<'_>, w: u32, h: u32) -> Result<()> {
 		let style = self.figure.config().theme.ui_style();
-		let full = PixelRect::new(self.origin[0], self.origin[1], w, h);
-		let label_cfg = TextLayoutConfig {
-			size: 10.0,
-			..Default::default()
-		};
+		let content_scale = ui.content_scale();
+		let font_size = 11.0 * content_scale;
+		ui.imgui_font(&mut self.font, font_size)?;
+		self.imgui.set_font_size(font_size);
 
-		// Box-zoom selection rectangle.
+		let display = Display {
+			size: [w as f32, h as f32],
+			framebuffer_scale: [1.0; 2],
+			origin: [0.0; 2],
+		};
+		let full_clip = Rect::new([0.0, 0.0], [w as f32, h as f32]);
+
+		let mut box_rect = None;
 		if let Some(select) = &self.box_select {
 			let rect = selection_rect(select.start, select.current);
-			let accent = Color::new(style.accent.r, style.accent.g, style.accent.b, 0.12);
-			ui.rect_raw(rect, accent, full, 0.0);
-			ui.rect_outline_raw(rect, style.accent, 1, full);
+			box_rect = Some(Rect::new(
+				[rect.x as f32, rect.y as f32],
+				[
+					(rect.x as f32 + rect.w as f32),
+					(rect.y as f32 + rect.h as f32),
+				],
+			));
 		}
 
-		// Hovered legend row highlight.
+		let mut legend_rect = None;
 		if let Some((cell, row, _)) = self.legend_hover {
 			let area = self.plot_rect(cell);
 			let band = legend_row_rect(area, row);
-			let hover = Color::new(style.text.r, style.text.g, style.text.b, 0.08);
-			ui.rect_raw(band, hover, self.cell_rect(cell), 0.0);
+			legend_rect = Some(Rect::new(
+				[band.x as f32, band.y as f32],
+				[
+					(band.x as f32 + band.w as f32),
+					(band.y as f32 + band.h as f32),
+				],
+			));
 		}
 
-		if !self.show_crosshair || !self.pointer_valid {
-			return Ok(());
+		struct CrosshairData {
+			px: f32,
+			py: f32,
+			right: f32,
+			bottom: f32,
+			area_y: f32,
+			area_x: f32,
+			text: String,
+			text_rect: Rect,
+			nearest: Option<([f32; 2], u32)>,
 		}
-		let Some(cell) = self.cell_at(self.pointer[0], self.pointer[1]) else {
-			return Ok(());
-		};
-		let area = self.plot_rect(cell);
-		let limits = self.effective_limits(cell);
-		let axes = &self.figure.axes()[cell];
-		let (x_scale, y_scale) = (axes.cmds.x_scale, axes.cmds.y_scale);
-		let x_span = (limits[1] - limits[0]).max(f32::EPSILON);
-		let y_span = (limits[3] - limits[2]).max(f32::EPSILON);
-		let px = self.pointer[0].clamp(
-			area.x as f32,
-			(area.x + area.w.saturating_sub(1) as i32) as f32,
-		);
-		let py = self.pointer[1].clamp(
-			area.y as f32,
-			(area.y + area.h.saturating_sub(1) as i32) as f32,
-		);
-		let data_x = limits[0] + (px - area.x as f32) / area.w.max(1) as f32 * x_span;
-		let data_y = limits[3] - (py - area.y as f32) / area.h.max(1) as f32 * y_span;
+		let mut crosshair_data = None;
 
-		let crosshair = Color::new(style.accent.r, style.accent.g, style.accent.b, 0.65);
-		let right = (area.x + area.w as i32) as f32;
-		let bottom = (area.y + area.h as i32) as f32;
-		ui.line_at([px, area.y as f32], [px, bottom], crosshair, 1.0, area)?;
-		ui.line_at([area.x as f32, py], [right, py], crosshair, 1.0, area)?;
-
-		if let Some((label, color, raw_x, raw_y, sx, sy)) =
-			self.nearest_sample(cell, area, limits, px, py)
+		if self.show_crosshair
+			&& self.pointer_valid
+			&& let Some(cell) = self.cell_at(self.pointer[0], self.pointer[1])
 		{
-			ui.line_at([sx, sy], [sx, sy], color, 9.0, area)?;
-			let name = if label.is_empty() {
-				"series".to_owned()
+			let area = self.plot_rect(cell);
+			let limits = self.effective_limits(cell);
+			let axes = &self.figure.axes()[cell];
+			let (x_scale, y_scale) = (axes.cmds.x_scale, axes.cmds.y_scale);
+			let x_span = (limits[1] - limits[0]).max(f32::EPSILON);
+			let y_span = (limits[3] - limits[2]).max(f32::EPSILON);
+			let px = self.pointer[0].clamp(
+				area.x as f32,
+				(area.x + area.w.saturating_sub(1) as i32) as f32,
+			);
+			let py = self.pointer[1].clamp(
+				area.y as f32,
+				(area.y + area.h.saturating_sub(1) as i32) as f32,
+			);
+			let data_x = limits[0] + (px - area.x as f32) / area.w.max(1) as f32 * x_span;
+			let data_y = limits[3] - (py - area.y as f32) / area.h.max(1) as f32 * y_span;
+
+			let right = (area.x + area.w as i32) as f32;
+			let bottom = (area.y + area.h as i32) as f32;
+			let text_rect = Rect::new([px + 8.0, py - 4.0], [w as f32, h as f32]);
+
+			let mut nearest = None;
+			let text;
+			if let Some((label, color, raw_x, raw_y, sx, sy)) =
+				self.nearest_sample(cell, area, limits, px, py)
+			{
+				let pointer_color = col_from_f32([color.r, color.g, color.b, color.a]);
+				nearest = Some(([sx, sy], pointer_color));
+				let name = if label.is_empty() {
+					"series".to_owned()
+				} else {
+					label
+				};
+				text = format!("{name} ({raw_x:.4}, {raw_y:.4})");
 			} else {
-				label
-			};
-			ui.text_at(
-				&format!("{name} ({raw_x:.4}, {raw_y:.4})"),
-				[px + 8.0, py - 4.0],
-				label_cfg,
-				style.text,
-				full,
-			)?;
-		} else {
-			ui.text_at(
-				&format!(
+				text = format!(
 					"{:.4}, {:.4}",
 					unscale_value(data_x, x_scale),
-					unscale_value(data_y, y_scale),
-				),
-				[px + 8.0, py - 4.0],
-				label_cfg,
-				style.text,
-				full,
-			)?;
+					unscale_value(data_y, y_scale)
+				);
+			}
+
+			crosshair_data = Some(CrosshairData {
+				px,
+				py,
+				right,
+				bottom,
+				area_y: area.y as f32,
+				area_x: area.x as f32,
+				text,
+				text_rect,
+				nearest,
+			});
 		}
+
+		let font_owner = self.font.as_ref().unwrap();
+		let font = &font_owner.font;
+		let font_tex = font.white.texture;
+		let mut frame = self.imgui.frame(display, full_clip);
+
+		if let Some(r) = box_rect {
+			let accent_fill = col_from_f32([style.accent.r, style.accent.g, style.accent.b, 0.12]);
+			frame.filled_rect(r, font.white, accent_fill);
+			let accent_stroke = col_from_f32([style.accent.r, style.accent.g, style.accent.b, 1.0]);
+			frame.rect_stroke(r, accent_stroke, 0.0, RoundCorners::NONE, 1.0, font.white);
+		}
+
+		if let Some(r) = legend_rect {
+			let hover_fill = col_from_f32([style.text.r, style.text.g, style.text.b, 0.08]);
+			frame.filled_rect(r, font.white, hover_fill);
+		}
+
+		if let Some(c) = crosshair_data {
+			let crosshair = col_from_f32([style.accent.r, style.accent.g, style.accent.b, 0.65]);
+			frame.line(
+				[c.px, c.area_y],
+				[c.px, c.bottom],
+				crosshair,
+				1.0,
+				font.white,
+			);
+			frame.line(
+				[c.area_x, c.py],
+				[c.right, c.py],
+				crosshair,
+				1.0,
+				font.white,
+			);
+			if let Some((pos, color)) = c.nearest {
+				frame.line(pos, pos, color, 9.0, font.white);
+			}
+			let text_color = col_from_f32([style.text.r, style.text.g, style.text.b, style.text.a]);
+			frame.label(
+				&c.text,
+				font,
+				font_size,
+				c.text_rect,
+				[0.0, 0.0],
+				text_color,
+			);
+		}
+
+		ui.imgui_draw(frame.finish(), |id| {
+			if id == font_tex {
+				Some((&self.font.as_ref().unwrap().texture, false))
+			} else {
+				None
+			}
+		})?;
+
 		Ok(())
 	}
 }

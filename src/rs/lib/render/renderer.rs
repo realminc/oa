@@ -26,14 +26,13 @@ use crate::{
 	render::material::{FlatColorMaterial, SurfaceMaterial, TextureHandle, UnlitMaterial},
 	runtime::{
 		GraphicsPipeline, MaterialMipFilter, MeshBuffer, NativeRgbaImage, RenderTarget, SceneDrawCmd,
-		SceneGridDraw, ScenePostDraw, SceneShadowDraw, SurfaceDescriptorArena,
-		SurfaceDescriptorLayouts, UnlitDescriptorArena, UnlitDescriptorLayouts,
+		SceneGridDraw, ScenePostDraw, SceneSelectionMaskDraw, SceneShadowDraw, SceneTransparency,
+		SurfaceDescriptorArena, SurfaceDescriptorLayouts, UnlitDescriptorArena, UnlitDescriptorLayouts,
 	},
 };
 
 use super::{
-	Camera, GlbDisplayMode, GlbScene, MeshData, Scene, SceneDrawPacket, Texture, blit,
-	compute_bounds,
+	Camera, GlbDisplayMode, GlbScene, MeshData, Scene, Texture, blit, compute_bounds,
 	glb::GlbMeshShading,
 	scene::compile_packets,
 	texture::{RenderTargetLease, texture_from_render_target, texture_from_rgba8_on},
@@ -133,7 +132,13 @@ pub(super) struct RendererState {
 	/// the layout — but after `surface_pipeline` so destroy order is
 	/// opaque then blend then layouts.
 	surface_blend_pipeline: Option<GraphicsPipeline>,
+	scene_transparency: Option<SceneTransparency>,
 	scene_shadow_pipeline: Option<GraphicsPipeline>,
+	selection_mask_pipeline: Option<GraphicsPipeline>,
+	selection_mask_wire_pipeline: Option<GraphicsPipeline>,
+	scene_gbuffer_pipeline: Option<GraphicsPipeline>,
+	/// Cached Tier 3 world-space GI probe volume + uploaded FP32 atlas.
+	gi_cache: Option<CachedWorldGi>,
 	/// Procedural canvas-grid pipeline (vertexless fullscreen triangle).
 	canvas_grid_pipeline: Option<GraphicsPipeline>,
 	/// World-space ground-grid pipeline for scene frames (vertexless quad).
@@ -179,11 +184,63 @@ impl RendererState {
 }
 
 struct SceneMultisample {
-	samples: vk::SampleCountFlags,
+	/// Sample-count bits the device supports for the scene formats.
+	supported: vk::SampleCountFlags,
 	depth_resolve: vk::ResolveModeFlags,
-	wire: GraphicsPipeline,
-	blend: GraphicsPipeline,
-	opaque: GraphicsPipeline,
+	scene_layout: vk::DescriptorSetLayout,
+	material_layout: vk::DescriptorSetLayout,
+	/// `[wire, blend, opaque]` pipelines per sample count, built on first use.
+	pipelines: RefCell<HashMap<u32, Rc<[GraphicsPipeline; 3]>>>,
+}
+
+impl SceneMultisample {
+	/// Supported counts in ascending order.
+	fn counts(&self) -> impl DoubleEndedIterator<Item = vk::SampleCountFlags> + '_ {
+		[
+			vk::SampleCountFlagBits::_2_BIT,
+			vk::SampleCountFlagBits::_4_BIT,
+			vk::SampleCountFlagBits::_8_BIT,
+			vk::SampleCountFlagBits::_16_BIT,
+			vk::SampleCountFlagBits::_32_BIT,
+			vk::SampleCountFlagBits::_64_BIT,
+		]
+		.into_iter()
+		.filter(|&count| self.supported & count == count)
+	}
+
+	/// Resolve a requested count to a supported flag. `None` when MSAA is
+	/// off (`count <= 1`); an unsupported count clamps down to the largest
+	/// supported count at or below it, else the smallest supported.
+	fn pick(&self, count: u32) -> Option<vk::SampleCountFlags> {
+		if count <= 1 {
+			return None;
+		}
+		self
+			.counts()
+			.rfind(|supported| supported.as_raw() <= count)
+			.or_else(|| self.counts().next())
+	}
+
+	/// `[wire, blend, opaque]` pipelines for `samples`, built on first use.
+	fn pipelines_for(
+		&self,
+		handle: &crate::runtime::RuntimeHandle,
+		samples: vk::SampleCountFlags,
+	) -> Result<Rc<[GraphicsPipeline; 3]>> {
+		if let Some(pipelines) = self.pipelines.borrow().get(&samples.as_raw()) {
+			return Ok(pipelines.clone());
+		}
+		let pipelines = Rc::new(handle.create_multisampled_surface_pipelines(
+			self.scene_layout,
+			self.material_layout,
+			samples,
+		)?);
+		self
+			.pipelines
+			.borrow_mut()
+			.insert(samples.as_raw(), pipelines.clone());
+		Ok(pipelines)
+	}
 }
 
 struct Slot {
@@ -201,10 +258,16 @@ struct GraphicsSlot {
 	index_buf: MeshBuffer,
 	scene_uniform: MeshBuffer,
 	/// HDR-sample descriptor set for the scene-post resolve, written once at
-	/// slot setup against `target.hdr_view`.
+	/// slot setup against `target.hdr_sample_view`.
 	post_set: vk::DescriptorSet,
 	/// One UBO slot per material-descriptor index (`max_materials_per_scene`).
 	material_uniforms: Vec<MeshBuffer>,
+}
+
+struct CachedWorldGi {
+	fingerprint: u64,
+	volume: super::gi::GiProbeVolume,
+	atlas: Rc<NativeRgbaImage>,
 }
 
 struct Building {
@@ -217,6 +280,7 @@ struct Building {
 struct PendingDraw {
 	index_start: u32,
 	index_count: u32,
+	view_depth: f32,
 	/// 128-byte push block (MVP + model matrix).
 	push_data: [u8; 128],
 	/// Index into `material_uniforms` / descriptor arena for this draw.
@@ -226,10 +290,14 @@ struct PendingDraw {
 	/// Registered Surface textures for the legacy scene route.
 	textures: [Option<TextureHandle>; 3],
 	/// GLB-local base color, metallic-roughness, normal, occlusion and emission.
-	images: [Option<Rc<NativeRgbaImage>>; 5],
-	mip_filters: [MaterialMipFilter; 5],
+	images: [Option<Rc<NativeRgbaImage>>; 10],
+	mip_filters: [MaterialMipFilter; 10],
 	/// True when this draw belongs to the transparent/blend pass.
 	is_blend: bool,
+	refracts: bool,
+	split_transmission_faces: bool,
+	uses_volume_depth: bool,
+	highlight_bits: u32,
 }
 
 enum BuildingSource {
@@ -259,9 +327,13 @@ enum BuildingSource {
 		wireframe: bool,
 		grid: Option<[u8; 112]>,
 		post: [u8; 128],
-		multisampled: bool,
+		msaa_samples: Option<vk::SampleCountFlags>,
+		peel_transparency: bool,
 		shadow_enabled: bool,
+		ssr_enabled: bool,
+		dof_enabled: bool,
 		environment: Option<Rc<NativeRgbaImage>>,
+		gi_atlas: Option<Rc<NativeRgbaImage>>,
 	},
 	/// Procedural canvas grid — 100-byte push, vertexless 3-vertex draw.
 	CanvasGrid {
@@ -331,7 +403,10 @@ impl Drop for RendererState {
 		std::mem::forget(self.scene_multisample.take());
 		std::mem::forget(self.surface_pipeline.take());
 		std::mem::forget(self.surface_blend_pipeline.take());
+		std::mem::forget(self.scene_transparency.take());
 		std::mem::forget(self.scene_shadow_pipeline.take());
+		std::mem::forget(self.selection_mask_pipeline.take());
+		std::mem::forget(self.selection_mask_wire_pipeline.take());
 		std::mem::forget(self.canvas_grid_pipeline.take());
 		std::mem::forget(self.scene_grid_pipeline.take());
 		std::mem::forget(self.scene_post_pipeline.take());
@@ -356,9 +431,38 @@ type DrawParams = (
 
 // ── Push-constant helpers ─────────────────────────────────────────────────────
 
-const VERTEX_STRIDE: usize = 48;
-const SCENE_LIGHTS_SIZE: usize = 496;
-const MATERIAL_PARAMS_SIZE: usize = 96;
+/// MeshVertex + secondary UV byte stride (56 bytes):
+/// position(12) + normal(12) + uv(8) + color(16) + uv1(8).
+const VERTEX_STRIDE: usize = 56;
+/// Maximum punctual point lights packed in `SceneLights` (`lights.slang`).
+const MAX_SCENE_POINT_LIGHTS: usize = 16;
+const SCENE_LIGHTS_POINT_OFF: usize = 256;
+const SCENE_LIGHTS_DIR_COUNT_OFF: usize = 768;
+const SCENE_LIGHTS_PT_COUNT_OFF: usize = 772;
+const SCENE_LIGHTS_EXPOSURE_OFF: usize = 776;
+const SCENE_LIGHTS_AMBIENT_SCALE_OFF: usize = 780;
+const SCENE_LIGHTS_AMBIENT_COLOR_OFF: usize = 784;
+const SCENE_LIGHTS_USE_IBL_OFF: usize = 796;
+const SCENE_LIGHTS_CAMERA_POS_OFF: usize = 800;
+const SCENE_LIGHTS_USE_SHADOW_OFF: usize = 812;
+const SCENE_LIGHTS_KEY_VP_OFF: usize = 816;
+const SCENE_LIGHTS_ORTHO_VIEW_OFF: usize = 880;
+const SCENE_LIGHTS_GROUND_SOFT_OFF: usize = 896;
+const SCENE_LIGHTS_TONEMAP_STRENGTH_OFF: usize = 900;
+const SCENE_LIGHTS_AO_SOFT_OFF: usize = 904;
+const SCENE_LIGHTS_BLOOM_STRENGTH_OFF: usize = 908;
+const SCENE_LIGHTS_BLOOM_THRESHOLD_OFF: usize = 912;
+const SCENE_LIGHTS_INDIRECT_STRENGTH_OFF: usize = 916;
+const SCENE_LIGHTS_INDIRECT_RADIUS_OFF: usize = 920;
+const SCENE_LIGHTS_SSR_STRENGTH_OFF: usize = 924;
+const SCENE_LIGHTS_VP_OFF: usize = 928;
+const SCENE_LIGHTS_GI_GRID_MIN_OFF: usize = 992;
+const SCENE_LIGHTS_GI_GRID_INV_CELL_OFF: usize = 1008;
+const SCENE_LIGHTS_GI_GRID_DIMS_OFF: usize = 1024;
+const SCENE_LIGHTS_SSR_PARAMS_OFF: usize = 1040;
+const SCENE_LIGHTS_DOF_PARAMS_OFF: usize = 1056;
+const SCENE_LIGHTS_SIZE: usize = 1072;
+const MATERIAL_PARAMS_SIZE: usize = 208;
 
 /// Parameters for one procedural canvas-grid frame.
 ///
@@ -554,7 +658,6 @@ impl SceneGridConfig {
 		Ok(())
 	}
 }
-
 /// Post-processing chain applied by the scene resolve pass.
 ///
 /// Scene frames always render into a linear HDR intermediate and resolve
@@ -562,24 +665,74 @@ impl SceneGridConfig {
 /// gates the artistic stages — exposure, tone mapping, vignette, and
 /// chromatic aberration; with post disabled the resolve still runs as a
 /// plain linear → sRGB encode, which is what inspection modes use.
+/// Focus distance source for physically based Depth of Field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DepthOfFieldFocusMode {
+	/// Automatically track the camera's orbit/aim target distance.
+	#[default]
+	Aim,
+	/// Use the explicit `dof_focus_distance` value in scene units.
+	Manual,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScenePostConfig {
 	/// Master switch for the artistic stages (tone map, vignette, chroma).
 	pub enabled: bool,
 	/// Apply Khronos PBR Neutral tone mapping when post is enabled.
 	pub tone_mapping: bool,
+	/// Blend from clipped linear color to tone-mapped color in `0..=1`.
+	pub tone_mapping_strength: f32,
 	/// Pre-tone-map HDR multiplier. `1.0` is neutral.
 	pub exposure: f32,
 	/// Corner darkening strength in `0..=1`.
 	pub vignette: f32,
 	/// Radial channel separation as a fraction of the distance from frame center.
 	pub chromatic_aberration: f32,
-	/// Use hardware MSAA for scene geometry when supported by the device.
-	pub anti_aliasing: bool,
-	/// Screen-space ambient occlusion strength in `0..=2`.
-	pub ambient_occlusion: f32,
+	/// MSAA sample count for scene geometry; `1` disables multisampling.
+	/// Valid values are powers of two up to the device's
+	/// `framebufferColorSampleCounts`/`framebufferDepthSampleCounts` limits.
+	pub msaa_samples: u32,
+	/// Screen-space ambient occlusion toggle.
+	pub ambient_occlusion: bool,
+	/// SSAO strength in `0..=2`.
+	pub ambient_occlusion_strength: f32,
 	/// Multiplier for the viewport-scaled SSAO sampling radius in `0.25..=4`.
 	pub ambient_occlusion_radius: f32,
+	/// Depth-aware SSAO filter spacing in pixels, in `0..=4`. Zero disables filtering.
+	pub ambient_occlusion_softness: f32,
+	/// Additive HDR bloom strength in `0..=2`. Zero disables bloom.
+	pub bloom: f32,
+	/// Soft-knee luminance threshold for HDR bloom extraction in `0..=16`.
+	pub bloom_threshold: f32,
+	/// Screen-space 1-bounce indirect diffuse lighting (SSGI) toggle.
+	pub indirect_lighting: bool,
+	/// Screen-space indirect bounce intensity in `0..=3`.
+	pub indirect_strength: f32,
+	/// Screen-space indirect sampling radius multiplier in `0.25..=4`.
+	pub indirect_radius: f32,
+	/// Tier 3 world-space irradiance probe GI toggle (software BVH, no RTX required).
+	pub world_gi: bool,
+	/// World-space probe GI intensity in `0..=3`.
+	pub world_gi_strength: f32,
+	/// Screen-space specular reflections (SSR) toggle.
+	pub ssr: bool,
+	/// Screen-space specular reflection intensity in `0..=2`.
+	pub ssr_strength: f32,
+	/// Maximum perceptual surface roughness eligible for SSR in `0.05..=1`.
+	pub ssr_max_roughness: f32,
+	/// Physically based thin-lens Depth of Field toggle.
+	pub depth_of_field: bool,
+	/// Focus distance mode (`Aim` tracks orbit target; `Manual` uses `dof_focus_distance`).
+	pub dof_focus_mode: DepthOfFieldFocusMode,
+	/// Manual focus distance in world units (`> 0`).
+	pub dof_focus_distance: f32,
+	/// Lens aperture f-number (`0.7..=64.0`, default `2.8`). Lower values give shallower focus.
+	pub dof_f_stop: f32,
+	/// Maximum blur circle radius in pixels (`0.0..=48.0`, default `14.0`).
+	pub dof_max_blur_px: f32,
+	/// Aperture blade count (`0` = circular, `3..=12` = polygonal bokeh).
+	pub dof_aperture_blades: u32,
 }
 
 impl Default for ScenePostConfig {
@@ -587,25 +740,53 @@ impl Default for ScenePostConfig {
 		Self {
 			enabled: true,
 			tone_mapping: true,
+			tone_mapping_strength: 1.0,
 			exposure: 1.0,
 			vignette: 0.25,
 			chromatic_aberration: 0.007,
-			anti_aliasing: false,
-			ambient_occlusion: 0.0,
+			msaa_samples: 1,
+			ambient_occlusion: false,
+			ambient_occlusion_strength: 1.0,
 			ambient_occlusion_radius: 1.0,
+			ambient_occlusion_softness: 1.0,
+			bloom: 0.0,
+			bloom_threshold: 1.0,
+			indirect_lighting: false,
+			indirect_strength: 0.65,
+			indirect_radius: 1.5,
+			world_gi: false,
+			world_gi_strength: 1.0,
+			ssr: false,
+			ssr_strength: 1.0,
+			ssr_max_roughness: 0.55,
+			depth_of_field: false,
+			dof_focus_mode: DepthOfFieldFocusMode::Aim,
+			dof_focus_distance: 5.0,
+			dof_f_stop: 2.8,
+			dof_max_blur_px: 14.0,
+			dof_aperture_blades: 0,
 		}
 	}
 }
 
 /// Live intensities for the model viewer's three-light rig and procedural dome.
 #[derive(Clone)]
-pub(crate) struct StudioLighting {
-	pub(crate) key: f32,
-	pub(crate) shadows: bool,
-	pub(crate) ground_shadows: bool,
-	pub(crate) fill: f32,
-	pub(crate) rim: f32,
-	pub(crate) dome: f32,
+pub struct StudioLighting {
+	pub key: f32,
+	pub shadows: bool,
+	/// Allow shadow mapping and ground shadows in Shaded/Textured preview modes.
+	pub shadows_in_preview: bool,
+	/// Explicit override for full scene lights (studio key/fill/rim + dome/IBL)
+	/// vs the default camera headlight; `None` follows the display mode default.
+	pub use_all_lights: Option<bool>,
+	/// Extract visible emissive surfaces into area-weighted proxy point lights
+	/// when full scene lighting (`use_all_lights`) is active.
+	pub emissive_lights: bool,
+	pub ground_shadow_softness: f32,
+	pub ground_shadows: bool,
+	pub fill: f32,
+	pub rim: f32,
+	pub dome: f32,
 	pub(crate) environment: Option<Rc<NativeRgbaImage>>,
 }
 
@@ -614,6 +795,10 @@ impl Default for StudioLighting {
 		Self {
 			key: 2.8,
 			shadows: true,
+			shadows_in_preview: false,
+			use_all_lights: None,
+			emissive_lights: false,
+			ground_shadow_softness: 2.5,
 			ground_shadows: true,
 			fill: 1.0,
 			rim: 1.5,
@@ -623,11 +808,21 @@ impl Default for StudioLighting {
 	}
 }
 
+#[cfg(feature = "viewer")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SceneSelectionHighlight<'a> {
+	pub(crate) selected: &'a [usize],
+	pub(crate) primary: &'a [usize],
+	pub(crate) hovered: &'a [usize],
+}
+
 #[derive(Default)]
 struct ScenePreview<'a> {
 	post: Option<&'a ScenePostConfig>,
 	studio: StudioLighting,
 	composite_over_canvas: bool,
+	#[cfg(feature = "viewer")]
+	selection: SceneSelectionHighlight<'a>,
 }
 
 impl ScenePostConfig {
@@ -638,21 +833,63 @@ impl ScenePostConfig {
 			));
 		}
 		for (name, value, min, max) in [
+			(
+				"tone_mapping_strength",
+				self.tone_mapping_strength,
+				0.0,
+				1.0,
+			),
 			("vignette", self.vignette, 0.0, 1.0),
 			("chromatic_aberration", self.chromatic_aberration, 0.0, 1.0),
-			("ambient_occlusion", self.ambient_occlusion, 0.0, 2.0),
+			(
+				"ambient_occlusion_strength",
+				self.ambient_occlusion_strength,
+				0.0,
+				2.0,
+			),
 			(
 				"ambient_occlusion_radius",
 				self.ambient_occlusion_radius,
 				0.25,
 				4.0,
 			),
+			(
+				"ambient_occlusion_softness",
+				self.ambient_occlusion_softness,
+				0.0,
+				4.0,
+			),
+			("bloom", self.bloom, 0.0, 2.0),
+			("bloom_threshold", self.bloom_threshold, 0.0, 16.0),
+			("indirect_strength", self.indirect_strength, 0.0, 3.0),
+			("indirect_radius", self.indirect_radius, 0.25, 4.0),
+			("world_gi_strength", self.world_gi_strength, 0.0, 3.0),
+			("ssr_strength", self.ssr_strength, 0.0, 2.0),
+			("ssr_max_roughness", self.ssr_max_roughness, 0.05, 1.0),
+			("dof_f_stop", self.dof_f_stop, 0.7, 64.0),
+			("dof_max_blur_px", self.dof_max_blur_px, 0.0, 48.0),
 		] {
 			if !(min..=max).contains(&value) {
 				return Err(Error::invalid_argument(format!(
 					"scene-post {name} must be in {min}..={max}"
 				)));
 			}
+		}
+		if !self.dof_focus_distance.is_finite() || self.dof_focus_distance <= 0.0 {
+			return Err(Error::invalid_argument(
+				"scene-post dof_focus_distance must be finite and positive",
+			));
+		}
+		if !(self.dof_aperture_blades == 0 || (3..=12).contains(&self.dof_aperture_blades)) {
+			return Err(Error::invalid_argument(
+				"scene-post dof_aperture_blades must be 0 or in 3..=12",
+			));
+		}
+		if !(self.msaa_samples == 1 || (self.msaa_samples.is_power_of_two() && self.msaa_samples <= 64))
+		{
+			return Err(Error::invalid_argument(
+				"scene-post msaa_samples must be 1 or a power of two up to 64",
+			));
 		}
 		Ok(())
 	}
@@ -714,13 +951,20 @@ fn build_unlit_push(mvp: &crate::vlm::Mat4, mat: &UnlitMaterial) -> [u8; 96] {
 	data
 }
 
+struct PostPushFlags {
+	premultiplied: bool,
+	transparent_clear: bool,
+	selection_outline: bool,
+	ssr_enabled: bool,
+	dof_enabled: bool,
+}
+
 /// Serialize the scene-post settings and camera reconstruction coefficients.
 fn build_post_push(
 	preview: &ScenePreview<'_>,
 	camera: &Camera,
-	premultiplied: bool,
-	transparent_clear: bool,
 	ground: Option<super::Aabb>,
+	opts: PostPushFlags,
 ) -> Result<[u8; 128]> {
 	const POST_TONEMAP: u32 = 1;
 	const POST_VIGNETTE: u32 = 1 << 1;
@@ -731,12 +975,17 @@ fn build_post_push(
 	const POST_PREMULTIPLIED_SCENE: u32 = 1 << 6;
 	const POST_CHROMA_COVERAGE: u32 = 1 << 7;
 	const POST_GROUND_SHADOW: u32 = 1 << 8;
+	const POST_BLOOM: u32 = 1 << 9;
+	const POST_INDIRECT: u32 = 1 << 10;
+	const POST_SELECTION_OUTLINE: u32 = 1 << 11;
+	const POST_SSR: u32 = 1 << 12;
+	const POST_DOF: u32 = 1 << 13;
 	let (flags, exposure, vignette, chroma, occlusion, occlusion_radius) = match preview.post {
 		Some(config) => {
 			config.validate()?;
 			let mut flags = 0;
 			if config.enabled {
-				if config.tone_mapping {
+				if config.tone_mapping && config.tone_mapping_strength > 0.0 {
 					flags |= POST_TONEMAP;
 				}
 				if config.vignette > 0.0 {
@@ -747,53 +996,71 @@ fn build_post_push(
 				}
 				if config.chromatic_aberration > 0.0 {
 					flags |= POST_CHROMA;
-					if transparent_clear {
+					if opts.transparent_clear {
 						flags |= POST_CHROMA_COVERAGE;
 					}
 				}
-				if config.ambient_occlusion > 0.0 {
-					flags |= POST_AMBIENT_OCCLUSION;
+				if config.bloom > 0.0 {
+					flags |= POST_BLOOM;
 				}
+			}
+			// SSAO and SSGI are lighting/shading effects, not artistic post
+			// stages — they follow their own switches even while PF is off.
+			if config.ambient_occlusion && config.ambient_occlusion_strength > 0.0 {
+				flags |= POST_AMBIENT_OCCLUSION;
+			}
+			if config.indirect_lighting && config.indirect_strength > 0.0 {
+				flags |= POST_INDIRECT;
 			}
 			(
 				flags,
 				if config.enabled { config.exposure } else { 1.0 },
 				config.vignette,
 				config.chromatic_aberration,
-				config.ambient_occlusion,
+				config.ambient_occlusion_strength,
 				config.ambient_occlusion_radius,
 			)
 		}
 		None => (0, 1.0, 0.0, 0.0, 0.0, 1.0),
 	};
 	let mut flags = flags
-		| if premultiplied {
+		| if opts.premultiplied {
 			POST_PREMULTIPLIED_SCENE
 		} else {
 			0
-		};
-	if let Some(bounds) = ground
-		&& let Some(inverse) = camera.get_view_projection_matrix().try_inverse(0.0)
-	{
-		let center = bounds.center();
-		let radius = (bounds.extent().length() * 2.0).max(0.001);
-		if radius.is_finite() {
-			flags |= POST_GROUND_SHADOW;
-			for (out, value) in data[48..112]
-				.as_chunks_mut::<4>()
-				.0
-				.iter_mut()
-				.zip(inverse.m.iter().flatten())
-			{
-				*out = value.to_le_bytes();
-			}
-			for (out, value) in data[112..].as_chunks_mut::<4>().0.iter_mut().zip([
-				bounds.min.y,
-				center.x,
-				center.z,
-				radius,
-			]) {
-				*out = value.to_le_bytes();
+		} | if opts.selection_outline {
+		POST_SELECTION_OUTLINE
+	} else {
+		0
+	} | if opts.dof_enabled { POST_DOF } else { 0 };
+	let inverse_vp = (ground.is_some() || opts.ssr_enabled)
+		.then(|| camera.get_view_projection_matrix().try_inverse(0.0))
+		.flatten();
+	if let Some(inverse) = inverse_vp {
+		for (out, value) in data[48..112]
+			.as_chunks_mut::<4>()
+			.0
+			.iter_mut()
+			.zip(inverse.m.iter().flatten())
+		{
+			*out = value.to_le_bytes();
+		}
+		if opts.ssr_enabled {
+			flags |= POST_SSR;
+		}
+		if let Some(bounds) = ground {
+			let center = bounds.center();
+			let radius = (bounds.extent().length() * 2.0).max(0.001);
+			if radius.is_finite() {
+				flags |= POST_GROUND_SHADOW;
+				for (out, value) in data[112..].as_chunks_mut::<4>().0.iter_mut().zip([
+					bounds.min.y,
+					center.x,
+					center.z,
+					radius,
+				]) {
+					*out = value.to_le_bytes();
+				}
 			}
 		}
 	}
@@ -817,8 +1084,8 @@ fn build_post_push(
 	Ok(data)
 }
 
-/// Build the 128-byte surface push block (MVP + model matrix).
-fn build_surface_push(mvp: &crate::vlm::Mat4, model: &crate::vlm::Mat4) -> [u8; 128] {
+/// Pack the world-to-clip and world-to-mesh transforms for baked scene draws.
+fn build_surface_push(mvp: &crate::vlm::Mat4, world_to_mesh: &crate::vlm::Mat4) -> [u8; 128] {
 	let mut data = [0u8; 128];
 	for (i, row) in mvp.m.iter().enumerate() {
 		for (j, val) in row.iter().enumerate() {
@@ -826,7 +1093,7 @@ fn build_surface_push(mvp: &crate::vlm::Mat4, model: &crate::vlm::Mat4) -> [u8; 
 			data[off..off + 4].copy_from_slice(&val.to_le_bytes());
 		}
 	}
-	for (i, row) in model.m.iter().enumerate() {
+	for (i, row) in world_to_mesh.m[..3].iter().enumerate() {
 		for (j, val) in row.iter().enumerate() {
 			let off = 64 + (i * 4 + j) * 4;
 			data[off..off + 4].copy_from_slice(&val.to_le_bytes());
@@ -835,22 +1102,30 @@ fn build_surface_push(mvp: &crate::vlm::Mat4, model: &crate::vlm::Mat4) -> [u8; 
 	data
 }
 
-/// Resolve the grid from visible world-space geometry and serialize its
-/// 112-byte push block for `scene_grid.vert/frag.slang`.
+/// Resolve the world-origin grid and serialize its 112-byte push block for
+/// `scene_grid.vert/frag.slang`.
+///
+/// The grid stays anchored at world zero `(0, plane_y, 0)` so hiding or
+/// isolating scene geometry never shifts or rescales the reference plane.
 pub(crate) fn build_scene_grid_push(
 	mvp: &crate::vlm::Mat4,
 	grid: &SceneGridConfig,
 	bounds: super::Aabb,
 ) -> Result<[u8; 112]> {
 	grid.validate()?;
-	let (min_x, max_x, min_z, max_z) = (bounds.min.x, bounds.max.x, bounds.min.z, bounds.max.z);
-	let center_x = min_x * 0.5 + max_x * 0.5;
-	let center_z = min_z * 0.5 + max_z * 0.5;
-	let half = (max_x * 0.5 - min_x * 0.5).max(max_z * 0.5 - min_z * 0.5);
+	let center_x = 0.0_f32;
+	let center_z = 0.0_f32;
+	let reach = bounds
+		.min
+		.x
+		.abs()
+		.max(bounds.max.x.abs())
+		.max(bounds.min.z.abs())
+		.max(bounds.max.z.abs());
 	let extent = if grid.extent > 0.0 {
 		grid.extent
 	} else {
-		half.max(0.5) * 8.0
+		reach.max(0.5) * 8.0
 	};
 	let spacing = if grid.spacing > 0.0 {
 		grid.spacing
@@ -873,12 +1148,13 @@ pub(crate) fn build_scene_grid_push(
 			data[off..off + 4].copy_from_slice(&val.to_le_bytes());
 		}
 	}
-	// Lines stay fully opaque to 70% of the half-extent, then fade to the
-	// quad edge so the lattice empties instead of clipping hard.
+	// Lines stay fully opaque across the inner 20% around the origin, then fade
+	// smoothly across the remaining 80% to the quad edge so the gradient feels
+	// gradual instead of cutting off abruptly.
 	for (i, value) in [
 		spacing,
 		grid.major_every.max(1) as f32,
-		extent * 0.7,
+		extent * 0.2,
 		extent,
 	]
 	.iter()
@@ -914,15 +1190,31 @@ fn build_scene_lights(config: &RendererConfig) -> [u8; SCENE_LIGHTS_SIZE] {
 	for offset in [16, 20, 24] {
 		data[offset..offset + 4].copy_from_slice(&1.0_f32.to_le_bytes());
 	}
-	data[384..388].copy_from_slice(&1_i32.to_le_bytes());
-	data[388..392].copy_from_slice(&0_i32.to_le_bytes());
-	data[392..396].copy_from_slice(&1.0_f32.to_le_bytes());
-	data[396..400].copy_from_slice(&config.ambient.to_le_bytes());
-	for offset in [400, 404, 408] {
+	data[SCENE_LIGHTS_DIR_COUNT_OFF..SCENE_LIGHTS_DIR_COUNT_OFF + 4]
+		.copy_from_slice(&1_i32.to_le_bytes());
+	data[SCENE_LIGHTS_PT_COUNT_OFF..SCENE_LIGHTS_PT_COUNT_OFF + 4]
+		.copy_from_slice(&0_i32.to_le_bytes());
+	data[SCENE_LIGHTS_EXPOSURE_OFF..SCENE_LIGHTS_EXPOSURE_OFF + 4]
+		.copy_from_slice(&1.0_f32.to_le_bytes());
+	data[SCENE_LIGHTS_AMBIENT_SCALE_OFF..SCENE_LIGHTS_AMBIENT_SCALE_OFF + 4]
+		.copy_from_slice(&config.ambient.to_le_bytes());
+	for index in 0..3 {
+		let offset = SCENE_LIGHTS_AMBIENT_COLOR_OFF + index * 4;
 		data[offset..offset + 4].copy_from_slice(&1.0_f32.to_le_bytes());
 	}
-	data[412..416].copy_from_slice(&0_i32.to_le_bytes());
+	data[SCENE_LIGHTS_USE_IBL_OFF..SCENE_LIGHTS_USE_IBL_OFF + 4]
+		.copy_from_slice(&0_i32.to_le_bytes());
+	data[SCENE_LIGHTS_BLOOM_THRESHOLD_OFF..SCENE_LIGHTS_BLOOM_THRESHOLD_OFF + 4]
+		.copy_from_slice(&1.0_f32.to_le_bytes());
+	data[SCENE_LIGHTS_INDIRECT_RADIUS_OFF..SCENE_LIGHTS_INDIRECT_RADIUS_OFF + 4]
+		.copy_from_slice(&1.5_f32.to_le_bytes());
 	data
+}
+
+fn effective_use_all_lights(mode: GlbDisplayMode, lighting: &StudioLighting) -> bool {
+	lighting
+		.use_all_lights
+		.unwrap_or(mode == GlbDisplayMode::Rendered)
 }
 
 fn studio_key_direction(camera: &Camera) -> crate::vlm::Vec3 {
@@ -930,8 +1222,25 @@ fn studio_key_direction(camera: &Camera) -> crate::vlm::Vec3 {
 	-orientation.forward() - orientation.right() * 0.65 + orientation.up() * 0.8
 }
 
-fn studio_shadow_projection(camera: &Camera, bounds: super::Aabb) -> Option<crate::vlm::Mat4> {
-	let direction = studio_key_direction(camera).try_normalized()?;
+fn headlight_direction(camera: &Camera) -> crate::vlm::Vec3 {
+	let orientation = camera.transform();
+	-orientation.forward() + (orientation.up() - orientation.right()) * 0.36
+}
+
+fn shadow_key_direction(camera: &Camera, use_all_lights: bool) -> crate::vlm::Vec3 {
+	if use_all_lights {
+		studio_key_direction(camera)
+	} else {
+		headlight_direction(camera)
+	}
+}
+
+fn studio_shadow_projection(
+	camera: &Camera,
+	bounds: super::Aabb,
+	use_all_lights: bool,
+) -> Option<crate::vlm::Mat4> {
+	let direction = shadow_key_direction(camera, use_all_lights).try_normalized()?;
 	let center = bounds.center();
 	// Enclose the bounds in a sphere so the projection scale stays constant
 	// as the viewport-relative studio rig follows the orbit.
@@ -973,8 +1282,8 @@ fn build_glb_lights(
 			data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 		}
 	};
-	write(416, &[eye.x, eye.y, eye.z]);
-	if mode == GlbDisplayMode::Rendered {
+	let use_all = mode.is_lit() && effective_use_all_lights(mode, lighting);
+	if use_all {
 		let studio = [
 			(
 				studio_key_direction(camera),
@@ -997,10 +1306,12 @@ fn build_glb_lights(
 			write(offset, &[direction.x, direction.y, direction.z, intensity]);
 			write(offset + 16, &rgb);
 		}
-		write(396, &[lighting.dome]);
-		data[384..388].copy_from_slice(&3_i32.to_le_bytes());
-		data[412..416].copy_from_slice(&i32::from(lighting.environment.is_some()).to_le_bytes());
-	} else if matches!(mode, GlbDisplayMode::Shaded | GlbDisplayMode::Textured) {
+		write(SCENE_LIGHTS_AMBIENT_SCALE_OFF, &[lighting.dome]);
+		data[SCENE_LIGHTS_DIR_COUNT_OFF..SCENE_LIGHTS_DIR_COUNT_OFF + 4]
+			.copy_from_slice(&3_i32.to_le_bytes());
+		data[SCENE_LIGHTS_USE_IBL_OFF..SCENE_LIGHTS_USE_IBL_OFF + 4]
+			.copy_from_slice(&i32::from(lighting.environment.is_some()).to_le_bytes());
+	} else if mode.uses_camera_light() {
 		let distance = ((eye - bounds.center()).dot(front))
 			.abs()
 			.max(camera.near());
@@ -1010,9 +1321,31 @@ fn build_glb_lights(
 				"GLB camera light position exceeds FP32 range",
 			));
 		}
-		write(256, &[key.x, key.y, key.z, 1.0]);
-		data[384..388].copy_from_slice(&0_i32.to_le_bytes());
-		data[388..392].copy_from_slice(&1_i32.to_le_bytes());
+		// Keep directional[0] populated with the headlight direction so ground
+		// shadow attenuation matches when Shadows (`S`) are toggled on in
+		// Shaded/Textured modes while `directional_count = 0` selects the
+		// camera headlight branch in `surface.frag.slang`.
+		let head_dir = headlight_direction(camera);
+		write(0, &[head_dir.x, head_dir.y, head_dir.z, 2.6]);
+		write(16, &[1.0, 1.0, 1.0]);
+		write(SCENE_LIGHTS_POINT_OFF, &[key.x, key.y, key.z, 1.0]);
+		data[SCENE_LIGHTS_DIR_COUNT_OFF..SCENE_LIGHTS_DIR_COUNT_OFF + 4]
+			.copy_from_slice(&0_i32.to_le_bytes());
+		data[SCENE_LIGHTS_PT_COUNT_OFF..SCENE_LIGHTS_PT_COUNT_OFF + 4]
+			.copy_from_slice(&1_i32.to_le_bytes());
+	} else if mode == GlbDisplayMode::Rendered {
+		// Rendered PBR with `L` (Use All Lights) off: single neutral directional
+		// camera headlight with mild ambient and no IBL/fill/rim.
+		let head_dir = headlight_direction(camera);
+		write(0, &[head_dir.x, head_dir.y, head_dir.z, 2.6]);
+		write(16, &[1.0, 1.0, 1.0]);
+		write(SCENE_LIGHTS_AMBIENT_SCALE_OFF, &[0.25]);
+		data[SCENE_LIGHTS_DIR_COUNT_OFF..SCENE_LIGHTS_DIR_COUNT_OFF + 4]
+			.copy_from_slice(&1_i32.to_le_bytes());
+		data[SCENE_LIGHTS_PT_COUNT_OFF..SCENE_LIGHTS_PT_COUNT_OFF + 4]
+			.copy_from_slice(&0_i32.to_le_bytes());
+		data[SCENE_LIGHTS_USE_IBL_OFF..SCENE_LIGHTS_USE_IBL_OFF + 4]
+			.copy_from_slice(&0_i32.to_le_bytes());
 	}
 	Ok(data)
 }
@@ -1021,6 +1354,8 @@ fn build_material_params(
 	material: &SurfaceMaterial,
 	inspection_mode: u32,
 	occlusion_strength: f32,
+	transmission: f32,
+	coat_normal_scale: f32,
 ) -> [u8; MATERIAL_PARAMS_SIZE] {
 	let mut data = [0_u8; MATERIAL_PARAMS_SIZE];
 	let mut write = |offset: usize, value: f32| {
@@ -1048,14 +1383,54 @@ fn build_material_params(
 	write(80, occlusion_strength);
 	write(84, material.uv_rotation);
 	write(92, material.alpha_cutoff);
+	write(96, transmission);
+	write(100, material.coat_weight);
+	write(104, material.coat_roughness);
+	write(108, material.coat_ior);
+	write(112, coat_normal_scale);
+	write(116, material.diffuse_roughness);
+	write(
+		120,
+		if transmission > 0.0 {
+			material.transmission_thickness
+		} else {
+			0.0
+		},
+	);
+	write(124, material.transmission_depth);
+	for (index, value) in material.transmission_color.into_iter().enumerate() {
+		write(128 + index * 4, value);
+	}
+	write(140, material.specular_anisotropy);
+	for (index, value) in material.coat_color.into_iter().enumerate() {
+		write(144 + index * 4, value);
+	}
+	write(156, material.specular_anisotropy_rotation);
+	for (index, value) in material.sheen_color.into_iter().enumerate() {
+		write(160 + index * 4, value);
+	}
+	write(172, material.sheen_weight);
+	for (index, value) in material.subsurface_color.into_iter().enumerate() {
+		write(176 + index * 4, value);
+	}
+	write(188, material.subsurface_weight);
+	for (index, value) in material.subsurface_radius.into_iter().enumerate() {
+		write(192 + index * 4, value);
+	}
+	write(204, material.sheen_roughness);
 	data[60..64].copy_from_slice(&inspection_mode.to_le_bytes());
 	data[88..92].copy_from_slice(&u32::from(material.unlit).to_le_bytes());
 	data
 }
 
 fn mesh_vertex_bytes(mesh: &MeshData) -> Vec<u8> {
+	mesh_vertex_bytes_with_uv1(mesh, &[])
+}
+
+fn mesh_vertex_bytes_with_uv1(mesh: &MeshData, uv1: &[crate::vlm::Vec2]) -> Vec<u8> {
 	let mut out = Vec::with_capacity(mesh.vertices.len() * VERTEX_STRIDE);
-	for v in &mesh.vertices {
+	for (index, v) in mesh.vertices.iter().enumerate() {
+		let second_uv = uv1.get(index).copied().unwrap_or(v.uv);
 		out.extend_from_slice(&v.position.x.to_le_bytes());
 		out.extend_from_slice(&v.position.y.to_le_bytes());
 		out.extend_from_slice(&v.position.z.to_le_bytes());
@@ -1068,8 +1443,26 @@ fn mesh_vertex_bytes(mesh: &MeshData) -> Vec<u8> {
 		out.extend_from_slice(&v.color.y.to_le_bytes());
 		out.extend_from_slice(&v.color.z.to_le_bytes());
 		out.extend_from_slice(&v.color.w.to_le_bytes());
+		out.extend_from_slice(&second_uv.x.to_le_bytes());
+		out.extend_from_slice(&second_uv.y.to_le_bytes());
 	}
 	out
+}
+
+/// Geometric summary of one compiled draw packet for depth sorting and
+/// emissive proxy-light extraction.
+#[derive(Clone, Copy, Debug)]
+struct PacketSurfaceMeta {
+	/// AABB midpoint for back-to-front transparent sorting.
+	center: crate::vlm::Vec3,
+	/// Triangle area-weighted surface centroid.
+	centroid: crate::vlm::Vec3,
+	/// Total surface area of triangles in this packet (world units²).
+	area: f32,
+	/// Half-diagonal of the packet's AABB.
+	radius: f32,
+	/// Area-weighted outward unit normal, or zero for closed symmetric meshes.
+	mean_normal: crate::vlm::Vec3,
 }
 
 /// Packed static scene geometry shared by GLB display modes. The shader uses
@@ -1078,17 +1471,78 @@ pub(super) struct PreparedSceneGeometry {
 	vertices: Vec<u8>,
 	triangles: Vec<u8>,
 	wire: OnceCell<Vec<u8>>,
-	packets: Vec<SceneDrawPacket>,
+	packets: Vec<super::scene::CompiledSceneDraw>,
+	packet_meta: Vec<PacketSurfaceMeta>,
 	bounds: super::Aabb,
 }
 
 impl PreparedSceneGeometry {
 	pub(super) fn compile(scene: &Scene, shading: Option<&[GlbMeshShading]>) -> Result<Self> {
-		let (mut mesh, packets) =
+		let (mut mesh, uv1, packets) =
 			compile_packets(scene, shading.is_some(), shading.map(|rows| (rows, true)))?;
 		compute_bounds(&mut mesh);
+		let packet_meta = packets
+			.iter()
+			.map(|draw| {
+				let packet = &draw.packet;
+				let start = packet.index_start as usize;
+				let end = start + packet.index_count as usize;
+				let slice = &mesh.indices[start..end];
+				let Some((&first, remaining)) = slice.split_first() else {
+					return PacketSurfaceMeta {
+						center: crate::vlm::Vec3::default(),
+						centroid: crate::vlm::Vec3::default(),
+						area: 0.0,
+						radius: 0.0,
+						mean_normal: crate::vlm::Vec3::default(),
+					};
+				};
+				let first = mesh.vertices[first as usize].position;
+				let mut low = first;
+				let mut high = first;
+				for &index in remaining {
+					let p = mesh.vertices[index as usize].position;
+					low.x = low.x.min(p.x);
+					low.y = low.y.min(p.y);
+					low.z = low.z.min(p.z);
+					high.x = high.x.max(p.x);
+					high.y = high.y.max(p.y);
+					high.z = high.z.max(p.z);
+				}
+				let center = low * 0.5 + high * 0.5;
+				let radius = ((high - low).length() * 0.5).max(1e-4);
+				let mut area = 0.0_f32;
+				let mut weighted_pos = crate::vlm::Vec3::default();
+				let mut weighted_normal = crate::vlm::Vec3::default();
+				for tri in slice.as_chunks::<3>().0 {
+					let p0 = mesh.vertices[tri[0] as usize].position;
+					let p1 = mesh.vertices[tri[1] as usize].position;
+					let p2 = mesh.vertices[tri[2] as usize].position;
+					let cross = (p1 - p0).cross(p2 - p0);
+					let tri_area = 0.5 * cross.length();
+					if tri_area.is_finite() && tri_area > 0.0 {
+						area += tri_area;
+						weighted_pos += (p0 + p1 + p2) * (tri_area / 3.0);
+						weighted_normal += cross * 0.5;
+					}
+				}
+				let centroid = if area > 1e-12 {
+					weighted_pos * (1.0 / area)
+				} else {
+					center
+				};
+				let mean_normal = weighted_normal.try_normalized().unwrap_or_default();
+				PacketSurfaceMeta {
+					center,
+					centroid,
+					area,
+					radius,
+					mean_normal,
+				}
+			})
+			.collect();
 		Ok(Self {
-			vertices: mesh_vertex_bytes(&mesh),
+			vertices: mesh_vertex_bytes_with_uv1(&mesh, &uv1),
 			triangles: mesh
 				.indices
 				.iter()
@@ -1096,6 +1550,7 @@ impl PreparedSceneGeometry {
 				.collect(),
 			wire: OnceCell::new(),
 			packets,
+			packet_meta,
 			bounds: mesh.bounds,
 		})
 	}
@@ -1156,6 +1611,9 @@ impl<'runtime> Renderer<'runtime> {
 			surface_wire_pipeline,
 			surface_blend_pipeline,
 			scene_shadow_pipeline,
+			selection_mask_pipeline,
+			selection_mask_wire_pipeline,
+			scene_gbuffer_pipeline,
 			canvas_grid_pipeline,
 			scene_grid_pipeline,
 			scene_post_pipeline,
@@ -1188,9 +1646,12 @@ impl<'runtime> Renderer<'runtime> {
 			let surface_blend = handle.create_surface_blend_pipeline(surface.layout())?;
 			let surface_wire = handle.create_surface_wire_pipeline(surface.layout())?;
 			let scene_shadow = handle.create_scene_shadow_pipeline(surface.layout())?;
+			let selection_mask = handle.create_selection_mask_pipeline(surface.layout(), false)?;
+			let selection_mask_wire = handle.create_selection_mask_pipeline(surface.layout(), true)?;
+			let scene_gbuffer = handle.create_scene_gbuffer_pipeline(surface.layout())?;
 			let canvas_grid = handle.create_canvas_grid_pipeline()?;
 			let scene_grid = handle.create_scene_grid_pipeline()?;
-			// The resolve also binds depth for shader texel loads.
+			// The resolve also binds depth and selection mask for shader texel loads.
 			let post_layouts = handle.create_unlit_descriptor_layouts(true)?;
 			let post_descriptors = handle.create_unlit_descriptor_arena(
 				post_layouts.sampler_layout,
@@ -1209,6 +1670,9 @@ impl<'runtime> Renderer<'runtime> {
 				Some(surface_wire),
 				Some(surface_blend),
 				Some(scene_shadow),
+				Some(selection_mask),
+				Some(selection_mask_wire),
+				Some(scene_gbuffer),
 				Some(canvas_grid),
 				Some(scene_grid),
 				Some(scene_post),
@@ -1220,28 +1684,23 @@ impl<'runtime> Renderer<'runtime> {
 		} else {
 			(
 				None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-				None,
+				None, None, None, None,
 			)
 		};
 		let scene_multisample = (|| {
 			let Some(layouts) = &surface_layouts else {
 				return Ok::<_, Error>(None);
 			};
-			let Some((samples, depth_resolve)) = handle.scene_multisample(config.width, config.height)
+			let Some((supported, depth_resolve)) = handle.scene_multisample(config.width, config.height)
 			else {
 				return Ok(None);
 			};
-			let [wire, blend, opaque] = handle.create_multisampled_surface_pipelines(
-				layouts.scene_layout,
-				layouts.material_layout,
-				samples,
-			)?;
 			Ok(Some(SceneMultisample {
-				samples,
+				supported,
 				depth_resolve,
-				wire,
-				blend,
-				opaque,
+				scene_layout: layouts.scene_layout,
+				material_layout: layouts.material_layout,
+				pipelines: RefCell::new(HashMap::new()),
 			}))
 		})()?;
 		let white_texture = mesh_enabled
@@ -1272,7 +1731,14 @@ impl<'runtime> Renderer<'runtime> {
 				let post_set = post_descriptors
 					.as_ref()
 					.ok_or_else(|| Error::failed_precondition("post descriptor arena unavailable"))?
-					.write_scene_post_images(slot_index as usize, target.hdr_view, target.depth_view)?;
+					.write_scene_post_images(
+						slot_index as usize,
+						target.hdr_sample_view,
+						target.depth_view,
+						target.selection.view,
+						[target.selection.view, target.selection.view],
+						target.depth_view,
+					)?;
 				Some(GraphicsSlot {
 					target,
 					vertex_buf,
@@ -1305,7 +1771,12 @@ impl<'runtime> Renderer<'runtime> {
 				surface_wire_pipeline,
 				scene_multisample,
 				surface_blend_pipeline,
+				scene_transparency: None,
 				scene_shadow_pipeline,
+				selection_mask_pipeline,
+				selection_mask_wire_pipeline,
+				scene_gbuffer_pipeline,
+				gi_cache: None,
 				canvas_grid_pipeline,
 				scene_grid_pipeline,
 				scene_post_pipeline,
@@ -1330,6 +1801,18 @@ impl<'runtime> Renderer<'runtime> {
 	/// Return whether the graphics draw paths are available.
 	pub fn has_mesh_path(&self) -> bool {
 		self.state.borrow().pipeline.is_some()
+	}
+
+	/// MSAA sample counts the surface path supports on this device, in
+	/// ascending order. Empty when the device supports no multisampling.
+	pub fn supported_msaa_samples(&self) -> Vec<u32> {
+		self
+			.state
+			.borrow()
+			.scene_multisample
+			.as_ref()
+			.map(|msaa| msaa.counts().map(|count| count.as_raw()).collect())
+			.unwrap_or_default()
 	}
 
 	/// Associate a semantic material texture handle with one native Texture.
@@ -1567,6 +2050,26 @@ impl<'runtime> Renderer<'runtime> {
 		self.begin_scene(scene, camera, None, None, ScenePreview::default())
 	}
 
+	/// Begin one frame by compiling and drawing a semantic `Scene` with optional
+	/// post-processing, Tier 3 world-space GI, and SSR settings.
+	pub fn begin_frame_scene_with_post(
+		&self,
+		scene: &Scene,
+		camera: &Camera,
+		post: Option<&ScenePostConfig>,
+	) -> Result<()> {
+		self.begin_scene(
+			scene,
+			camera,
+			None,
+			None,
+			ScenePreview {
+				post,
+				..Default::default()
+			},
+		)
+	}
+
 	/// Begin an indexed GLB frame in opaque base-color inspection mode.
 	///
 	/// Uses the camera and existing color/depth targets. Embedded sRGB texels
@@ -1615,6 +2118,7 @@ impl<'runtime> Renderer<'runtime> {
 	}
 
 	#[cfg(feature = "viewer")]
+	#[allow(clippy::too_many_arguments)]
 	pub(crate) fn begin_model_viewport(
 		&self,
 		asset: &GlbScene,
@@ -1623,9 +2127,24 @@ impl<'runtime> Renderer<'runtime> {
 		grid: Option<&SceneGridConfig>,
 		post: &ScenePostConfig,
 		studio: StudioLighting,
+		selection: SceneSelectionHighlight<'_>,
 	) -> Result<()> {
+		let lit = mode.is_lit();
+		let post_fx = post.enabled && lit;
 		let post = ScenePostConfig {
-			enabled: post.enabled && mode == GlbDisplayMode::Rendered,
+			// The viewport exposes tone mapping and exposure independently of PF.
+			enabled: lit && (post_fx || post.tone_mapping || post.exposure != 1.0),
+			vignette: if post_fx { post.vignette } else { 0.0 },
+			chromatic_aberration: if post_fx {
+				post.chromatic_aberration
+			} else {
+				0.0
+			},
+			bloom: if post_fx { post.bloom } else { 0.0 },
+			ambient_occlusion: post.ambient_occlusion && lit,
+			indirect_lighting: post.indirect_lighting && lit,
+			world_gi: post.world_gi && mode == GlbDisplayMode::Rendered,
+			ssr: post.ssr && mode == GlbDisplayMode::Rendered,
 			..*post
 		};
 		self.begin_glb_scene(
@@ -1637,6 +2156,7 @@ impl<'runtime> Renderer<'runtime> {
 				post: Some(&post),
 				studio,
 				composite_over_canvas: true,
+				selection,
 			},
 		)
 	}
@@ -1701,7 +2221,7 @@ impl<'runtime> Renderer<'runtime> {
 		let mut mat_slot_map: std::collections::HashMap<Option<crate::render::MaterialId>, usize> =
 			std::collections::HashMap::new();
 		for packet in packets {
-			let key = packet.material_id;
+			let key = packet.packet.material_id;
 			if !mat_slot_map.contains_key(&key) {
 				let next = mat_slot_map.len();
 				if next >= max_mat {
@@ -1717,18 +2237,90 @@ impl<'runtime> Renderer<'runtime> {
 		// ── Validate all materials are Surface ────────────────────────────
 		let mvp = camera.get_view_projection_matrix();
 		let model = crate::vlm::Mat4::identity();
-		let push_data = build_surface_push(&mvp, &model);
+		let safe_bounds = if empty {
+			super::Aabb {
+				min: crate::vlm::Vec3::default(),
+				max: crate::vlm::Vec3::default(),
+			}
+		} else {
+			geometry.bounds
+		};
 		let mut scene_data = Box::new(if let Some((_, mode)) = glb {
-			build_glb_lights(&self.config, camera, geometry.bounds, mode, &preview.studio)?
+			build_glb_lights(&self.config, camera, safe_bounds, mode, &preview.studio)?
 		} else {
 			build_scene_lights(&self.config)
 		});
+		let eye = camera.position();
+		for (bytes, value) in scene_data[SCENE_LIGHTS_CAMERA_POS_OFF..SCENE_LIGHTS_CAMERA_POS_OFF + 12]
+			.as_chunks_mut::<4>()
+			.0
+			.iter_mut()
+			.zip([eye.x, eye.y, eye.z])
+		{
+			bytes.copy_from_slice(&value.to_le_bytes());
+		}
+		if camera.projection() == super::CameraProjection::Orthographic {
+			let view = -camera.transform().forward();
+			for (bytes, value) in scene_data
+				[SCENE_LIGHTS_ORTHO_VIEW_OFF..SCENE_LIGHTS_ORTHO_VIEW_OFF + 16]
+				.as_chunks_mut::<4>()
+				.0
+				.iter_mut()
+				.zip([view.x, view.y, view.z, 1.0_f32])
+			{
+				bytes.copy_from_slice(&value.to_le_bytes());
+			}
+		}
 		let grid = grid
-			.map(|config| build_scene_grid_push(&mvp, config, geometry.bounds))
+			.map(|config| build_scene_grid_push(&mvp, config, safe_bounds))
 			.transpose()?;
 
+		struct EmissiveProxyLight {
+			flux: f32,
+			position: [f32; 3],
+			intensity: f32,
+			color: [f32; 3],
+			radius: f32,
+		}
+		struct GiPacketSurface {
+			index_start: u32,
+			index_count: u32,
+			albedo: [f32; 3],
+			emission: [f32; 3],
+		}
+		let use_all_lights =
+			glb.is_some_and(|(_, mode)| mode.is_lit() && effective_use_all_lights(mode, &preview.studio));
+		let collect_emissive_lights = use_all_lights && preview.studio.emissive_lights;
+		let world_gi_enabled = !wireframe
+			&& !empty
+			&& preview
+				.post
+				.is_some_and(|config| config.world_gi && config.world_gi_strength > 0.0)
+			&& glb.is_none_or(|(_, mode)| mode == GlbDisplayMode::Rendered);
+		let ssr_enabled = !wireframe
+			&& !empty
+			&& preview
+				.post
+				.is_some_and(|config| config.ssr && config.ssr_strength > 0.0)
+			&& glb.is_none_or(|(_, mode)| mode == GlbDisplayMode::Rendered);
+		let dof_enabled = !wireframe
+			&& !empty
+			&& camera.projection() == super::CameraProjection::Perspective
+			&& preview
+				.post
+				.is_some_and(|config| config.depth_of_field && config.dof_max_blur_px > 0.0);
+		let scene_radius = (safe_bounds.extent().length() * 0.5).max(0.05);
+		let mut emissive_candidates: Vec<EmissiveProxyLight> = Vec::new();
+		let mut gi_packets: Vec<GiPacketSurface> = if world_gi_enabled {
+			Vec::with_capacity(packets.len())
+		} else {
+			Vec::new()
+		};
 		let mut draws: Vec<PendingDraw> = Vec::with_capacity(packets.len());
-		for packet in packets {
+		let forward = camera.transform().forward();
+		for (draw, meta) in packets.iter().zip(&geometry.packet_meta) {
+			let center = &meta.center;
+			let packet = &draw.packet;
 			let mat_index = mat_slot_map[&packet.material_id];
 			let material = packet
 				.material_id
@@ -1751,28 +2343,81 @@ impl<'runtime> Renderer<'runtime> {
 				},
 				None => SurfaceMaterial::default(),
 			};
-			let mut images = [None, None, None, None, None];
-			let mut mip_filters = [MaterialMipFilter::Base; 5];
-			let mut inspection_mode = 0;
+			let fast_transmission = glb.is_some_and(|(_, mode)| mode.uses_camera_light());
+			let full_transmission = glb.is_none_or(|(_, mode)| mode == GlbDisplayMode::Rendered);
+			let transmission = if !surface.unlit && (fast_transmission || full_transmission) {
+				surface.transmission_weight
+			} else {
+				0.0
+			};
+			let refracts = full_transmission && transmission > 0.0;
+			let uses_volume_depth = refracts && surface.transmission_thickness > 0.0;
+			let imported = glb.and_then(|(asset, _)| {
+				packet
+					.material_id
+					.map(|id| asset.materials[id.0 as usize - 1])
+			});
+			if collect_emissive_lights && surface.emission_scale > 0.0 {
+				let tex_mean = glb
+					.and_then(|(asset, _)| {
+						imported
+							.and_then(|m| m.maps[3])
+							.map(|id| asset.image_mean_linear(id))
+					})
+					.unwrap_or([1.0, 1.0, 1.0]);
+				let emit = [
+					(surface.emission_color[0] * surface.emission_scale * tex_mean[0]).max(0.0),
+					(surface.emission_color[1] * surface.emission_scale * tex_mean[1]).max(0.0),
+					(surface.emission_color[2] * surface.emission_scale * tex_mean[2]).max(0.0),
+				];
+				let peak = emit[0].max(emit[1]).max(emit[2]);
+				if peak > 1e-5 && peak.is_finite() {
+					let luma = 0.2126 * emit[0] + 0.7152 * emit[1] + 0.0722 * emit[2];
+					let flux = luma * meta.area.max(1e-6);
+					let light_pos = meta.centroid + meta.mean_normal * (meta.radius * 0.08);
+					let light_radius = (meta.radius * 5.0 + scene_radius * 0.9).max(scene_radius * 0.25);
+					let effective_area = meta.area.clamp(
+						scene_radius * scene_radius * 0.005,
+						scene_radius * scene_radius * 2.0,
+					);
+					let intensity = (peak * effective_area * 1.25).min(light_radius * light_radius * 8.0);
+					if light_pos.is_finite() && intensity.is_finite() && light_radius.is_finite() {
+						emissive_candidates.push(EmissiveProxyLight {
+							flux,
+							position: [light_pos.x, light_pos.y, light_pos.z],
+							intensity,
+							color: [emit[0] / peak, emit[1] / peak, emit[2] / peak],
+							radius: light_radius,
+						});
+					}
+				}
+			}
+			let split_transmission_faces = refracts
+				&& !uses_volume_depth
+				&& (glb.is_none() || imported.is_some_and(|material| material.double_sided));
+			let mut coat_normal_scale = 1.0;
+			let mut images = std::array::from_fn(|_| None);
+			let mut mip_filters = [MaterialMipFilter::Base; 10];
+			let mut inspection_mode = if wireframe {
+				0
+			} else {
+				match surface.alpha_mode {
+					super::AlphaMode::Opaque => 0,
+					super::AlphaMode::AlphaTest => 1 << 10,
+					super::AlphaMode::Blend => 1 << 11,
+				}
+			};
 			let mut occlusion_strength = 1.0;
 			let textures = match glb {
 				Some((asset, mode)) => {
-					inspection_mode = mode as u32;
-					let material = packet
-						.material_id
-						.map(|id| asset.materials[id.0 as usize - 1]);
+					inspection_mode |= mode as u32;
+					let material = imported;
 					if let Some(material) = material {
 						mip_filters = material.mip_filters;
+						inspection_mode |= material.uv1_mask;
 					}
 					if !material.is_some_and(|entry| entry.double_sided) {
 						inspection_mode |= 1 << 8;
-					}
-					if !wireframe {
-						inspection_mode |= match surface.alpha_mode {
-							super::AlphaMode::Opaque => 0,
-							super::AlphaMode::AlphaTest => 1 << 10,
-							super::AlphaMode::Blend => 1 << 11,
-						};
 					}
 					if matches!(
 						mode,
@@ -1788,15 +2433,24 @@ impl<'runtime> Renderer<'runtime> {
 							images[index + 1] = image.and_then(|id| asset.sampled_image(id, index == 3));
 						}
 						occlusion_strength = material.occlusion_strength;
+						if material.authored_volume {
+							inspection_mode |= 1 << 13;
+						}
+						if images[8].is_some() {
+							inspection_mode |= 1 << 12;
+							coat_normal_scale = material.coat_normal_scale;
+						}
 						if images[2].is_some() {
 							inspection_mode |= 1 << 9;
 						}
 					}
-					// Unlit materials keep their emission map in the lit modes.
-					if images[4].is_none()
-						&& surface.unlit
-						&& matches!(mode, GlbDisplayMode::Shaded | GlbDisplayMode::Textured)
-					{
+					if fast_transmission && transmission > 0.0 {
+						// Only the transmission mask is needed for sorted alpha preview.
+						images[5] = material
+							.and_then(|m| m.maps[4])
+							.and_then(|id| asset.sampled_image(id, false));
+					}
+					if surface.unlit && mode == GlbDisplayMode::Textured {
 						images[4] = material
 							.and_then(|m| m.maps[3])
 							.and_then(|id| asset.sampled_image(id, true));
@@ -1809,55 +2463,469 @@ impl<'runtime> Renderer<'runtime> {
 					surface.normal_texture,
 				],
 			};
+			#[cfg(feature = "viewer")]
+			let highlight_bits = {
+				let mut bits = 0u32;
+				if preview.selection.hovered.contains(&draw.node_index) {
+					bits |= 1;
+				}
+				if preview.selection.selected.contains(&draw.node_index) {
+					bits |= 2;
+				}
+				if preview.selection.primary.contains(&draw.node_index) {
+					bits |= 4;
+				}
+				bits
+			};
+			#[cfg(not(feature = "viewer"))]
+			let highlight_bits = 0u32;
+			let is_blend =
+				!wireframe && (surface.alpha_mode == super::AlphaMode::Blend || transmission > 0.0);
+			if world_gi_enabled && !is_blend {
+				let base_tex_mean = glb
+					.and_then(|(asset, _)| {
+						surface
+							.base_color_texture
+							.map(|handle| asset.image_mean_linear(handle.0 as usize - 1))
+					})
+					.unwrap_or([1.0, 1.0, 1.0]);
+				let emit_tex_mean = glb
+					.and_then(|(asset, _)| {
+						imported
+							.and_then(|m| m.maps[3])
+							.map(|id| asset.image_mean_linear(id))
+					})
+					.unwrap_or([1.0, 1.0, 1.0]);
+				let diffuse_scale =
+					(1.0 - surface.metalness).clamp(0.0, 1.0) * (1.0 - transmission).clamp(0.0, 1.0);
+				let albedo = [
+					(surface.base_color[0] * base_tex_mean[0] * diffuse_scale).clamp(0.0, 1.0),
+					(surface.base_color[1] * base_tex_mean[1] * diffuse_scale).clamp(0.0, 1.0),
+					(surface.base_color[2] * base_tex_mean[2] * diffuse_scale).clamp(0.0, 1.0),
+				];
+				let emission = [
+					(surface.emission_color[0] * surface.emission_scale * emit_tex_mean[0]).max(0.0),
+					(surface.emission_color[1] * surface.emission_scale * emit_tex_mean[1]).max(0.0),
+					(surface.emission_color[2] * surface.emission_scale * emit_tex_mean[2]).max(0.0),
+				];
+				gi_packets.push(GiPacketSurface {
+					index_start: packet.index_start,
+					index_count: packet.index_count,
+					albedo,
+					emission,
+				});
+			}
 			draws.push(PendingDraw {
 				index_start: packet.index_start * index_multiplier,
 				index_count: packet.index_count * index_multiplier,
-				push_data,
+				view_depth: (*center - camera.position()).dot(forward),
+				push_data: build_surface_push(&mvp, &draw.world_to_mesh),
 				mat_index,
 				material_data: Box::new(build_material_params(
 					&surface,
 					inspection_mode,
 					occlusion_strength,
+					transmission,
+					coat_normal_scale,
 				)),
 				textures,
 				images,
 				mip_filters,
-				is_blend: !wireframe && surface.alpha_mode == super::AlphaMode::Blend,
+				is_blend,
+				refracts,
+				uses_volume_depth,
+				split_transmission_faces,
+				highlight_bits,
 			});
 		}
 
+		if !emissive_candidates.is_empty() {
+			emissive_candidates.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+			let count = emissive_candidates.len().min(MAX_SCENE_POINT_LIGHTS);
+			for (idx, light) in emissive_candidates.iter().take(count).enumerate() {
+				let base = SCENE_LIGHTS_POINT_OFF + idx * 32;
+				for (i, val) in [
+					light.position[0],
+					light.position[1],
+					light.position[2],
+					light.intensity,
+					light.color[0],
+					light.color[1],
+					light.color[2],
+					light.radius,
+				]
+				.into_iter()
+				.enumerate()
+				{
+					let off = base + i * 4;
+					scene_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
+				}
+			}
+			scene_data[SCENE_LIGHTS_PT_COUNT_OFF..SCENE_LIGHTS_PT_COUNT_OFF + 4]
+				.copy_from_slice(&(count as i32).to_le_bytes());
+		}
+
+		draws.sort_by(|a, b| {
+			a.is_blend.cmp(&b.is_blend).then_with(|| {
+				if a.is_blend {
+					b.view_depth.total_cmp(&a.view_depth)
+				} else {
+					std::cmp::Ordering::Equal
+				}
+			})
+		});
+
 		let glb_blend = glb.is_some() && draws.iter().any(|draw| draw.is_blend);
-		let multisampled = preview.post.is_some_and(|config| config.anti_aliasing)
-			&& self.state.borrow().scene_multisample.is_some();
-		let shadow_projection = if glb.is_some_and(|(_, mode)| mode == GlbDisplayMode::Rendered)
+		let refractive = draws.iter().any(|draw| draw.refracts);
+		// Clamp the requested count to the device-supported mask; an
+		// unsupported count falls back to the best supported.
+		let msaa_samples = preview.post.and_then(|config| {
+			self
+				.state
+				.borrow()
+				.scene_multisample
+				.as_ref()
+				.and_then(|msaa| msaa.pick(config.msaa_samples))
+		});
+		let multisampled = msaa_samples.is_some();
+		let shadows_allowed = glb.is_some_and(|(_, mode)| {
+			mode == GlbDisplayMode::Rendered
+				|| (mode.uses_camera_light() && preview.studio.shadows_in_preview)
+		});
+		let key_lit = if use_all_lights {
+			preview.studio.key > 0.0
+		} else {
+			true
+		};
+		let shadow_projection = if shadows_allowed
 			&& preview.studio.shadows
-			&& preview.studio.key > 0.0
+			&& key_lit
 			&& draws.iter().any(|draw| !draw.is_blend)
 		{
-			studio_shadow_projection(camera, geometry.bounds)
+			studio_shadow_projection(camera, safe_bounds, use_all_lights)
 		} else {
 			None
 		};
 		if let Some(view_projection) = shadow_projection {
 			let push = build_surface_push(&view_projection, &model);
-			scene_data[428..432].copy_from_slice(&1_i32.to_le_bytes());
-			scene_data[432..496].copy_from_slice(&push[..64]);
+			scene_data[SCENE_LIGHTS_USE_SHADOW_OFF..SCENE_LIGHTS_USE_SHADOW_OFF + 4]
+				.copy_from_slice(&1_i32.to_le_bytes());
+			scene_data[SCENE_LIGHTS_KEY_VP_OFF..SCENE_LIGHTS_KEY_VP_OFF + 64]
+				.copy_from_slice(&push[..64]);
 		}
 		let transparent_clear = self.config.clear_color.to_array() == [0.0; 4];
 		let ground = (shadow_projection.is_some()
 			&& preview.composite_over_canvas
 			&& preview.studio.ground_shadows
 			&& transparent_clear
-			&& studio_key_direction(camera).y > 0.0
-			&& camera.position().y > geometry.bounds.min.y)
-			.then_some(geometry.bounds);
+			&& shadow_key_direction(camera, use_all_lights).y > 0.0
+			&& camera.position().y > safe_bounds.min.y)
+			.then_some(safe_bounds);
+		if ground.is_some() {
+			scene_data[SCENE_LIGHTS_GROUND_SOFT_OFF..SCENE_LIGHTS_GROUND_SOFT_OFF + 4]
+				.copy_from_slice(&preview.studio.ground_shadow_softness.to_le_bytes());
+		}
+		let selection_outline = draws.iter().any(|draw| draw.highlight_bits != 0);
 		let post = build_post_push(
 			&preview,
 			camera,
-			glb_blend || multisampled,
-			transparent_clear,
 			ground,
+			PostPushFlags {
+				premultiplied: glb_blend || refractive || multisampled,
+				transparent_clear,
+				selection_outline,
+				ssr_enabled,
+				dof_enabled,
+			},
 		)?;
+		// Pack camera view-projection for SSR ray projection.
+		for (out, value) in scene_data[SCENE_LIGHTS_VP_OFF..SCENE_LIGHTS_VP_OFF + 64]
+			.as_chunks_mut::<4>()
+			.0
+			.iter_mut()
+			.zip(mvp.m.iter().flatten())
+		{
+			*out = value.to_le_bytes();
+		}
+		if let Some(config) = preview.post {
+			scene_data[SCENE_LIGHTS_TONEMAP_STRENGTH_OFF..SCENE_LIGHTS_TONEMAP_STRENGTH_OFF + 4]
+				.copy_from_slice(&config.tone_mapping_strength.to_le_bytes());
+			scene_data[SCENE_LIGHTS_AO_SOFT_OFF..SCENE_LIGHTS_AO_SOFT_OFF + 4]
+				.copy_from_slice(&config.ambient_occlusion_softness.to_le_bytes());
+			scene_data[SCENE_LIGHTS_BLOOM_STRENGTH_OFF..SCENE_LIGHTS_BLOOM_STRENGTH_OFF + 4]
+				.copy_from_slice(&config.bloom.to_le_bytes());
+			scene_data[SCENE_LIGHTS_BLOOM_THRESHOLD_OFF..SCENE_LIGHTS_BLOOM_THRESHOLD_OFF + 4]
+				.copy_from_slice(&config.bloom_threshold.to_le_bytes());
+			scene_data[SCENE_LIGHTS_INDIRECT_STRENGTH_OFF..SCENE_LIGHTS_INDIRECT_STRENGTH_OFF + 4]
+				.copy_from_slice(&config.indirect_strength.to_le_bytes());
+			scene_data[SCENE_LIGHTS_INDIRECT_RADIUS_OFF..SCENE_LIGHTS_INDIRECT_RADIUS_OFF + 4]
+				.copy_from_slice(&config.indirect_radius.to_le_bytes());
+			let ssr_strength = if ssr_enabled {
+				config.ssr_strength
+			} else {
+				0.0
+			};
+			scene_data[SCENE_LIGHTS_SSR_STRENGTH_OFF..SCENE_LIGHTS_SSR_STRENGTH_OFF + 4]
+				.copy_from_slice(&ssr_strength.to_le_bytes());
+			let ssr_max_dist = (scene_radius * 3.5).max(2.0);
+			for (index, value) in [config.ssr_max_roughness, ssr_max_dist, 1.0_f32, 0.0_f32]
+				.into_iter()
+				.enumerate()
+			{
+				let off = SCENE_LIGHTS_SSR_PARAMS_OFF + index * 4;
+				scene_data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+			}
+			let dof_focus = match config.dof_focus_mode {
+				DepthOfFieldFocusMode::Aim => camera.aim_distance().max(camera.near().max(1.0e-3)),
+				DepthOfFieldFocusMode::Manual => config.dof_focus_distance.max(1.0e-3),
+			};
+			let focal_m = camera.focal_length_mm() * 1.0e-3;
+			let sensor_h_m = camera.sensor_height_mm() * 1.0e-3;
+			let denom = config.dof_f_stop * (dof_focus - focal_m).max(focal_m * 0.5) * sensor_h_m;
+			let coc_ndc_h = (focal_m * focal_m) / denom.max(1.0e-9);
+			let coc_scale_px = if dof_enabled {
+				0.5 * self.config.height as f32 * coc_ndc_h
+			} else {
+				0.0
+			};
+			for (index, value) in [
+				dof_focus,
+				coc_scale_px,
+				config.dof_max_blur_px,
+				config.dof_aperture_blades as f32,
+			]
+			.into_iter()
+			.enumerate()
+			{
+				let off = SCENE_LIGHTS_DOF_PARAMS_OFF + index * 4;
+				scene_data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+			}
+		}
+
+		// ── Tier 3 World-Space GI probe volume (cached by scene/lighting fingerprint) ──
+		let gi_atlas = if world_gi_enabled && !gi_packets.is_empty() {
+			let dir_count = i32::from_le_bytes(
+				scene_data[SCENE_LIGHTS_DIR_COUNT_OFF..SCENE_LIGHTS_DIR_COUNT_OFF + 4]
+					.try_into()
+					.unwrap(),
+			)
+			.clamp(0, 8) as usize;
+			let mut dir_lights = Vec::with_capacity(dir_count);
+			for i in 0..dir_count {
+				let off = i * 32;
+				let raw_dir = [
+					f32::from_le_bytes(scene_data[off..off + 4].try_into().unwrap()),
+					f32::from_le_bytes(scene_data[off + 4..off + 8].try_into().unwrap()),
+					f32::from_le_bytes(scene_data[off + 8..off + 12].try_into().unwrap()),
+				];
+				let intensity = f32::from_le_bytes(scene_data[off + 12..off + 16].try_into().unwrap());
+				let color = [
+					f32::from_le_bytes(scene_data[off + 16..off + 20].try_into().unwrap()),
+					f32::from_le_bytes(scene_data[off + 20..off + 24].try_into().unwrap()),
+					f32::from_le_bytes(scene_data[off + 24..off + 28].try_into().unwrap()),
+				];
+				let len =
+					(raw_dir[0] * raw_dir[0] + raw_dir[1] * raw_dir[1] + raw_dir[2] * raw_dir[2]).sqrt();
+				if len > 1e-5 && intensity > 0.0 {
+					dir_lights.push(super::gi::GiDirectionalLight {
+						direction: [raw_dir[0] / len, raw_dir[1] / len, raw_dir[2] / len],
+						color,
+						intensity,
+					});
+				}
+			}
+			let use_ibl = i32::from_le_bytes(
+				scene_data[SCENE_LIGHTS_USE_IBL_OFF..SCENE_LIGHTS_USE_IBL_OFF + 4]
+					.try_into()
+					.unwrap(),
+			) != 0;
+			let ambient_scale = f32::from_le_bytes(
+				scene_data[SCENE_LIGHTS_AMBIENT_SCALE_OFF..SCENE_LIGHTS_AMBIENT_SCALE_OFF + 4]
+					.try_into()
+					.unwrap(),
+			);
+			let (sky_color, ground_color, gi_ambient) = if glb.is_some() {
+				// Custom EXR IBL stays in the shader; procedural dome is baked into probes.
+				(
+					[0.76, 0.87, 1.0],
+					[0.30, 0.23, 0.18],
+					if use_ibl { 0.0 } else { ambient_scale.max(0.0) },
+				)
+			} else {
+				let amb_c = [
+					f32::from_le_bytes(
+						scene_data[SCENE_LIGHTS_AMBIENT_COLOR_OFF..SCENE_LIGHTS_AMBIENT_COLOR_OFF + 4]
+							.try_into()
+							.unwrap(),
+					),
+					f32::from_le_bytes(
+						scene_data[SCENE_LIGHTS_AMBIENT_COLOR_OFF + 4..SCENE_LIGHTS_AMBIENT_COLOR_OFF + 8]
+							.try_into()
+							.unwrap(),
+					),
+					f32::from_le_bytes(
+						scene_data[SCENE_LIGHTS_AMBIENT_COLOR_OFF + 8..SCENE_LIGHTS_AMBIENT_COLOR_OFF + 12]
+							.try_into()
+							.unwrap(),
+					),
+				];
+				(amb_c, amb_c, ambient_scale.max(0.0))
+			};
+
+			// Compute 64-bit FNV-1a fingerprint so static camera orbits skip re-baking.
+			let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+			let mut mix_u64 = |v: u64| {
+				fp ^= v;
+				fp = fp.wrapping_mul(0x0100_0000_01b3);
+			};
+			mix_u64(geometry.vertices.len() as u64);
+			mix_u64(geometry.triangles.len() as u64);
+			for v in [
+				safe_bounds.min.x,
+				safe_bounds.min.y,
+				safe_bounds.min.z,
+				safe_bounds.max.x,
+				safe_bounds.max.y,
+				safe_bounds.max.z,
+			] {
+				mix_u64(v.to_bits() as u64);
+			}
+			for pkt in &gi_packets {
+				mix_u64(pkt.index_start as u64);
+				mix_u64(pkt.index_count as u64);
+				for v in pkt.albedo.into_iter().chain(pkt.emission) {
+					mix_u64(v.to_bits() as u64);
+				}
+			}
+			// Quantize directional light directions (~5 deg) so smooth studio orbit
+			// avoids re-baking every pixel while material/light edits apply live.
+			mix_u64(dir_lights.len() as u64);
+			for dl in &dir_lights {
+				for c in dl.direction {
+					mix_u64(((c * 12.0).round() as i32) as u64);
+				}
+				for c in dl.color {
+					mix_u64(c.to_bits() as u64);
+				}
+				mix_u64(dl.intensity.to_bits() as u64);
+			}
+			mix_u64(gi_ambient.to_bits() as u64);
+			for c in sky_color.into_iter().chain(ground_color) {
+				mix_u64(c.to_bits() as u64);
+			}
+
+			let cached = self
+				.state
+				.borrow()
+				.gi_cache
+				.as_ref()
+				.filter(|entry| entry.fingerprint == fp)
+				.map(|entry| (entry.volume.clone(), entry.atlas.clone()));
+
+			let baked = match cached {
+				Some(hit) => Some(hit),
+				None => {
+					let mut tris = Vec::new();
+					let vbytes = &geometry.vertices;
+					let ibytes = &geometry.triangles;
+					let read_pos = |v_idx: usize| -> Option<[f32; 3]> {
+						let base = v_idx.checked_mul(VERTEX_STRIDE)?;
+						let slice = vbytes.get(base..base + 12)?;
+						Some([
+							f32::from_le_bytes(slice[0..4].try_into().unwrap()),
+							f32::from_le_bytes(slice[4..8].try_into().unwrap()),
+							f32::from_le_bytes(slice[8..12].try_into().unwrap()),
+						])
+					};
+					for pkt in &gi_packets {
+						let tri_count = (pkt.index_count / 3) as usize;
+						for t in 0..tri_count {
+							let base = (pkt.index_start as usize + t * 3) * 4;
+							let Some(slice) = ibytes.get(base..base + 12) else {
+								break;
+							};
+							let i0 = u32::from_le_bytes(slice[0..4].try_into().unwrap()) as usize;
+							let i1 = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as usize;
+							let i2 = u32::from_le_bytes(slice[8..12].try_into().unwrap()) as usize;
+							if let (Some(p0), Some(p1), Some(p2)) = (read_pos(i0), read_pos(i1), read_pos(i2))
+								&& let Some(tri) = super::gi::GiTriangle::new(p0, p1, p2, pkt.albedo, pkt.emission)
+							{
+								tris.push(tri);
+							}
+						}
+					}
+					let settings = super::gi::GiBakeSettings {
+						directional: dir_lights,
+						sky_color,
+						ground_color,
+						ambient_scale: gi_ambient,
+						bounces: 2,
+					};
+					if let Some(volume) = super::gi::bake_probe_volume(tris, safe_bounds, &settings) {
+						let handle = self.runtime.handle();
+						let bytes = volume.as_bytes();
+						let storage = handle.create_storage(&bytes)?;
+						let atlas = handle.upload_native_rgba32f_image(
+							&storage,
+							volume.atlas_width(),
+							volume.atlas_height(),
+						)?;
+						self.state.borrow_mut().gi_cache = Some(CachedWorldGi {
+							fingerprint: fp,
+							volume: volume.clone(),
+							atlas: atlas.clone(),
+						});
+						Some((volume, atlas))
+					} else {
+						None
+					}
+				}
+			};
+			if let Some((volume, atlas)) = baked {
+				let gi_strength = preview.post.map_or(1.0, |c| c.world_gi_strength);
+				for (i, val) in [
+					volume.grid_min[0],
+					volume.grid_min[1],
+					volume.grid_min[2],
+					gi_strength,
+				]
+				.into_iter()
+				.enumerate()
+				{
+					let off = SCENE_LIGHTS_GI_GRID_MIN_OFF + i * 4;
+					scene_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
+				}
+				for (i, val) in [
+					volume.inv_cell_size[0],
+					volume.inv_cell_size[1],
+					volume.inv_cell_size[2],
+					volume.mean_cell_size(),
+				]
+				.into_iter()
+				.enumerate()
+				{
+					let off = SCENE_LIGHTS_GI_GRID_INV_CELL_OFF + i * 4;
+					scene_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
+				}
+				for (i, val) in [
+					volume.dims[0] as i32,
+					volume.dims[1] as i32,
+					volume.dims[2] as i32,
+					1_i32,
+				]
+				.into_iter()
+				.enumerate()
+				{
+					let off = SCENE_LIGHTS_GI_GRID_DIMS_OFF + i * 4;
+					scene_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
+				}
+				Some(atlas)
+			} else {
+				None
+			}
+		} else {
+			None
+		};
 		let (slot_idx, generation) = self.acquire_free_slot()?;
 		if !empty
 			&& let Err(e) =
@@ -1875,12 +2943,17 @@ impl<'runtime> Renderer<'runtime> {
 				wireframe,
 				grid,
 				post,
-				multisampled,
+				msaa_samples,
+				peel_transparency: refractive
+					|| (glb_blend && glb.is_some_and(|(_, mode)| mode == GlbDisplayMode::Rendered)),
 				shadow_enabled: shadow_projection.is_some(),
+				ssr_enabled,
+				dof_enabled,
 				environment: preview
 					.studio
 					.environment
 					.filter(|_| glb.is_some_and(|(_, mode)| mode == GlbDisplayMode::Rendered)),
+				gi_atlas,
 			},
 		});
 		Ok(())
@@ -1930,23 +3003,44 @@ impl<'runtime> Renderer<'runtime> {
 				wireframe,
 				grid,
 				post,
-				multisampled,
+				msaa_samples,
+				peel_transparency,
 				shadow_enabled,
+				ssr_enabled,
+				dof_enabled,
 				environment,
+				gi_atlas,
 			} => {
 				let handle = self.runtime.handle();
 				let mut sampled_images = SmallVec::new();
 				let submitted = (|| {
 					let mut state = self.state.borrow_mut();
-					let msaa = state.scene_multisample.as_ref().filter(|_| multisampled);
+					if peel_transparency && state.scene_transparency.is_none() {
+						let layouts = state
+							._surface_layouts
+							.as_ref()
+							.expect("surface descriptor layouts");
+						state.scene_transparency =
+							Some(handle.create_scene_transparency(layouts, self.config.target_slot_count)?);
+					}
+					let msaa = match (state.scene_multisample.as_ref(), msaa_samples) {
+						(Some(multisample), Some(samples)) => Some((
+							samples,
+							multisample.depth_resolve,
+							multisample.pipelines_for(&handle, samples)?,
+						)),
+						_ => None,
+					};
 					let surface = msaa
-						.map(|pipelines| &pipelines.opaque)
+						.as_ref()
+						.map(|(_, _, pipelines)| &pipelines[2])
 						.or(state.surface_pipeline.as_ref())
 						.ok_or_else(|| Error::failed_precondition("surface pipeline unavailable"))?;
 					let pl = surface.layout();
 					let p = if wireframe {
 						msaa
-							.map(|pipelines| &pipelines.wire)
+							.as_ref()
+							.map(|(_, _, pipelines)| &pipelines[0])
 							.or(state.surface_wire_pipeline.as_ref())
 							.ok_or_else(|| Error::failed_precondition("wireframe pipeline unavailable"))?
 							.raw()
@@ -1954,11 +3048,14 @@ impl<'runtime> Renderer<'runtime> {
 						surface.raw()
 					};
 					let blend_p = msaa
-						.map(|pipelines| &pipelines.blend)
+						.as_ref()
+						.map(|(_, _, pipelines)| &pipelines[1])
 						.or(state.surface_blend_pipeline.as_ref())
 						.ok_or_else(|| Error::failed_precondition("surface blend pipeline unavailable"))?
 						.raw();
-					let multisample = msaa.map(|msaa| (msaa.samples, msaa.depth_resolve));
+					let multisample = msaa
+						.as_ref()
+						.map(|(samples, depth_resolve, _)| (*samples, *depth_resolve));
 					// Write scene UBO and build per-draw SceneDrawCmds.
 					let slot_ref = &mut state.slots[building.slot];
 					let gfx = slot_ref
@@ -1967,9 +3064,49 @@ impl<'runtime> Renderer<'runtime> {
 						.ok_or_else(|| Error::failed_precondition("surface graphics slot missing"))?;
 					gfx.scene_uniform.write_and_flush(scene_data.as_ref())?;
 					let scene_raw = gfx.scene_uniform.raw();
+					let refraction_view = draws
+						.iter()
+						.any(|draw| draw.refracts)
+						.then(|| gfx.target.ensure_refraction_image())
+						.transpose()?;
+					let refraction_depth = draws
+						.iter()
+						.any(|draw| draw.uses_volume_depth)
+						.then(|| gfx.target.ensure_refraction_depth())
+						.transpose()?;
 					let shadow_view = shadow_enabled
 						.then(|| gfx.target.ensure_shadow_map())
 						.transpose()?;
+					let gbuffer_views = ssr_enabled
+						.then(|| gfx.target.ensure_gbuffer())
+						.transpose()?;
+					let dof_depth_view = (dof_enabled && draws.iter().any(|draw| draw.is_blend))
+						.then(|| gfx.target.ensure_dof_depth())
+						.transpose()?;
+					{
+						let hdr_sample_view = gfx.target.hdr_sample_view;
+						let depth_view = gfx.target.depth_view;
+						let selection_view = gfx.target.selection.view;
+						let gb_views = gbuffer_views.unwrap_or([selection_view, selection_view]);
+						let trans_depth_view = dof_depth_view.unwrap_or(depth_view);
+						let post_set = state
+							.post_descriptors
+							.as_ref()
+							.ok_or_else(|| Error::failed_precondition("post descriptor arena unavailable"))?
+							.write_scene_post_images(
+								building.slot,
+								hdr_sample_view,
+								depth_view,
+								selection_view,
+								gb_views,
+								trans_depth_view,
+							)?;
+						state.slots[building.slot]
+							.graphics
+							.as_mut()
+							.expect("graphics slot populated")
+							.post_set = post_set;
+					}
 					// Resolve the white-texture view for sampler fallback.
 					let white_view = state
 						.white_texture
@@ -1992,8 +3129,14 @@ impl<'runtime> Renderer<'runtime> {
 								.as_ref()
 								.map_or(white_view, |image| image.view()),
 							shadow_view.unwrap_or(white_view),
+							[
+								refraction_view.unwrap_or(white_view),
+								refraction_depth.unwrap_or(white_view),
+							],
+							gi_atlas.as_ref().map_or(white_view, |image| image.view()),
 						)?;
 					sampled_images.extend(environment);
+					sampled_images.extend(gi_atlas);
 					// Per-draw: write material UBO + descriptor set.
 					let mut draw_cmds: Vec<SceneDrawCmd> = Vec::with_capacity(draws.len());
 					for draw in &draws {
@@ -2048,22 +3191,13 @@ impl<'runtime> Renderer<'runtime> {
 						draw_cmds.push(SceneDrawCmd {
 							index_start: draw.index_start,
 							index_count: draw.index_count,
-							push_data: draw.push_data.to_vec(),
+							push_data: draw.push_data,
 							material_set: mat_set,
 							is_blend: draw.is_blend,
+							refracts: draw.refracts,
+							split_transmission_faces: draw.split_transmission_faces,
 						});
 					}
-					// Depth-sort blend draws back-to-front by index_start (proxy for
-					// submission order; a full depth sort requires world-space centroids
-					// which are not available here without transform data).
-					// Opaque draws come first in the slice; blend draws follow in reverse
-					// index order (back = higher index_start).
-					draw_cmds.sort_by(|a, b| match (a.is_blend, b.is_blend) {
-						(false, true) => std::cmp::Ordering::Less,
-						(true, false) => std::cmp::Ordering::Greater,
-						(true, true) => b.index_start.cmp(&a.index_start),
-						(false, false) => std::cmp::Ordering::Equal,
-					});
 					let grid_draw = match grid {
 						Some(push_data) => {
 							let p = state
@@ -2083,11 +3217,14 @@ impl<'runtime> Renderer<'runtime> {
 						.scene_post_pipeline
 						.as_ref()
 						.ok_or_else(|| Error::failed_precondition("scene-post pipeline unavailable"))?;
+					let (post_pipeline, post_layout) = (post_pipeline.raw(), post_pipeline.layout());
 					let shadow = shadow_enabled
 						.then(|| {
-							// Packed scene draws share an identity model matrix.
+							// The shadow vertex shader only uses the projection matrix.
 							let mut push_data = draws[0].push_data;
-							push_data[..64].copy_from_slice(&scene_data[432..496]);
+							push_data[..64].copy_from_slice(
+								&scene_data[SCENE_LIGHTS_KEY_VP_OFF..SCENE_LIGHTS_KEY_VP_OFF + 64],
+							);
 							let pipeline = state
 								.scene_shadow_pipeline
 								.as_ref()
@@ -2098,26 +3235,82 @@ impl<'runtime> Renderer<'runtime> {
 							})
 						})
 						.transpose()?;
+					let selection_mask_draws: Vec<SceneSelectionMaskDraw> = draws
+						.iter()
+						.filter(|draw| draw.highlight_bits != 0)
+						.map(|draw| {
+							let mut push_data = draw.push_data;
+							push_data[112..116].copy_from_slice(&draw.highlight_bits.to_le_bytes());
+							SceneSelectionMaskDraw {
+								index_start: draw.index_start,
+								index_count: draw.index_count,
+								push_data,
+							}
+						})
+						.collect();
+					let selection_mask = (!selection_mask_draws.is_empty())
+						.then(|| {
+							let pipeline = if wireframe {
+								state.selection_mask_wire_pipeline.as_ref()
+							} else {
+								state.selection_mask_pipeline.as_ref()
+							}
+							.ok_or_else(|| Error::failed_precondition("selection-mask pipeline unavailable"))?;
+							Ok::<_, Error>((pipeline.raw(), selection_mask_draws.as_slice()))
+						})
+						.transpose()?;
+					let gbuffer_pipeline = ssr_enabled
+						.then(|| {
+							state
+								.scene_gbuffer_pipeline
+								.as_ref()
+								.map(GraphicsPipeline::raw)
+								.ok_or_else(|| Error::failed_precondition("scene-gbuffer pipeline unavailable"))
+						})
+						.transpose()?;
+					let dof_depth_pipeline = dof_depth_view
+						.map(|_| {
+							state
+								.scene_shadow_pipeline
+								.as_ref()
+								.map(GraphicsPipeline::raw)
+								.ok_or_else(|| Error::failed_precondition("scene shadow pipeline unavailable"))
+						})
+						.transpose()?;
+					let RendererState {
+						scene_transparency,
+						slots,
+						..
+					} = &mut *state;
 					let post_draw = ScenePostDraw {
 						shadow,
+						selection_mask,
+						gbuffer_pipeline,
+						dof_depth_pipeline,
+						transparency: scene_transparency
+							.as_ref()
+							.filter(|_| peel_transparency)
+							.map(|passes| (passes, building.slot)),
+						refraction: refraction_view.is_some(),
+						refraction_depth: refraction_depth.is_some(),
 						multisample,
-						pipeline: post_pipeline.raw(),
-						pipeline_layout: post_pipeline.layout(),
-						descriptor_set: state.slots[building.slot]
+						pipeline: post_pipeline,
+						pipeline_layout: post_layout,
+						descriptor_set: slots[building.slot]
 							.graphics
 							.as_ref()
 							.expect("graphics slot populated")
 							.post_set,
 						push_data: post.to_vec(),
 					};
-					let slot_mut = &mut state.slots[building.slot];
+					let slot_mut = &mut slots[building.slot];
 					let gfx_mut = slot_mut.graphics.as_mut().expect("graphics slot populated");
 					handle.record_and_submit_scene_frame(
 						&mut gfx_mut.target,
 						&gfx_mut.vertex_buf,
 						&gfx_mut.index_buf,
 						self.config.clear_color.to_array(),
-						vk::ShaderStageFlagBits::VERTEX_BIT,
+						vk::ShaderStageFlagBits::VERTEX_BIT | vk::ShaderStageFlagBits::FRAGMENT_BIT,
 						p,
 						blend_p,
 						pl,

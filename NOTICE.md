@@ -8,6 +8,13 @@ VP9 ABI definitions are retained privately from Ash commit
 `33d758c81475c4852166d30655c85834e11b0731`; the MIT text is retained below.
 No second Vulkan loader is included.
 
+The Rust Dear ImGui port uses v1.93.1-docking at commit
+`144727fad6ded3055d388dadc4072c9c25ee1891`. Its initial input and Vulkan
+adapter translations used v1.92.8-docking at commit
+`b61e56346a92cfcaf1f43a545ca37b0b32239654`. The translated Dear ImGui and
+stb_textedit code retains both copyright notices and their common MIT text.
+[License](src/rs/port/imgui/LICENSE.txt)
+
 The Rust build resolves these direct dependencies through Cargo:
 
 | Component | OA use | License |
@@ -20,6 +27,7 @@ The Rust build resolves these direct dependencies through Cargo:
 | smallvec | compact retained collections | MIT OR Apache-2.0 |
 | serde_json | metadata and evidence serialization | MIT OR Apache-2.0 |
 | unicode-normalization / unicode-general-category | text processing | MIT OR Apache-2.0 |
+| ab_glyph_rasterizer | dynamic ImGui glyph coverage | Apache-2.0 |
 | CPAL / rtrb | audio sessions and ring buffers | Apache-2.0 / MIT |
 | Symphonia | audio codecs | MPL-2.0 |
 | image / webp | image codecs | MIT OR Apache-2.0 / MIT |

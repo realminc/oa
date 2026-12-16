@@ -31,17 +31,28 @@ mod clip;
 mod curve;
 mod joint;
 mod keyframe;
+mod playback;
 mod pose;
+mod skeleton;
+mod skin;
+mod track;
 
 pub use clip::{AnimClip, AnimWrapMode};
 pub use curve::AnimCurve;
 pub use joint::{Joint, JointDegreesOfFreedom, JointRotationLimits};
 pub use keyframe::{AnimCurveValue, AnimInterpolation, Keyframe};
+pub use playback::{PlaybackLoopMode, PlaybackState};
 pub use pose::SkelPose;
+pub use skeleton::{BoneEdge, Skeleton, SkeletonJoint};
+pub use skin::{SkinBinding, SkinInfluence, skin_vertices};
+pub use track::{
+	AnimationClip, AnimationClipData, ClipEvalCursor, DenseSkeletalClip, TrackSamples, TransformTrack,
+};
 
 use crate::{
 	Error, Result,
 	core::{Duration, Transform},
+	vlm,
 };
 
 fn checked_sample_count(frame_count: u32, joint_count: u32) -> Option<usize> {
@@ -155,16 +166,13 @@ fn interpolate_curve_cubic<T: AnimCurveValue>(
 	weight: f32,
 	segment_seconds: f32,
 ) -> Result<T> {
-	let squared = weight * weight;
-	let cubed = squared * weight;
-	let value_a_weight = 2.0 * cubed - 3.0 * squared + 1.0;
-	let tangent_a_weight = cubed - 2.0 * squared + weight;
-	let value_b_weight = -2.0 * cubed + 3.0 * squared;
-	let tangent_b_weight = cubed - squared;
-	let value = a.value * value_a_weight
-		+ a.out_tangent * (segment_seconds * tangent_a_weight)
-		+ b.value * value_b_weight
-		+ b.in_tangent * (segment_seconds * tangent_b_weight);
+	let value = vlm::hermite(
+		a.value,
+		a.out_tangent * segment_seconds,
+		b.value,
+		b.in_tangent * segment_seconds,
+		weight,
+	);
 	if !value.curve_is_valid() {
 		return Err(Error::out_of_range(
 			"AnimCurve cubic interpolation produced a non-finite or zero quaternion value",

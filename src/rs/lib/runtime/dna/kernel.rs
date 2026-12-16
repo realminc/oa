@@ -647,5 +647,5 @@ fn reflect_workgroup_memory_size(words: &[u32]) -> Result<u32> {
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/workgroup_memory_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/workgroup_memory_unit.rs"]
 mod workgroup_memory_tests;

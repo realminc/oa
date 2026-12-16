@@ -199,7 +199,7 @@ pub(in crate::runtime::device) fn normalize_yuv420(
 }
 
 #[cfg(test)]
-#[path = "../../../../../../../../test/rs/runtime/video_readback_unit.rs"]
+#[path = "../../../../../../../../test/rs/lib/runtime/video_readback_unit.rs"]
 mod tests;
 
 #[derive(Clone, Copy)]

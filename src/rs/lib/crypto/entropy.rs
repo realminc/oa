@@ -90,5 +90,5 @@ impl<const N: usize> Drop for Entropy<N> {
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/crypto/entropy_unit.rs"]
+#[path = "../../../../test/rs/lib/crypto/entropy_unit.rs"]
 mod tests;

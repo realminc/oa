@@ -40,12 +40,15 @@ pub(crate) enum GraphicsLayoutSource {
 #[derive(Clone, Copy)]
 pub(crate) enum GraphicsVertexInput {
 	/// MeshVertex, all four attributes: position(0,f3,off0), normal(1,f3,off12),
-	/// uv(2,f2,off24), color(3,f4,off32) — stride 48.
+	/// uv(2,f2,off24), color(3,f4,off32) — packed stride 56.
 	MeshVertex,
+	/// Surface PBR vertex: MeshVertex + secondary UV uv1(4,f2,off48) — stride 56.
+	SurfaceVertex,
 	/// Vertex-color lit variant: position(0,f3,off0), normal(1,f3,off12),
-	/// color(2,f4,off32) — stride 48. The lit shader skips the uv attribute
+	/// color(2,f4,off32) — packed stride 56. The lit shader skips uv attributes
 	/// and reads vertex color at location 2.
 	MeshVertexLit,
+	ImGui,
 	/// No vertex buffers — the vertex shader derives geometry from
 	/// SV_VertexID (fullscreen triangle / instanced quads).
 	Vertexless,
@@ -60,6 +63,8 @@ pub(crate) enum GraphicsDepth {
 	WriteAndTest,
 	/// Depth test with LESS compare, no write (back-to-front transparent pass).
 	TestOnly,
+	/// Shade the fragment selected by a depth peel, leaving the layer depth intact.
+	TestEqual,
 }
 
 /// Fixed-function blend state for the single color attachment.
@@ -75,6 +80,8 @@ pub(crate) enum GraphicsBlend {
 	Modulate,
 	/// `src + dst` — contributions accumulate into the attachment.
 	Additive,
+	/// `max(src, dst)` per channel — retains highest priority mask value.
+	Max,
 }
 
 /// One graphics pipeline described declaratively.
@@ -101,8 +108,11 @@ pub(crate) struct GraphicsPipelineDesc {
 	pub(crate) depth: GraphicsDepth,
 	/// Color-attachment blend state.
 	pub(crate) blend: GraphicsBlend,
-	/// Single color attachment format.
+	/// Primary color attachment format; `UNDEFINED` for depth-only passes.
 	pub(crate) color_format: vk::Format,
+	/// Optional second color attachment format (e.g. G-buffer MRT); `UNDEFINED`
+	/// for single-color and depth-only passes.
+	pub(crate) secondary_color_format: vk::Format,
 	/// Depth attachment format; `UNDEFINED` when the pass has no depth target.
 	pub(crate) depth_format: vk::Format,
 	pub(crate) samples: vk::SampleCountFlags,
@@ -256,12 +266,21 @@ fn create_graphics_pipeline_handle(
 			.set_format(format)
 			.set_offset(offset)
 	};
+	let stride = match desc.vertex {
+		GraphicsVertexInput::ImGui => 20,
+		_ => 56,
+	};
 	let binding = vk::VertexInputBindingDescription::new()
 		.set_binding(0)
-		.set_stride(48)
+		.set_stride(stride)
 		.set_input_rate(vk::VertexInputRate::VERTEX);
 	let attributes: Vec<vk::VertexInputAttributeDescription> = match desc.vertex {
 		GraphicsVertexInput::Vertexless => Vec::new(),
+		GraphicsVertexInput::ImGui => vec![
+			attribute(0, vk::Format::R32G32_SFLOAT, 0),
+			attribute(1, vk::Format::R32G32_SFLOAT, 8),
+			attribute(2, vk::Format::R8G8B8A8_UNORM, 16),
+		],
 		// position, normal, color at location 2 — the lit shader consumes no uv.
 		GraphicsVertexInput::MeshVertexLit => vec![
 			attribute(0, vk::Format::R32G32B32_SFLOAT, 0),
@@ -274,6 +293,14 @@ fn create_graphics_pipeline_handle(
 			attribute(1, vk::Format::R32G32B32_SFLOAT, 12),
 			attribute(2, vk::Format::R32G32_SFLOAT, 24),
 			attribute(3, vk::Format::R32G32B32A32_SFLOAT, 32),
+		],
+		// position, normal, uv0, color/tangent, uv1.
+		GraphicsVertexInput::SurfaceVertex => vec![
+			attribute(0, vk::Format::R32G32B32_SFLOAT, 0),
+			attribute(1, vk::Format::R32G32B32_SFLOAT, 12),
+			attribute(2, vk::Format::R32G32_SFLOAT, 24),
+			attribute(3, vk::Format::R32G32B32A32_SFLOAT, 32),
+			attribute(4, vk::Format::R32G32_SFLOAT, 48),
 		],
 	};
 	let vertex_input = if attributes.is_empty() {
@@ -306,12 +333,18 @@ fn create_graphics_pipeline_handle(
 			.set_depth_compare_op(vk::CompareOp::LESS)
 			.set_min_depth_bounds(0.0)
 			.set_max_depth_bounds(1.0),
-		GraphicsDepth::TestOnly => vk::PipelineDepthStencilStateCreateInfo::new()
-			.set_depth_test_enable(u32::from(true))
-			.set_depth_write_enable(u32::from(false))
-			.set_depth_compare_op(vk::CompareOp::LESS)
-			.set_min_depth_bounds(0.0)
-			.set_max_depth_bounds(1.0),
+		GraphicsDepth::TestOnly | GraphicsDepth::TestEqual => {
+			vk::PipelineDepthStencilStateCreateInfo::new()
+				.set_depth_test_enable(u32::from(true))
+				.set_depth_write_enable(u32::from(false))
+				.set_depth_compare_op(if matches!(desc.depth, GraphicsDepth::TestEqual) {
+					vk::CompareOp::EQUAL
+				} else {
+					vk::CompareOp::LESS
+				})
+				.set_min_depth_bounds(0.0)
+				.set_max_depth_bounds(1.0)
+		}
 	};
 
 	let write_mask = vk::ColorComponentFlagBits::R_BIT
@@ -349,9 +382,19 @@ fn create_graphics_pipeline_handle(
 			.set_dst_alpha_blend_factor(vk::BlendFactor::ONE)
 			.set_alpha_blend_op(vk::BlendOp::ADD)
 			.set_color_write_mask(write_mask),
+		GraphicsBlend::Max => vk::PipelineColorBlendAttachmentState::new()
+			.set_blend_enable(u32::from(true))
+			.set_src_color_blend_factor(vk::BlendFactor::ONE)
+			.set_dst_color_blend_factor(vk::BlendFactor::ONE)
+			.set_color_blend_op(vk::BlendOp::MAX)
+			.set_src_alpha_blend_factor(vk::BlendFactor::ONE)
+			.set_dst_alpha_blend_factor(vk::BlendFactor::ONE)
+			.set_alpha_blend_op(vk::BlendOp::MAX)
+			.set_color_write_mask(write_mask),
 	};
-	let color_count = usize::from(desc.color_format != vk::Format::UNDEFINED);
-	let blend_attachments = [blend_attachment];
+	let color_count = usize::from(desc.color_format != vk::Format::UNDEFINED)
+		+ usize::from(desc.secondary_color_format != vk::Format::UNDEFINED);
+	let blend_attachments = [blend_attachment, blend_attachment];
 	let color_blend = vk::PipelineColorBlendStateCreateInfo::new()
 		.set_attachments(&blend_attachments[..color_count])
 		.map_err(Error::from)?;
@@ -360,7 +403,7 @@ fn create_graphics_pipeline_handle(
 	let dynamic = vk::PipelineDynamicStateCreateInfo::new()
 		.set_dynamic_states(&dynamic_states)
 		.map_err(Error::from)?;
-	let color_formats = [desc.color_format];
+	let color_formats = [desc.color_format, desc.secondary_color_format];
 	let mut rendering = vk::PipelineRenderingCreateInfo::new()
 		.set_color_attachment_formats(&color_formats[..color_count])
 		.map_err(Error::from)?

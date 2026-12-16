@@ -2371,9 +2371,9 @@ pub(in crate::runtime) fn plan_matmul_nt_problem(
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/gemm_tuner_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/gemm_tuner_unit.rs"]
 mod gemm_tuner;
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/matmul_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/matmul_unit.rs"]
 mod matmul_unit;

@@ -322,6 +322,18 @@
 					"type": "bool",
 					"visibility": "pub",
 					"doc": "Draw an alternating background on even rows."
+				},
+				{
+					"name": "label_right",
+					"type": "bool",
+					"visibility": "pub",
+					"doc": "Right-align the label against the value column."
+				},
+				{
+					"name": "separator",
+					"type": "bool",
+					"visibility": "pub",
+					"doc": "Draw a hairline separator beneath the row."
 				}
 			],
 			"variants": [],

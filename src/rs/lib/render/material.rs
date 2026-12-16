@@ -154,9 +154,10 @@ impl UnlitMaterial {
 /// metalness, perceptual roughness, and dielectric index of refraction.
 /// Direct light, flat ambient, and emission form the current renderer subset.
 /// Base/ORM/normal descriptors are connected, but their sampling variants
-/// are not enabled by the current shader build. Texture sampling, coat,
-/// sheen, subsurface, separate emission/opacity maps, and interchange
-/// adapters remain Planned.
+/// are not enabled by the current generic shader build. The Rendered viewport
+/// samples imported glTF textures. Both paths support transmission, scalar
+/// coat, anisotropy, fuzz and subsurface preview parameters. Separate generic emission and
+/// opacity maps remain Planned.
 ///
 /// **Texture channel packing (ORM convention):**
 /// - `orm_texture` R = ambient occlusion, G = roughness, B = metalness.
@@ -177,6 +178,8 @@ pub struct SurfaceMaterial {
 	/// Perceptual roughness in `[0, 1]`. Default `0.5`. Squared to α in the
 	/// shader for the GGX distribution.
 	pub roughness: f32,
+	/// EON diffuse roughness in `[0, 1]`. Zero selects Lambertian diffuse.
+	pub diffuse_roughness: f32,
 	/// Optional ORM texture (R=occlusion, G=roughness, B=metalness).
 	pub orm_texture: Option<TextureHandle>,
 
@@ -190,8 +193,25 @@ pub struct SurfaceMaterial {
 	/// Index of refraction for dielectric F0 derivation. Default `1.5`
 	/// (glass/plastic → F0 ≈ 0.04).
 	pub specular_ior: f32,
+	/// Anisotropy of the specular GGX lobe in `[0, 1]`.
+	pub specular_anisotropy: f32,
+	/// Rotation from the material tangent in radians.
+	pub specular_anisotropy_rotation: f32,
 	/// Linear RGB tint applied to the specular F0. Default `[1, 1, 1]`.
 	pub specular_tint: [f32; 3],
+
+	// ── Transmission ─────────────────────────────────────────────────────────
+	/// Mix weight of transmissive and opaque dielectric lighting in `[0, 1]`.
+	pub transmission_weight: f32,
+	/// Approximate distance through the volume in mesh units. Zero selects
+	/// thin-walled transmission. Positive thickness shades the entry boundary.
+	pub transmission_thickness: f32,
+	/// Linear RGB transmittance in `[0, 1]` at `transmission_depth`.
+	pub transmission_color: [f32; 3],
+	/// Attenuation distance in world units for bulk transmission. Native thin
+	/// walls and native volumes with zero distance use constant tint. Imported
+	/// glTF uses its authored surface tint and applies attenuation at nonzero distance.
+	pub transmission_depth: f32,
 
 	// ── Emission ──────────────────────────────────────────────────────────────
 	/// Linear RGB emissive color. Default `[0, 0, 0]`.
@@ -202,17 +222,19 @@ pub struct SurfaceMaterial {
 	pub emission_texture: Option<TextureHandle>,
 
 	// ── Clear coat ────────────────────────────────────────────────────────────
-	/// Clear coat weight in `[0, 1]`. Default `0.0`. Rendering is Planned.
+	/// Coat layer coverage in `[0, 1]`. Default `0.0`.
 	pub coat_weight: f32,
 	/// Clear coat perceptual roughness in `[0, 1]`. Default `0.03`.
 	pub coat_roughness: f32,
 	/// Clear coat IOR. Default `1.5`.
 	pub coat_ior: f32,
-	/// Optional separate tangent-space normal for the coat layer.
+	/// Linear RGB normal-incidence transmittance for a round trip through the coat.
+	pub coat_color: [f32; 3],
+	/// Optional separate tangent-space normal for the coat layer. Rendering is Planned.
 	pub coat_normal_texture: Option<TextureHandle>,
 
 	// ── Sheen (fabric/cloth) ──────────────────────────────────────────────────
-	/// Sheen weight in `[0, 1]`. Default `0.0`. Rendering is Planned.
+	/// Sheen weight in `[0, 1]`. Default `0.0`.
 	pub sheen_weight: f32,
 	/// Linear RGB sheen color. Default `[1, 1, 1]`.
 	pub sheen_color: [f32; 3],
@@ -220,7 +242,7 @@ pub struct SurfaceMaterial {
 	pub sheen_roughness: f32,
 
 	// ── Subsurface scattering ─────────────────────────────────────────────────
-	/// Subsurface weight in `[0, 1]`. Default `0.0`. Rendering is Planned.
+	/// Subsurface weight in `[0, 1]`. Default `0.0`.
 	pub subsurface_weight: f32,
 	/// Linear RGB subsurface color. Default `[1, 1, 1]`.
 	pub subsurface_color: [f32; 3],
@@ -261,17 +283,25 @@ impl Default for SurfaceMaterial {
 			base_color_texture: None,
 			metalness: 0.0,
 			roughness: 0.5,
+			diffuse_roughness: 0.0,
 			orm_texture: None,
 			normal_texture: None,
 			normal_scale: 1.0,
 			specular_ior: 1.5,
+			specular_anisotropy: 0.0,
+			specular_anisotropy_rotation: 0.0,
 			specular_tint: [1.0, 1.0, 1.0],
+			transmission_weight: 0.0,
+			transmission_thickness: 0.0,
+			transmission_color: [1.0; 3],
+			transmission_depth: 0.0,
 			emission_color: [0.0, 0.0, 0.0],
 			emission_scale: 0.0,
 			emission_texture: None,
 			coat_weight: 0.0,
 			coat_roughness: 0.03,
 			coat_ior: 1.5,
+			coat_color: [1.0; 3],
 			coat_normal_texture: None,
 			sheen_weight: 0.0,
 			sheen_color: [1.0, 1.0, 1.0],
@@ -312,10 +342,20 @@ impl SurfaceMaterial {
 			|| !finite3(self.base_color)
 			|| !in_unit(self.metalness)
 			|| !in_unit(self.roughness)
+			|| !in_unit(self.diffuse_roughness)
 			|| !self.normal_scale.is_finite()
 			|| !self.specular_ior.is_finite()
 			|| self.specular_ior <= 0.0
+			|| !in_unit(self.specular_anisotropy)
+			|| !self.specular_anisotropy_rotation.is_finite()
 			|| !finite3(self.specular_tint)
+			|| !in_unit(self.transmission_weight)
+			|| (self.transmission_weight > 0.0 && self.specular_ior < 1.0)
+			|| !self.transmission_thickness.is_finite()
+			|| self.transmission_thickness < 0.0
+			|| !self.transmission_color.into_iter().all(in_unit)
+			|| !self.transmission_depth.is_finite()
+			|| self.transmission_depth < 0.0
 			|| !finite3(self.emission_color)
 			|| !self.emission_scale.is_finite()
 			|| self.emission_scale < 0.0
@@ -323,6 +363,7 @@ impl SurfaceMaterial {
 			|| !in_unit(self.coat_roughness)
 			|| !self.coat_ior.is_finite()
 			|| self.coat_ior <= 0.0
+			|| !self.coat_color.into_iter().all(in_unit)
 			|| !in_unit(self.sheen_weight)
 			|| !finite3(self.sheen_color)
 			|| !in_unit(self.sheen_roughness)
@@ -352,6 +393,8 @@ impl SurfaceMaterial {
 /// - [`Material::FlatColor`] — `flat_color` shader, UI and debug.
 /// - [`Material::Unlit`] — `unlit` shader, image/video display.
 /// - [`Material::Surface`] — `surface` shader, metallic/roughness PBR.
+// Keep the public by-value variants and avoid a heap allocation for Surface materials.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Material {
 	FlatColor(FlatColorMaterial),

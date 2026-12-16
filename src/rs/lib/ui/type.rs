@@ -876,6 +876,8 @@ impl Default for UiPropertyRowConfig {
 			gap: 4.0,
 			padding_x: 4.0,
 			alternate: false,
+			label_right: false,
+			separator: false,
 		}
 	}
 }
@@ -891,6 +893,33 @@ pub struct UiPropertyRegion {
 	pub label: PixelRect,
 	/// Value sub-rectangle.
 	pub value: PixelRect,
+}
+
+/// Affix button kind carved off a property-row field's trailing edge —
+/// DCC-style `[-]`/`[+]` steppers, `[…]` file browse, `[R]` reset.
+#[cfg(feature = "viewer")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UiAffixButton {
+	/// `[-]` — step the value down.
+	Minus,
+	/// `[+]` — step the value up.
+	Plus,
+	/// `[…]` — open the OS file dialog.
+	Browse,
+	/// `[R]` — reset the value to its default.
+	Reset,
+}
+
+/// Which affix buttons activated during [`crate::ui::Ui::affixes`].
+#[cfg(feature = "viewer")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UiAffixAction {
+	pub minus: bool,
+	pub plus: bool,
+	pub browse: bool,
+	pub reset: bool,
 }
 
 // ── UiPopupConfig ────────────────────────────────────────────────────────────
@@ -1062,6 +1091,22 @@ pub enum UiChevronDirection {
 	#[default]
 	Previous,
 	Next,
+}
+
+/// OS cursor shape requested by the widget under the pointer this frame.
+///
+/// Interactive widgets record the appropriate shape while hovered or
+/// dragging; the window layer applies it after `end_frame`. `Default`
+/// restores the platform arrow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiCursor {
+	/// Platform arrow.
+	#[default]
+	Default,
+	/// East-west resize (vertical split handle, left/right panes).
+	ResizeHorizontal,
+	/// North-south resize (horizontal split handle, top/bottom panes).
+	ResizeVertical,
 }
 
 // ── UiAccessibility ──────────────────────────────────────────────────────────

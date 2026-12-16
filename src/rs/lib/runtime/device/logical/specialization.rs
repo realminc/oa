@@ -765,5 +765,5 @@ pub(in crate::runtime) fn block_signature(
 
 #[cfg(feature = "full")]
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/jit_policy_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/jit_policy_unit.rs"]
 mod tests;

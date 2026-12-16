@@ -443,6 +443,8 @@ pub struct InputState {
 	pub r_button: bool,
 	/// True on the exact frame the left button transitioned down.
 	pub l_pressed: bool,
+	/// True on the exact frame the right button transitioned down.
+	pub r_pressed: bool,
 	/// True on the exact frame the left button transitioned up.
 	pub l_released: bool,
 	pub l_click_count: i32,
@@ -468,6 +470,7 @@ impl InputState {
 		m_button: false,
 		r_button: false,
 		l_pressed: false,
+		r_pressed: false,
 		l_released: false,
 		l_click_count: 0,
 		scroll_x: 0.0,

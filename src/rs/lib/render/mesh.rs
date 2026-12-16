@@ -11,7 +11,7 @@
 
 use crate::{
 	Error, Result,
-	vlm::{Mat4, Vec3},
+	vlm::{Mat4, Ray, Vec3},
 };
 
 use super::scene::{MeshData, MeshVertex};
@@ -62,6 +62,43 @@ impl Aabb {
 			&& point.y <= self.max.y
 			&& point.z >= self.min.z
 			&& point.z <= self.max.z
+	}
+
+	/// Expand this box corner-wise to include `other`.
+	pub fn expand(&mut self, other: Self) {
+		self.min = self.min.min(other.min);
+		self.max = self.max.max(other.max);
+	}
+
+	/// Return the tight axis-aligned box enclosing `self` under `matrix`.
+	///
+	/// All eight corners are transformed. The result is conservative:
+	/// rotations and shears widen the box.
+	pub fn transformed(self, matrix: Mat4) -> Self {
+		let first = matrix.transform_point(self.min);
+		let mut result = Self {
+			min: first,
+			max: first,
+		};
+		for x in [self.min.x, self.max.x] {
+			for y in [self.min.y, self.max.y] {
+				for z in [self.min.z, self.max.z] {
+					let point = matrix.transform_point(Vec3 { x, y, z });
+					result.expand(Self {
+						min: point,
+						max: point,
+					});
+				}
+			}
+		}
+		result
+	}
+
+	/// Return the distance along `ray` to the nearest box surface, or `None`
+	/// for a miss. When the origin is inside the box the exit distance is
+	/// returned. Delegates to [`Ray::try_intersect_aabb`].
+	pub fn try_intersect_ray(self, ray: Ray) -> Option<f32> {
+		ray.try_intersect_aabb(self.min, self.max)
 	}
 }
 

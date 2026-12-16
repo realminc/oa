@@ -1777,7 +1777,7 @@ fn validate_split_recording_access(dispatches: &[ComputeDispatch<'_>]) -> Result
 }
 
 #[cfg(test)]
-#[path = "../../../../test/rs/runtime/session_readiness_unit.rs"]
+#[path = "../../../../test/rs/lib/runtime/session_readiness_unit.rs"]
 mod split_readiness_tests;
 
 fn fuse_compute_graph(

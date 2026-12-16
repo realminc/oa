@@ -33,6 +33,41 @@ impl<'window> Presenter<'window> {
 		})
 	}
 
+	/// Create a presentation session owning a secondary SDL3 window.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn new_owned(runtime: &Runtime, window: SdlWindow) -> Result<Presenter<'static>> {
+		Ok(Presenter {
+			swapchain: None,
+			surface: Some(runtime.new_owned_presentation_surface(window)?),
+			pending_drawable_extent: None,
+		})
+	}
+
+	/// Borrow the owned window when constructed via [`Presenter::new_owned`].
+	#[cfg(feature = "viewer")]
+	pub(crate) fn owned_window(&self) -> Option<&SdlWindow> {
+		self.surface.as_ref().and_then(|s| s.owned_window())
+	}
+
+	/// Allocate the negotiated swapchain for an owned window.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn init_owned_swapchain(&mut self) -> Result<bool> {
+		let extent = self
+			.owned_window()
+			.ok_or_else(|| crate::Error::failed_precondition("Presenter does not own its window"))?
+			.drawable_extent();
+		self.close_swapchain()?;
+		let extent = self.pending_drawable_extent.take().unwrap_or(extent);
+		self.swapchain = self.surface().create_swapchain(extent)?;
+		Ok(self.swapchain.is_some())
+	}
+
+	/// Retire and recreate the swapchain for an owned window.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn recreate_owned_swapchain(&mut self) -> Result<bool> {
+		self.init_owned_swapchain()
+	}
+
 	/// Whether the active swapchain negotiated premultiplied client-frame alpha.
 	pub fn has_transparent_composition(&self) -> bool {
 		self

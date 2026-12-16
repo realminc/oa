@@ -23,7 +23,6 @@ pub mod transform;
 #[path = "core/type.gen.rs"]
 mod types;
 pub mod validation;
-pub mod vlm;
 
 pub use callback::{Callback, CallbackSet, IteratorContext};
 pub use cli::Cli;

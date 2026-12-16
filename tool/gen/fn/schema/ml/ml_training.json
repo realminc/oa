@@ -243,7 +243,8 @@
 			"operations": [
 				"vq_assign",
 				"vq_lookup",
-				"vq_ema_update"
+				"vq_ema_update",
+				"vq_ema_update_inplace"
 			],
 			"classification": "mechanical_adaptation",
 			"donors": [
@@ -26718,6 +26719,163 @@
 				[
 					"seed",
 					"uint32"
+				],
+				[
+					"normalize",
+					"uint32"
+				]
+			]
+		},
+		{
+			"stable_id": 838,
+			"name": "vq_ema_update_inplace",
+			"fusion_class": "effect",
+			"semantic_domain": "ml::matrix",
+			"kernel_id": "MlVqEmaUpdateInplaceF32",
+			"source": "src/slang/ml/nn/vq/vq_ema_update_inplace.slang",
+			"variant": "inplace_state",
+			"differentiation": "none",
+			"semantic_attributes": [
+				[
+					"decay",
+					"float"
+				],
+				[
+					"epsilon",
+					"float"
+				],
+				[
+					"dead_threshold",
+					"float"
+				],
+				[
+					"normalize",
+					"boolean"
+				]
+			],
+			"contract": {
+				"input_kinds": [
+					"matrix",
+					"class_indices",
+					"matrix",
+					"matrix",
+					"matrix",
+					"matrix"
+				],
+				"output_kinds": [
+					"matrix",
+					"matrix",
+					"matrix"
+				],
+				"shape_rule": "explicit",
+				"dtype_rule": "explicit",
+				"effects": [
+					"read_inputs",
+					"write_outputs"
+				],
+				"mutated_inputs": [
+					3,
+					4,
+					5
+				],
+				"output_alias_inputs": [
+					3,
+					4,
+					5
+				],
+				"lowering": "compute_dispatch"
+			},
+			"physical_write": {
+				"writes": [
+					{
+						"binding": 3,
+						"domain": "rows",
+						"partition": "exclusive_per_workgroup",
+						"extent": "row_width",
+						"collision": "exclusive",
+						"tail": "bounds_checked"
+					},
+					{
+						"binding": 4,
+						"domain": "rows",
+						"partition": "exclusive_per_workgroup",
+						"extent": "one_element",
+						"collision": "exclusive",
+						"tail": "bounds_checked"
+					},
+					{
+						"binding": 5,
+						"domain": "rows",
+						"partition": "exclusive_per_workgroup",
+						"extent": "row_width",
+						"collision": "exclusive",
+						"tail": "bounds_checked"
+					}
+				],
+				"workspace": "exclusive_per_workgroup"
+			},
+			"test": {
+				"oracle": "independent_host_vq_ema_and_dead_code_revival",
+				"shapes": [
+					[
+						5,
+						3
+					],
+					[
+						4,
+						3
+					]
+				],
+				"tolerance": 1e-05
+			},
+			"push_fields": [
+				[
+					"latent_index",
+					"uint32"
+				],
+				[
+					"indices_index",
+					"uint32"
+				],
+				[
+					"seed_index",
+					"uint32"
+				],
+				[
+					"embed_sum_index",
+					"uint32"
+				],
+				[
+					"cluster_size_index",
+					"uint32"
+				],
+				[
+					"codebook_index",
+					"uint32"
+				],
+				[
+					"rows",
+					"uint32"
+				],
+				[
+					"code_dim",
+					"uint32"
+				],
+				[
+					"num_codes",
+					"uint32"
+				],
+				[
+					"decay",
+					"float32"
+				],
+				[
+					"epsilon",
+					"float32"
+				],
+				[
+					"dead_threshold",
+					"float32"
 				],
 				[
 					"normalize",

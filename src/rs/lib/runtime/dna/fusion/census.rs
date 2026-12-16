@@ -668,5 +668,5 @@ impl fmt::Display for FusionStats {
 }
 
 #[cfg(test)]
-#[path = "../../../../../../test/rs/runtime/fusion_census_unit.rs"]
+#[path = "../../../../../../test/rs/lib/runtime/fusion_census_unit.rs"]
 mod tests;

@@ -127,9 +127,9 @@ def expected_outputs(root: Path, schemas: Schemas) -> dict[Path, str]:
 		root / "src/rs/lib/runtime/dna/provider/dnn/generated.rs": format_rust(
 			generate_dnn_roles(schemas), root
 		),
-		root / "test/rs/matrix/test_elemwise.gen.rs": format_rust(generate_test(elementwise, elementwise_hash), root),
-		root / "test/rs/matrix/test_blas.gen.rs": format_rust(generate_blas_test(blas, blas_hash), root),
-		root / "test/rs/matrix/test_reduce.gen.rs": format_rust(
+		root / "test/rs/lib/matrix/test_elemwise.gen.rs": format_rust(generate_test(elementwise, elementwise_hash), root),
+		root / "test/rs/lib/matrix/test_blas.gen.rs": format_rust(generate_blas_test(blas, blas_hash), root),
+		root / "test/rs/lib/matrix/test_reduce.gen.rs": format_rust(
 			generate_reduce_test(reduce, reduce_hash), root
 		),
 		root / "src/rs/lib/ml/matrix/activation.gen.rs": format_rust(

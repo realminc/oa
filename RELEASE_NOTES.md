@@ -1,11 +1,13 @@
-# OA v0.23.0 — Experimental Rust and Python preview
+# OA v0.24.0 — Experimental Rust and Python preview
 
-OA expands the 3-D model viewer into a rendered inspection pipeline: broader glTF asset support, a linear HDR post-processing chain, Vulkan MSAA, screen-space ambient occlusion, studio shadows, and EXR environment lighting.
+OA adds a native editor workspace and a text-to-motion workload: a docked ImGui scene editor with DCC-style viewport tooling, skeletal animation and Maya-namespace support, OpenUSD interchange, and the `oa anilm` compiled-replay motion generator.
 
-- Add `.gltf` document loading with bounded `data:` URI and relative-file resolution beside the existing GLB path; admit `KHR_materials_unlit`, `KHR_materials_emissive_strength`, and `KHR_texture_transform`, and accept additional vertex streams (`TEXCOORD_1`, vertex colors, skinning attributes, custom attributes) for static viewing.
-- Add a linear half-float HDR render path resolved through a dedicated post pass with exposure, Khronos PBR Neutral tone mapping, chromatic aberration, corner vignette, and spatial dither — toggled per view with `7` and tunable from the persp camera panel.
-- Add Vulkan MSAA with single-sample fallback and depth-only SSAO with strength and radius controls.
-- Add filtered key-light shadows for opaque and cutout geometry with a toggleable ground receiver.
-- Add EXR studio lighting: a 2:1 OpenEXR panorama decodes through `oiiotool` and drives the rendered dome, with a procedural dome fallback.
-- Generate Vulkan mip chains for glTF samplers, fit texture previews to the residency budget, reuse packed geometry across display modes, and keep large scenes responsive while loading.
-- Remove the scene-relative camera dolly cap in model mode; near/far planes rescale with the live orbit distance so arbitrarily large scenes stay navigable.
+- Add the OA Editor: a native ImGui workspace with docked Viewport, Outliner, Properties, and Timeline panes, a title-bar menu, empty-scene creation, and OpenUSD (`usda`/`usdc`/`usdz`) import and export.
+- Add a viewport toolbar: active-camera and grid toggles, wireframe/shaded/textured/rendered display modes, lighting, GI, and shadow toggles, MSAA/AO/DoF/SSR/post/tone-mapping toggles, isolate selection, exposure and screen-percentage fields, a navigation cube, and a Shading dropdown with an X-Ray Joints checkbox.
+- Add select/translate/rotate/scale tools (Q/W/E/R) with gizmo drags, direct move on joints and meshes, joint-priority picking, marquee selection, and Maya camera navigation defaults.
+- Add skeletal animation support: joint overlays drawn over geometry, joint axes, per-skeleton animation clips, and Timeline playback controls.
+- Add Maya namespaces with a Namespace Editor for organizing imported rigs and scenes.
+- Add camera optics properties — field of view, focal length, filmback and sensor size — with user-pinned near/far clip planes that override the automatic orbit-derived range.
+- Add `oa anilm`: a compiled-replay motion workload pairing a VQ motion tokenizer with a CLIP-conditioned transformer prior for text-to-motion generation; staged training presets, resumable improvement-gated checkpoints with JSONL metrics, a bundle assembly op, and USDZ skeletal previews. The editor's AniLM pane generates motion into the viewport from a prompt.
+- Port Dear ImGui v1.93.1-docking into the runtime: docking workspace, anchored menus and popups, the core widget set, and the Lucide icon font.
+- Extract the linear-math library into `src/rs/port/vlm` as a self-contained internal module.

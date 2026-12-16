@@ -212,5 +212,5 @@ pub(in crate::runtime) fn select_route(
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/fusion_tuning_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/fusion_tuning_unit.rs"]
 mod tests;

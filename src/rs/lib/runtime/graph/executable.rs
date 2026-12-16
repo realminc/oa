@@ -1896,5 +1896,5 @@ fn plan_access_states<Resource: Copy + Ord>(
 }
 
 #[cfg(test)]
-#[path = "../../../../../test/rs/runtime/executable_hazards_unit.rs"]
+#[path = "../../../../../test/rs/lib/runtime/executable_hazards_unit.rs"]
 mod tests;
