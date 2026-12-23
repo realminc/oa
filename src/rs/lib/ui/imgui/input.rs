@@ -30,6 +30,12 @@ impl WidgetTextInput {
 		self.focus_pending || context.text_input_area().is_some()
 	}
 
+	/// Capture input before a programmatically activated field is drawn.
+	#[doc(hidden)]
+	pub fn request_focus(&mut self) {
+		self.focus_pending = true;
+	}
+
 	pub fn press(&mut self, context: &mut Context, event: &InputEvent) {
 		self.update_modifiers(context, event);
 		let clicks = u32::try_from(event.click_count)
@@ -91,7 +97,12 @@ impl WidgetTextInput {
 		accept_text: bool,
 		clipboard: impl FnOnce() -> Option<String>,
 	) -> bool {
-		if event.key == Key::F11 || (event.key == Key::O && event.ctrl()) {
+		let popup_open = context.has_open_popup();
+		if event.kind == InputEventKind::KeyDown
+			&& !popup_open
+			&& !self.consumed_keys.contains(&event.key)
+			&& (event.key == Key::F11 || (event.key == Key::O && event.ctrl()))
+		{
 			return false;
 		}
 		let editing = accept_text && self.editing(context);
@@ -105,12 +116,14 @@ impl WidgetTextInput {
 					context.key_event(key, false);
 				}
 			}
-			InputEventKind::KeyDown if editing || self.consumed_keys.contains(&event.key) => {
+			InputEventKind::KeyDown
+				if editing || popup_open || self.consumed_keys.contains(&event.key) =>
+			{
 				if !event.key_repeat {
 					self.consumed_keys.insert(event.key);
 				}
 				self.update_modifiers(context, event);
-				if event.ctrl() && event.key == Key::V {
+				if editing && event.ctrl() && event.key == Key::V {
 					if !event.key_repeat
 						&& let Some(text) = clipboard()
 					{
@@ -126,6 +139,7 @@ impl WidgetTextInput {
 				event.text_selection_start,
 				event.text_selection_length,
 			),
+			InputEventKind::KeyChar | InputEventKind::TextEditing if popup_open => {}
 			_ => return false,
 		}
 		true

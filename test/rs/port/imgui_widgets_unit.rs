@@ -537,6 +537,48 @@ fn input_f32_ctrl_drag_n_ctrl_drag_only_edits_clicked_component() {
 }
 
 #[test]
+fn escape_cancels_active_item_before_closing_nested_popups() {
+	let mut ctx = Context::new("PopupEscape");
+	ctx.set_nav_keyboard(true);
+	let font = test_font();
+	let button = Rect::new([120.0, 140.0], [200.0, 165.0]);
+	let draw = |ctx: &mut Context, open| {
+		let mut frame = ctx.frame(DISPLAY, CLIP);
+		if open {
+			frame.open_popup_anchored("parent", Rect::new([40.0, 50.0], [40.0, 50.0]));
+		}
+		let parent = frame.with_popup("parent", [220.0, 165.0], &font, |frame| {
+			if open {
+				frame.open_popup_anchored("child", Rect::new([110.0, 130.0], [110.0, 130.0]));
+			}
+			frame.with_popup("child", [100.0, 60.0], &font, |frame| {
+				let clicked = frame.button("Button", button, font.white, [u32::MAX; 3]);
+				(frame.is_item_active(), clicked)
+			})
+		});
+		frame.finish();
+		parent
+	};
+
+	assert_eq!(draw(&mut ctx, true), Some(Some((false, false))));
+	ctx.pointer_position([130.0, 150.0]);
+	ctx.left_button(true);
+	assert_eq!(draw(&mut ctx, false), Some(Some((true, false))));
+	ctx.key_event(Key::Escape, true);
+	assert_eq!(draw(&mut ctx, false), Some(Some((false, false))));
+	ctx.left_button(false);
+	ctx.key_event(Key::Escape, false);
+	assert_eq!(draw(&mut ctx, false), Some(Some((false, false))));
+	assert_eq!(draw(&mut ctx, false), Some(Some((false, false))));
+	ctx.key_event(Key::Escape, true);
+	assert_eq!(draw(&mut ctx, false), Some(None));
+	ctx.key_event(Key::Escape, false);
+	assert_eq!(draw(&mut ctx, false), Some(None));
+	ctx.key_event(Key::Escape, true);
+	assert_eq!(draw(&mut ctx, false), None);
+}
+
+#[test]
 fn popup_renders_above_later_sections_occludes_underneath_and_flips_at_bottom() {
 	let mut ctx = Context::new("PopupLayering");
 	let font = test_font();

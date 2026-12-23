@@ -53,6 +53,8 @@ pub mod plot;
 pub mod render;
 #[cfg(feature = "ui")]
 pub mod ui;
+#[cfg(feature = "render")]
+pub mod usd;
 #[cfg(feature = "video")]
 pub mod video;
 #[cfg(feature = "viewer")]
@@ -62,22 +64,21 @@ pub mod vision;
 
 // Re-export the common public vocabulary.
 #[cfg(feature = "anim")]
-pub use anim::{
-	AnimClip, AnimCurve, AnimationClip, Joint, Keyframe, PlaybackLoopMode, PlaybackState, SkelPose,
-	Skeleton, SkeletonJoint, SkinBinding, SkinInfluence,
-};
+pub use anim::{PlaybackLoopMode, PlaybackState};
 #[cfg(feature = "audio")]
 pub use audio::{Audio, AudioChannelLayout, AudioEncoder};
 #[cfg(feature = "audio-io")]
 pub use audio::{AudioCapture, AudioPlayer};
 pub use core::transform::Transform;
 pub use core::{
-	BufferAccess, COMPACT_BANNER, Callback, CallbackSet, CheckpointConfig, Cli, Color, DType,
-	Datetime, EnvFlag, Error, ErrorKind, F16, Filesystem, IteratorContext, LogConfig, LogMetrics,
-	MappedFile, NumericMode, OpAttribute, OpAttributeKind, OpAttributeSpec, OpControlFlow,
-	OpDTypeRule, OpDifferentiation, OpEffect, OpFusionClass, OpLowering, OpShapeRule, OpValueKind,
-	OperationContract, Path, PerfStat, REALM_BANNER, Result, ScopedTimer, Stopwatch, Timestamp,
-	VIEWPORT_TITLE, Validation, ValidationSeverity, apply_numeric_mode, brand_viewport,
+	AnimClip, AnimCurve, AnimationClip, BufferAccess, COMPACT_BANNER, Callback, CallbackSet,
+	CheckpointConfig, Cli, Color, DType, Datetime, EnvFlag, Error, ErrorKind, F16, Filesystem,
+	IteratorContext, Joint, JointDegreesOfFreedom, JointRotationLimits, Keyframe, LogConfig,
+	LogMetrics, MappedFile, NumericMode, OpAttribute, OpAttributeKind, OpAttributeSpec,
+	OpControlFlow, OpDTypeRule, OpDifferentiation, OpEffect, OpFusionClass, OpLowering, OpShapeRule,
+	OpValueKind, OperationContract, Path, PerfStat, REALM_BANNER, Result, ScopedTimer, Skeleton,
+	SkeletonJoint, SkeletonPose, SkinBinding, SkinInfluence, Stopwatch, Timestamp, VIEWPORT_TITLE,
+	Validation, ValidationSeverity, apply_numeric_mode, brand_viewport,
 };
 #[cfg(feature = "crypto")]
 pub use crypto::pqc::{Keypair, PublicKey, SecretKey, Signature};
@@ -101,8 +102,9 @@ pub use net::{
 };
 #[cfg(feature = "render")]
 pub use render::{
-	Aabb, AlphaMode, Camera, CameraProjection, FlatColorMaterial, Material, MaterialId,
-	SceneMaterial, SurfaceMaterial, Texture, TextureHandle, UnlitMaterial,
+	Aabb, AlphaMode, Camera, CameraProjection, EnvironmentLight, EnvironmentLightType,
+	FlatColorMaterial, Material, MaterialId, PhysicalSkyLight, SceneMaterial, StudioSkyLight,
+	SurfaceMaterial, Texture, TextureHandle, UnlitMaterial,
 };
 #[cfg(feature = "video")]
 pub use video::{

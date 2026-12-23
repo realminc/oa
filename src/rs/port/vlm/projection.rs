@@ -14,7 +14,7 @@ pub struct Viewport<T: Float = f32> {
 	pub max_depth: T,
 }
 
-pub type DViewport = Viewport<f64>;
+pub type Viewportd = Viewport<f64>;
 
 impl<T: Float> Default for Viewport<T> {
 	#[inline]

@@ -128,7 +128,7 @@ impl Event {
 		self.device.same_as(device)
 	}
 
-	pub(in crate::runtime) fn retain_until_complete<T>(&self, value: T)
+	pub(crate) fn retain_until_complete<T>(&self, value: T)
 	where
 		T: Send + 'static,
 	{

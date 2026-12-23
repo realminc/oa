@@ -154,14 +154,19 @@ impl JsonlLoggerCallback {
 		Ok(())
 	}
 
+	fn ensure_open(&mut self) -> Result<()> {
+		if self.file.is_none() {
+			self.begin()?;
+		}
+		Ok(())
+	}
+
 	fn flush(&mut self) -> Result<()> {
 		if self.buffer.is_empty() {
 			return Ok(());
 		}
-		let file = self
-			.file
-			.as_mut()
-			.ok_or_else(|| Error::callback("training JSONL is not open"))?;
+		self.ensure_open()?;
+		let file = self.file.as_mut().expect("begin opened metrics JSONL");
 		file
 			.write_all(&self.buffer)
 			.map_err(|error| Error::io("write training JSONL", error))?;

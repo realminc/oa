@@ -130,29 +130,51 @@ fn main() {
 	}
 }
 
-const RENDER_VERT: &str = "src/slang/render/vertex_color_lit.vert.slang";
-const RENDER_FRAG: &str = "src/slang/render/vertex_color_lit.frag.slang";
-const RENDER_MATERIAL_COMMON: &str = "src/slang/render/material_common.slang";
-const RENDER_BRDF: &str = "src/slang/render/brdf.slang";
-const RENDER_KEY_SHADOW: &str = "src/slang/render/key_shadow.slang";
-const RENDER_LIGHTS: &str = "src/slang/render/lights.slang";
-const RENDER_FLAT_COLOR_VERT: &str = "src/slang/render/flat_color.vert.slang";
-const RENDER_FLAT_COLOR_FRAG: &str = "src/slang/render/flat_color.frag.slang";
-const RENDER_UNLIT_VERT: &str = "src/slang/render/unlit.vert.slang";
-const RENDER_UNLIT_FRAG: &str = "src/slang/render/unlit.frag.slang";
-const RENDER_SURFACE_VERT: &str = "src/slang/render/surface.vert.slang";
-const RENDER_SCENE_GRID_VERT: &str = "src/slang/render/scene_grid.vert.slang";
-const RENDER_SCENE_GRID_FRAG: &str = "src/slang/render/scene_grid.frag.slang";
-const RENDER_SCENE_POST_VERT: &str = "src/slang/render/scene_post.vert.slang";
-const RENDER_SCENE_POST_FRAG: &str = "src/slang/render/scene_post.frag.slang";
+const RENDER_VERT: &str = "src/slang/graphics/material/vertex_color_lit.vert.slang";
+const RENDER_FRAG: &str = "src/slang/graphics/material/vertex_color_lit.frag.slang";
+const RENDER_MATERIAL_COMMON: &str = "src/slang/graphics/material/material_common.slang";
+const RENDER_BRDF: &str = "src/slang/graphics/common/brdf.slang";
+const RENDER_KEY_SHADOW: &str = "src/slang/graphics/common/key_shadow.slang";
+const RENDER_LIGHTS: &str = "src/slang/graphics/common/lights.slang";
+const RENDER_FLAT_COLOR_VERT: &str = "src/slang/graphics/material/flat_color.vert.slang";
+const RENDER_FLAT_COLOR_FRAG: &str = "src/slang/graphics/material/flat_color.frag.slang";
+const RENDER_UNLIT_VERT: &str = "src/slang/graphics/material/unlit.vert.slang";
+const RENDER_UNLIT_FRAG: &str = "src/slang/graphics/material/unlit.frag.slang";
+const RENDER_SURFACE_VERT: &str = "src/slang/graphics/material/surface.vert.slang";
+const RENDER_SCENE_INSTANCES_COMP: &str = "src/slang/graphics/scene/scene_instances.comp.slang";
+const RENDER_SCENE_SKINNING_COMP: &str = "src/slang/graphics/scene/scene_skinning.comp.slang";
+const RENDER_SCENE_HIZ_COMP: &str = "src/slang/graphics/scene/scene_hiz.comp.slang";
+const RENDER_SCENE_CULL_COMP: &str = "src/slang/graphics/scene/scene_cull.comp.slang";
+const RENDER_SCENE_EXPOSURE_HIST_COMP: &str =
+	"src/slang/graphics/scene/scene_exposure_hist.comp.slang";
+const RENDER_SCENE_EXPOSURE_ADAPT_COMP: &str =
+	"src/slang/graphics/scene/scene_exposure_adapt.comp.slang";
+const RENDER_ENV_BAKE_COMP: &str = "src/slang/graphics/scene/env_bake.comp.slang";
+const RENDER_SCENE_ENV_BRDF_COMP: &str = "src/slang/graphics/scene/scene_env_brdf.comp.slang";
+const RENDER_SCENE_ENV_CONVOLVE_COMP: &str =
+	"src/slang/graphics/scene/scene_env_convolve.comp.slang";
+const RENDER_SCENE_SUN_OCC_COMP: &str = "src/slang/graphics/scene/scene_sun_occ.comp.slang";
+const RENDER_SCENE_BLOOM_COMP: &str = "src/slang/graphics/scene/scene_bloom.comp.slang";
+const RENDER_SCENE_SS_LIGHTING_COMP: &str = "src/slang/graphics/scene/scene_ss_lighting.comp.slang";
+const RENDER_SCENE_SS_BLUR_COMP: &str = "src/slang/graphics/scene/scene_ss_blur.comp.slang";
+const RENDER_SCENE_SSR_COMP: &str = "src/slang/graphics/scene/scene_ssr.comp.slang";
+const RENDER_SCENE_DOF_COMP: &str = "src/slang/graphics/scene/scene_dof.comp.slang";
+const RENDER_SCENE_GI_PROBES_COMP: &str = "src/slang/graphics/scene/scene_gi_probes.comp.slang";
+const RENDER_SCENE_GRID_VERT: &str = "src/slang/graphics/scene/scene_grid.vert.slang";
+const RENDER_SCENE_GRID_FRAG: &str = "src/slang/graphics/scene/scene_grid.frag.slang";
+const RENDER_SCENE_POST_VERT: &str = "src/slang/graphics/scene/scene_post.vert.slang";
+const RENDER_SCENE_POST_FRAG: &str = "src/slang/graphics/scene/scene_post.frag.slang";
 const UI_CANVAS_GRID_VERT: &str = "src/slang/ui/canvas_grid.vert.slang";
 const UI_CANVAS_GRID_FRAG: &str = "src/slang/ui/canvas_grid.frag.slang";
-const RENDER_SURFACE_MATERIAL: &str = "src/slang/render/surface_material.slang";
-const RENDER_SCENE_SHADOW_FRAG: &str = "src/slang/render/scene_shadow.frag.slang";
-const RENDER_SELECTION_MASK_FRAG: &str = "src/slang/render/selection_mask.frag.slang";
-const RENDER_SCENE_GBUFFER_FRAG: &str = "src/slang/render/scene_gbuffer.frag.slang";
-const RENDER_SCENE_PEEL_FRAG: &str = "src/slang/render/scene_peel.frag.slang";
-const RENDER_SURFACE_FRAG: &str = "src/slang/render/surface.frag.slang";
+const RENDER_SURFACE_MATERIAL: &str = "src/slang/graphics/material/surface_material.slang";
+const RENDER_SCENE_SHADOW_FRAG: &str = "src/slang/graphics/scene/scene_shadow.frag.slang";
+const RENDER_SELECTION_MASK_FRAG: &str = "src/slang/graphics/scene/selection_mask.frag.slang";
+const RENDER_SCENE_PICK_FRAG: &str = "src/slang/graphics/scene/scene_pick.frag.slang";
+const RENDER_SCENE_OVERLAY_VERT: &str = "src/slang/graphics/scene/scene_overlay.vert.slang";
+const RENDER_SCENE_OVERLAY_FRAG: &str = "src/slang/graphics/scene/scene_overlay.frag.slang";
+const RENDER_SCENE_GBUFFER_FRAG: &str = "src/slang/graphics/scene/scene_gbuffer.frag.slang";
+const RENDER_SCENE_PEEL_FRAG: &str = "src/slang/graphics/scene/scene_peel.frag.slang";
+const RENDER_SURFACE_FRAG: &str = "src/slang/graphics/material/surface.frag.slang";
 
 const UI_RASTER_FULLSCREEN_VERT: &str = "src/slang/ui/fullscreen.vert.slang";
 const UI_RASTER_CLEAR_FRAG: &str = "src/slang/ui/clear.frag.slang";
@@ -242,10 +264,29 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		RENDER_UNLIT_VERT,
 		RENDER_UNLIT_FRAG,
 		RENDER_SURFACE_VERT,
+		RENDER_SCENE_INSTANCES_COMP,
+		RENDER_SCENE_SKINNING_COMP,
+		RENDER_SCENE_HIZ_COMP,
+		RENDER_SCENE_CULL_COMP,
+		RENDER_SCENE_EXPOSURE_HIST_COMP,
+		RENDER_SCENE_EXPOSURE_ADAPT_COMP,
+		RENDER_ENV_BAKE_COMP,
+		RENDER_SCENE_ENV_BRDF_COMP,
+		RENDER_SCENE_ENV_CONVOLVE_COMP,
+		RENDER_SCENE_SUN_OCC_COMP,
+		RENDER_SCENE_BLOOM_COMP,
+		RENDER_SCENE_SS_LIGHTING_COMP,
+		RENDER_SCENE_SS_BLUR_COMP,
+		RENDER_SCENE_SSR_COMP,
+		RENDER_SCENE_DOF_COMP,
+		RENDER_SCENE_GI_PROBES_COMP,
 		RENDER_SURFACE_MATERIAL,
-		"src/slang/render/surface_push.slang",
+		"src/slang/graphics/material/surface_push.slang",
 		RENDER_SCENE_SHADOW_FRAG,
 		RENDER_SELECTION_MASK_FRAG,
+		RENDER_SCENE_PICK_FRAG,
+		RENDER_SCENE_OVERLAY_VERT,
+		RENDER_SCENE_OVERLAY_FRAG,
 		RENDER_SCENE_GBUFFER_FRAG,
 		RENDER_SCENE_PEEL_FRAG,
 		RENDER_SURFACE_FRAG,
@@ -253,7 +294,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		RENDER_SCENE_GRID_FRAG,
 		RENDER_SCENE_POST_VERT,
 		RENDER_SCENE_POST_FRAG,
-		"src/slang/render/spatial_dither.slang",
+		"src/slang/graphics/common/spatial_dither.slang",
 		UI_CANVAS_GRID_VERT,
 		UI_CANVAS_GRID_FRAG,
 		UI_COMPOSITOR_COMMON,
@@ -695,9 +736,112 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 	// Surface — opaque base variant (no texture defines).
 	build_graphics_shader("surface_vert", RENDER_SURFACE_VERT, "vertex", &render_build)?;
 	build_graphics_shader(
+		"scene_instances_comp",
+		RENDER_SCENE_INSTANCES_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_skinning_comp",
+		RENDER_SCENE_SKINNING_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_hiz_comp",
+		RENDER_SCENE_HIZ_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_cull_comp",
+		RENDER_SCENE_CULL_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_exposure_hist_comp",
+		RENDER_SCENE_EXPOSURE_HIST_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_exposure_adapt_comp",
+		RENDER_SCENE_EXPOSURE_ADAPT_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"env_bake_comp",
+		RENDER_ENV_BAKE_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_env_brdf_comp",
+		RENDER_SCENE_ENV_BRDF_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_env_convolve_comp",
+		RENDER_SCENE_ENV_CONVOLVE_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_sun_occ_comp",
+		RENDER_SCENE_SUN_OCC_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_bloom_comp",
+		RENDER_SCENE_BLOOM_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_ss_lighting_comp",
+		RENDER_SCENE_SS_LIGHTING_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_ss_blur_comp",
+		RENDER_SCENE_SS_BLUR_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_ssr_comp",
+		RENDER_SCENE_SSR_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_dof_comp",
+		RENDER_SCENE_DOF_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_gi_probes_comp",
+		RENDER_SCENE_GI_PROBES_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
 		"surface_frag",
 		RENDER_SURFACE_FRAG,
 		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader_variant(
+		"surface_mrt_frag",
+		RENDER_SURFACE_FRAG,
+		"fragment",
+		Some("SURFACE_MRT_GBUFFER"),
 		&render_build,
 	)?;
 	build_graphics_shader(
@@ -709,6 +853,24 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 	build_graphics_shader(
 		"selection_mask_frag",
 		RENDER_SELECTION_MASK_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_pick_frag",
+		RENDER_SCENE_PICK_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_overlay_vert",
+		RENDER_SCENE_OVERLAY_VERT,
+		"vertex",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_overlay_frag",
+		RENDER_SCENE_OVERLAY_FRAG,
 		"fragment",
 		&render_build,
 	)?;
@@ -762,6 +924,33 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		"fragment",
 		&render_build,
 	)?;
+	// Emit a self-contained flattened Slang source for OA DNA background JIT
+	// specialization of `scene_post.frag.slang` (dead-code-eliminating disabled
+	// post flags without filesystem include search at runtime).
+	{
+		let mut flattened = String::new();
+		for path in [
+			"src/slang/graphics/common/spatial_dither.slang",
+			RENDER_BRDF,
+			RENDER_LIGHTS,
+			RENDER_KEY_SHADOW,
+			RENDER_SCENE_POST_FRAG,
+		] {
+			let body = fs::read_to_string(path)?;
+			for line in body.lines() {
+				if line.trim_start().starts_with("#include ") {
+					continue;
+				}
+				flattened.push_str(line);
+				flattened.push('\n');
+			}
+			flattened.push('\n');
+		}
+		fs::write(
+			output_directory.join("scene_post_jit_source.slang"),
+			flattened,
+		)?;
+	}
 	build_graphics_shader(
 		"ui_canvas_grid_vert",
 		UI_CANVAS_GRID_VERT,

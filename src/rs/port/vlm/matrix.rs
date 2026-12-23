@@ -18,8 +18,23 @@ pub struct Mat4<T: Float = f32> {
 	pub m: [[T; 4]; 4],
 }
 
-pub type DMat3 = Mat3<f64>;
-pub type DMat4 = Mat4<f64>;
+pub type Mat3f = Mat3<f32>;
+pub type Mat4f = Mat4<f32>;
+pub type Mat3d = Mat3<f64>;
+pub type Mat4d = Mat4<f64>;
+
+impl<T: Float> Mat4<T> {
+	/// Re-encode the elements at another precision.
+	#[inline]
+	pub fn cast<U: Float>(self) -> Mat4<U>
+	where
+		T: Into<f64>,
+	{
+		Mat4 {
+			m: self.m.map(|row| row.map(|v| U::from_f64(v.into()))),
+		}
+	}
+}
 
 impl<T: Float> Mat3<T> {
 	#[inline]

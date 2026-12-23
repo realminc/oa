@@ -189,6 +189,7 @@ fn surface_validate_accepts_fully_populated_material() {
 		alpha_mode: AlphaMode::Blend,
 		alpha_cutoff: 0.5,
 		unlit: false,
+		double_sided: true,
 		uv_scale: [2.0, 2.0],
 		uv_rotation: 0.25,
 		uv_offset: [0.1, 0.1],
@@ -294,6 +295,7 @@ fn material_validate_delegates_to_inner() {
 
 fn minimal_scene_with_material(mat_id: MaterialId, mat: Material) -> Scene {
 	Scene {
+		stage_root: None,
 		meshes: vec![],
 		materials: vec![SceneMaterial {
 			id: mat_id,
@@ -306,9 +308,12 @@ fn minimal_scene_with_material(mat_id: MaterialId, mat: Material) -> Scene {
 			parent: SceneNodeId(0),
 			mesh: SceneMeshId(0),
 			material: Some(mat_id),
-			local_transform: Transform::default(),
+			local_transform: Transform::new(),
 			visible: true,
 		}],
+		cameras: Vec::new(),
+		lights: Vec::new(),
+		default_camera: None,
 	}
 }
 
@@ -322,6 +327,8 @@ fn scene_accepts_node_with_valid_material_ref() {
 #[test]
 fn scene_accepts_node_with_no_material() {
 	let scene = Scene {
+		stage_root: None,
+		default_camera: None,
 		meshes: vec![],
 		materials: vec![],
 		nodes: vec![SceneNode {
@@ -330,9 +337,11 @@ fn scene_accepts_node_with_no_material() {
 			parent: SceneNodeId(0),
 			mesh: SceneMeshId(0),
 			material: None,
-			local_transform: Transform::default(),
+			local_transform: Transform::new(),
 			visible: true,
 		}],
+		cameras: Vec::new(),
+		lights: Vec::new(),
 	};
 	assert!(validate_scene(&scene).is_ok());
 }
@@ -340,6 +349,8 @@ fn scene_accepts_node_with_no_material() {
 #[test]
 fn scene_rejects_duplicate_material_ids() {
 	let scene = Scene {
+		stage_root: None,
+		default_camera: None,
 		meshes: vec![],
 		materials: vec![
 			SceneMaterial {
@@ -354,6 +365,8 @@ fn scene_rejects_duplicate_material_ids() {
 			},
 		],
 		nodes: vec![],
+		cameras: Vec::new(),
+		lights: Vec::new(),
 	};
 	assert_eq!(
 		validate_scene(&scene).unwrap_err().kind(),
@@ -364,6 +377,8 @@ fn scene_rejects_duplicate_material_ids() {
 #[test]
 fn scene_rejects_zero_material_id() {
 	let scene = Scene {
+		stage_root: None,
+		default_camera: None,
 		meshes: vec![],
 		materials: vec![SceneMaterial {
 			id: MaterialId(0),
@@ -371,6 +386,8 @@ fn scene_rejects_zero_material_id() {
 			data: Material::default(),
 		}],
 		nodes: vec![],
+		cameras: Vec::new(),
+		lights: Vec::new(),
 	};
 	assert_eq!(
 		validate_scene(&scene).unwrap_err().kind(),
@@ -381,6 +398,8 @@ fn scene_rejects_zero_material_id() {
 #[test]
 fn scene_rejects_node_referencing_missing_material() {
 	let scene = Scene {
+		stage_root: None,
+		default_camera: None,
 		meshes: vec![],
 		materials: vec![],
 		nodes: vec![SceneNode {
@@ -389,9 +408,11 @@ fn scene_rejects_node_referencing_missing_material() {
 			parent: SceneNodeId(0),
 			mesh: SceneMeshId(0),
 			material: Some(MaterialId(99)),
-			local_transform: Transform::default(),
+			local_transform: Transform::new(),
 			visible: true,
 		}],
+		cameras: Vec::new(),
+		lights: Vec::new(),
 	};
 	assert_eq!(
 		validate_scene(&scene).unwrap_err().kind(),
@@ -421,6 +442,8 @@ fn scene_material_compile_is_unaffected_by_material_presence() {
 	let mesh_id = SceneMeshId(1);
 	let mat_id = MaterialId(1);
 	let scene = Scene {
+		stage_root: None,
+		default_camera: None,
 		meshes: vec![SceneMesh {
 			id: mesh_id,
 			name: "q".into(),
@@ -437,9 +460,11 @@ fn scene_material_compile_is_unaffected_by_material_presence() {
 			parent: SceneNodeId(0),
 			mesh: mesh_id,
 			material: Some(mat_id),
-			local_transform: Transform::default(),
+			local_transform: Transform::new(),
 			visible: true,
 		}],
+		cameras: Vec::new(),
+		lights: Vec::new(),
 	};
 	let compiled = oa::render::compile_scene(&scene).expect("compile");
 	assert_eq!(compiled.vertices.len(), quad.vertices.len());

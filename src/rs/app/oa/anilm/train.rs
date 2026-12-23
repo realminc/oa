@@ -57,10 +57,10 @@ fn apply_preset(cfg: &mut AnilmArgs, name: &str) -> Result<(), Box<dyn Error>> {
 			cfg.prior_minimum_learning_rate = 3.0e-5;
 			cfg.prior_warmup_steps = 200;
 			cfg.cfg_dropout = 0.10;
-			cfg.output = "var/model/dev/anilm/tiny_2m/Anilm.oam".into();
+			cfg.output = "var/model/dev/anilm/tiny_2m/tiny_2m.oam".into();
 			cfg.checkpoint_directory = "var/model/dev/anilm/tiny_2m".into();
 		}
-		"small" | "demo-4m" => {
+		"small" | "demo-4m" | "cmp-4m" => {
 			cfg.tokenizer_width = 192;
 			cfg.code_dim = 192;
 			cfg.num_codes = 256;
@@ -75,7 +75,7 @@ fn apply_preset(cfg: &mut AnilmArgs, name: &str) -> Result<(), Box<dyn Error>> {
 			cfg.prior_sequence_len = 64;
 			cfg.tokenizer_epochs = 185;
 			cfg.prior_epochs = 138;
-			cfg.steps_per_epoch = 100;
+			cfg.steps_per_epoch = Some(100);
 			cfg.tokenizer_learning_rate = 3.0e-4;
 			cfg.tokenizer_minimum_learning_rate = 2.0e-5;
 			cfg.tokenizer_warmup_steps = 300;
@@ -85,10 +85,10 @@ fn apply_preset(cfg: &mut AnilmArgs, name: &str) -> Result<(), Box<dyn Error>> {
 			cfg.prior_weight_decay = 0.05;
 			cfg.cfg_dropout = 0.10;
 			cfg.prior_dropout = 0.10;
-			cfg.output = "var/model/dev/anilm/demo_4m/Anilm.oam".into();
-			cfg.checkpoint_directory = "var/model/dev/anilm/demo_4m".into();
+			cfg.output = "var/model/dev/anilm/cmp_anilm_4m/cmp_anilm_4m.oam".into();
+			cfg.checkpoint_directory = "var/model/dev/anilm/cmp_anilm_4m".into();
 		}
-		"medium" | "medium-9m" => {
+		"medium" | "medium-9m" | "medium-8m" => {
 			cfg.tokenizer_width = 256;
 			cfg.code_dim = 256;
 			cfg.num_codes = 512;
@@ -110,13 +110,13 @@ fn apply_preset(cfg: &mut AnilmArgs, name: &str) -> Result<(), Box<dyn Error>> {
 			cfg.prior_minimum_learning_rate = 1.0e-5;
 			cfg.prior_warmup_steps = 400;
 			cfg.cfg_dropout = 0.10;
-			cfg.output = "var/model/dev/anilm/medium_9m/Anilm.oam".into();
-			cfg.checkpoint_directory = "var/model/dev/anilm/medium_9m".into();
+			cfg.output = "var/model/dev/anilm/medium_8m/medium_8m.oam".into();
+			cfg.checkpoint_directory = "var/model/dev/anilm/medium_8m".into();
 		}
 		"large" | "default" => {}
 		other => {
 			return Err(argument_error(&format!(
-				"unknown --preset {other:?}; expected tiny|small|demo-4m|medium|medium-9m|large"
+				"unknown --preset {other:?}; expected tiny|small|cmp-4m|medium|medium-8m|large"
 			)));
 		}
 	}
@@ -184,7 +184,9 @@ fn apply_json_config(cfg: &mut AnilmArgs, json: &Value) -> Result<(), Box<dyn Er
 	opt_usize!("val_batches", validation_batches);
 	opt_u64!("tokenizer_epochs", tokenizer_epochs);
 	opt_u64!("prior_epochs", prior_epochs);
-	opt_u64!("steps_per_epoch", steps_per_epoch);
+	if let Some(v) = obj.get("steps_per_epoch").and_then(Value::as_u64) {
+		cfg.steps_per_epoch = Some(v);
+	}
 	opt_usize!("batch_size", batch_size);
 	opt_usize!("sequence_len", sequence_len);
 	opt_usize!("prior_sequence_len", prior_sequence_len);
@@ -489,10 +491,10 @@ pub(super) fn run(args: &AnilmArgs) -> Result<(), Box<dyn Error>> {
 	println!(
 		"  tokenizer: {} epochs{} · batch {} · {} frames · {} codes · w={} d={}",
 		cfg.tokenizer_epochs,
-		if cfg.steps_per_epoch == 0 {
+		if cfg.steps_per_epoch.unwrap_or(0) == 0 {
 			String::new()
 		} else {
-			format!(" ({} steps cap)", cfg.steps_per_epoch)
+			format!(" ({} steps cap)", cfg.steps_per_epoch.unwrap_or(0))
 		},
 		cfg.batch_size,
 		cfg.sequence_len,
@@ -510,10 +512,10 @@ pub(super) fn run(args: &AnilmArgs) -> Result<(), Box<dyn Error>> {
 	println!(
 		"  prior: {} epochs{} · batch {} · {} token pairs · d={} L={} H={} · text {} · cfg_drop {:.2}",
 		cfg.prior_epochs,
-		if cfg.steps_per_epoch == 0 {
+		if cfg.steps_per_epoch.unwrap_or(0) == 0 {
 			String::new()
 		} else {
-			format!(" ({} steps cap)", cfg.steps_per_epoch)
+			format!(" ({} steps cap)", cfg.steps_per_epoch.unwrap_or(0))
 		},
 		cfg.batch_size,
 		cfg
@@ -552,6 +554,11 @@ pub(super) fn run(args: &AnilmArgs) -> Result<(), Box<dyn Error>> {
 		);
 	}
 
+	let run_stem = ckpt_dir
+		.file_name()
+		.map(|name| name.to_string_lossy().into_owned())
+		.filter(|name| !name.is_empty())
+		.unwrap_or_else(|| "anilm".to_owned());
 	let stage_checkpoint = |model_name: &str| {
 		checkpoint_enabled.then(|| StageCheckpointConfig {
 			directory: ckpt_dir.clone(),
@@ -576,7 +583,7 @@ pub(super) fn run(args: &AnilmArgs) -> Result<(), Box<dyn Error>> {
 	let training_config = AnilmTrainingConfig {
 		tokenizer: TokenizerTrainingConfig {
 			epochs: cfg.tokenizer_epochs,
-			steps_per_epoch: cfg.steps_per_epoch,
+			steps_per_epoch: cfg.steps_per_epoch.unwrap_or(0),
 			batch_size: cfg.batch_size,
 			sequence_len: cfg.sequence_len,
 			learning_rate: cfg.tokenizer_learning_rate,
@@ -584,13 +591,13 @@ pub(super) fn run(args: &AnilmArgs) -> Result<(), Box<dyn Error>> {
 			warmup_steps: cfg.tokenizer_warmup_steps,
 			weight_decay: cfg.tokenizer_weight_decay,
 			shuffle_seed: cfg.seed,
-			checkpoint: stage_checkpoint("AnilmTokenizer"),
+			checkpoint: stage_checkpoint(&format!("{run_stem}_tokenizer")),
 			metrics_path: metrics_dir.as_ref().map(|dir| dir.join("tokenizer.jsonl")),
 			..TokenizerTrainingConfig::default()
 		},
 		prior: PriorTrainingConfig {
 			epochs: cfg.prior_epochs,
-			steps_per_epoch: cfg.steps_per_epoch,
+			steps_per_epoch: cfg.steps_per_epoch.unwrap_or(0),
 			batch_size: cfg.batch_size,
 			window_len: prior_window_len,
 			learning_rate: cfg.prior_learning_rate,
@@ -604,7 +611,7 @@ pub(super) fn run(args: &AnilmArgs) -> Result<(), Box<dyn Error>> {
 				0.0
 			},
 			residual_dropout: cfg.prior_dropout,
-			checkpoint: stage_checkpoint("AnilmPrior"),
+			checkpoint: stage_checkpoint(&format!("{run_stem}_prior")),
 			metrics_path: metrics_dir.as_ref().map(|dir| dir.join("prior.jsonl")),
 			..PriorTrainingConfig::default()
 		},

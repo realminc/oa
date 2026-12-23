@@ -4,21 +4,22 @@ use std::time::Instant;
 
 use oa::{
 	Error, InputEvent, InputEventKind, Key as InputKey, Result, Texture,
-	render::{Camera, GlbDisplayMode, SceneAnimation, ScenePostConfig},
+	render::{Camera, GlbDisplayMode, SceneAnimation, ScenePostConfig, ToneMappingMode},
 	ui::imgui::{
-		Context, Display, Font, Key as WidgetKey, MouseCursor, Rect, RoundCorners, SliderFlags, Style,
-		TextFieldStyle, TextureId, hex_rgba,
+		Context, Dir, Display, Font, Key as WidgetKey, MouseCursor, Rect, RoundCorners,
+		SelectableFlags, SliderFlags, Style, TextFieldStyle, TextureId, hex_rgba,
 	},
 	ui::{PixelRect, Ui, UiCursor},
 };
 
 use crate::editor::tool::{
-	ModelCameraOverlay, ModelOverlayView, ModelToolView, ModelTransformTool, ViewportTool,
+	DofPickerTool, ModelCameraOverlay, ModelOverlayView, ModelToolView, ModelTransformTool,
+	ViewportTool,
 };
 use oa::{
 	ui::imgui::{BakedFont, WidgetTextInput},
 	viewer::viewport_mode::{
-		DISPLAY_MODES, EXPOSURE_MAX, EXPOSURE_MIN, SCREEN_PERCENTAGE_MAX, SCREEN_PERCENTAGE_MIN,
+		DISPLAY_MODES, EXPOSURE_EV_MAX, EXPOSURE_EV_MIN, SCREEN_PERCENTAGE_MAX, SCREEN_PERCENTAGE_MIN,
 		SCREEN_PERCENTAGE_PRESETS, SkeletonDisplayOptions, ViewportCameraAction, draw_skeleton_overlay,
 	},
 };
@@ -29,10 +30,11 @@ const CAMERA_LABEL: &str = "C";
 const DISPLAY_FIRST: usize = 2;
 pub(in crate::editor) const LIGHT_FIRST: usize = DISPLAY_FIRST + DISPLAY_MODES.len();
 pub(in crate::editor) const EFFECT_FIRST: usize = LIGHT_FIRST + 3;
-pub(in crate::editor) const ISOLATE_INDEX: usize = EFFECT_FIRST + 6;
+pub(in crate::editor) const ISOLATE_INDEX: usize = EFFECT_FIRST + 5;
 pub(in crate::editor) const JOINTS_INDEX: usize = ISOLATE_INDEX + 1;
 const BUTTON_COUNT: usize = JOINTS_INDEX + 1;
-const SEPARATOR_COUNT: usize = 8;
+const SEPARATOR_COUNT: usize = 9;
+const TOOL_BUTTON_COUNT: usize = 5;
 
 #[derive(Default)]
 pub(in crate::editor) struct ImguiViewportAction {
@@ -48,10 +50,13 @@ pub(in crate::editor) struct ImguiViewportAction {
 	pub(in crate::editor) ssr: bool,
 	pub(in crate::editor) post_fx: bool,
 	pub(in crate::editor) tone_mapping: bool,
+	pub(in crate::editor) tone_mapping_mode: Option<ToneMappingMode>,
 	pub(in crate::editor) isolate_selection: bool,
 	pub(in crate::editor) joints: bool,
+	pub(in crate::editor) backface_culling: bool,
 	pub(in crate::editor) tool: Option<ViewportTool>,
 	pub(in crate::editor) exposure: Option<f32>,
+	pub(in crate::editor) exposure_auto: Option<bool>,
 	pub(in crate::editor) exposure_merging: bool,
 	pub(in crate::editor) screen_percentage: Option<u32>,
 }
@@ -66,7 +71,7 @@ enum ToolbarField {
 pub(in crate::editor) struct Toolbar {
 	/// `Shading` button that opens the X-Ray Joints checkbox.
 	pub(in crate::editor) shading: Option<PixelRect>,
-	/// [C] [G] [W] [S] [T] [R] [L] [GI] [S] [AA] [AO] [DF] [SR] [PF] [TM] [IS]
+	/// [C] [G] [W] [S] [T] [R] [L] [GI] [S] [AA] [AO] [DF] [SR] [PF] [IS] [J]
 	pub(in crate::editor) buttons: [Option<PixelRect>; BUTTON_COUNT],
 	pub(in crate::editor) separators: [Option<PixelRect>; SEPARATOR_COUNT],
 	pub(in crate::editor) exposure_box: Option<PixelRect>,
@@ -75,9 +80,12 @@ pub(in crate::editor) struct Toolbar {
 	pub(in crate::editor) sp_box: Option<PixelRect>,
 	pub(in crate::editor) sp_button: Option<PixelRect>,
 	pub(in crate::editor) sp_field: Option<PixelRect>,
-	/// Left-side viewport tool buttons: `[0] Select (Q)`, `[1] Translate (W)`,
-	/// `[2] Rotate (E)`, `[3] Scale (R)`.
-	pub(in crate::editor) tool_buttons: [Option<PixelRect>; 4],
+	/// [TM] [operator ▾] — tone-mapping toggle plus view-transform picker.
+	pub(in crate::editor) tm_box: Option<PixelRect>,
+	pub(in crate::editor) tm_button: Option<PixelRect>,
+	pub(in crate::editor) tm_field: Option<PixelRect>,
+	/// Left-side tool buttons in Navigate, Select, Translate, Rotate, Scale order.
+	pub(in crate::editor) tool_buttons: [Option<PixelRect>; TOOL_BUTTON_COUNT],
 	pub(in crate::editor) right_x: i32,
 	pub(in crate::editor) bottom_y: i32,
 }
@@ -105,7 +113,11 @@ impl Toolbar {
 		// its popup); the button strip shifts one slot right.
 		let text_size = 12.0 * scale;
 		let shading_w = font.line_width("Shading", text_size).ceil() as i32 + px(18.0);
-		let mut slots = [None; BUTTON_COUNT + 3];
+		let tm_button_w = font.line_width("TM", text_size).ceil() as i32 + px(10.0);
+		// Longest operator label plus room for the dropdown arrow.
+		let tm_field_w = font.line_width("Neutral", text_size).ceil() as i32 + px(22.0);
+		let tm_box_w = tm_button_w + tm_field_w + field_inset;
+		let mut slots = [None; BUTTON_COUNT + 4];
 		let mut separators = [None; SEPARATOR_COUNT];
 		for (group, (start, widths)) in [
 			(0, [shading_w].as_slice()),
@@ -113,10 +125,11 @@ impl Toolbar {
 			(2, [height].as_slice()),
 			(DISPLAY_FIRST + 1, [height; DISPLAY_MODES.len()].as_slice()),
 			(LIGHT_FIRST + 1, [height; 3].as_slice()),
-			(EFFECT_FIRST + 1, [height; 6].as_slice()),
+			(EFFECT_FIRST + 1, [height; 5].as_slice()),
 			(ISOLATE_INDEX + 1, [height; 2].as_slice()),
 			(BUTTON_COUNT + 1, [exposure_box_w].as_slice()),
 			(BUTTON_COUNT + 2, [sp_box_w].as_slice()),
+			(BUTTON_COUNT + 3, [tm_box_w].as_slice()),
 		]
 		.into_iter()
 		.enumerate()
@@ -173,6 +186,19 @@ impl Toolbar {
 			),
 			None => (None, None),
 		};
+		let tm_box = slots[BUTTON_COUNT + 3];
+		let (tm_button, tm_field) = match tm_box {
+			Some(rect) => (
+				Some(PixelRect::new(rect.x, rect.y, tm_button_w as u32, rect.h)),
+				Some(PixelRect::new(
+					rect.x + tm_button_w,
+					rect.y + field_inset,
+					tm_field_w as u32,
+					(rect.h as i32 - 2 * field_inset).max(1) as u32,
+				)),
+			),
+			None => (None, None),
+		};
 		let right_x = slots
 			.iter()
 			.flatten()
@@ -186,8 +212,9 @@ impl Toolbar {
 			.max()
 			.unwrap_or(rect.y + inset);
 		let tool_size = height + gap + separator;
-		let mut tool_buttons = [None; 4];
-		let stack_h = 4 * tool_size + 3 * gap;
+		let mut tool_buttons = [None; TOOL_BUTTON_COUNT];
+		let count = tool_buttons.len() as i32;
+		let stack_h = count * tool_size + (count - 1) * gap;
 		let min_tool_y = bottom_y + px(12.0);
 		let centered_y = rect.y + (rect.h as i32 - stack_h) / 2;
 		let mut tool_y = centered_y.max(min_tool_y);
@@ -214,6 +241,9 @@ impl Toolbar {
 			sp_box,
 			sp_button,
 			sp_field,
+			tm_box,
+			tm_button,
+			tm_field,
 			tool_buttons,
 			right_x,
 			bottom_y,
@@ -226,7 +256,12 @@ impl Toolbar {
 			.iter()
 			.chain(&self.separators)
 			.chain(&self.tool_buttons)
-			.chain([&self.shading, &self.exposure_box, &self.sp_box])
+			.chain([
+				&self.shading,
+				&self.exposure_box,
+				&self.sp_box,
+				&self.tm_box,
+			])
 			.flatten()
 			.any(|rect| rect.contains(x, y))
 	}
@@ -456,6 +491,7 @@ impl ImguiViewport {
 		model: Option<&Texture>,
 		mode: GlbDisplayMode,
 		post: &ScenePostConfig,
+		resolved_exposure: f32,
 		camera_active: bool,
 		grid_on: bool,
 		use_all_lights: bool,
@@ -463,9 +499,11 @@ impl ImguiViewport {
 		isolate_on: bool,
 		isolate_enabled: bool,
 		joints_on: bool,
+		backface_culling: bool,
 		has_skeletons: bool,
 		skeleton_overlay: Option<(&SceneAnimation, SkeletonDisplayOptions<'_>)>,
 		active_tool: ViewportTool,
+		dof_picker: &DofPickerTool,
 		marquee_rect: Option<Rect>,
 		tool_overlay: Option<(&mut (dyn ModelTransformTool + 'static), ModelToolView<'_>)>,
 		screen_percentage: u32,
@@ -574,8 +612,11 @@ impl ImguiViewport {
 		if let Some(shading) = self.toolbar.shading {
 			let bounds = to_bounds(shading);
 			frame.filled_rect(bounds, atlas.white_texel(), colors[0]);
-			if has_skeletons {
-				frame.with_menu_in_rect("Shading", bounds, atlas, size, |frame| {
+			frame.with_menu_in_rect("Shading", bounds, atlas, size, |frame| {
+				let mut cull = backface_culling;
+				action.backface_culling = frame.checkbox("Backface Culling", &mut cull, atlas, size);
+				frame.set_item_tooltip("Hide backfaces of single-sided opaque meshes.", atlas, size);
+				if has_skeletons {
 					let mut xray = joints_on;
 					action.joints = frame.checkbox("X-Ray Joints", &mut xray, atlas, size);
 					frame.set_item_tooltip(
@@ -583,10 +624,8 @@ impl ImguiViewport {
 						atlas,
 						size,
 					);
-				});
-			} else {
-				frame.label("Shading", atlas, size, bounds, [0.5; 2], muted);
-			}
+				}
+			});
 		}
 		let button = |frame: &mut oa::ui::imgui::Frame<'_>,
 		              rect_opt: Option<PixelRect>,
@@ -719,14 +758,6 @@ impl ImguiViewport {
 			post.enabled,
 			lit,
 		);
-		action.tone_mapping = button(
-			&mut frame,
-			self.toolbar.buttons[EFFECT_FIRST + 5],
-			"TM",
-			"Tone Mapping",
-			post.tone_mapping,
-			lit,
-		);
 		action.isolate_selection = button(
 			&mut frame,
 			self.toolbar.buttons[ISOLATE_INDEX],
@@ -761,25 +792,31 @@ impl ImguiViewport {
 		}
 		if let Some(exposure) = self.toolbar.exposure {
 			let bounds = to_bounds(exposure);
+			// The field reads the resolved exposure as EV stops (UE's EV100
+			// convention: +1 = one stop darker). While `exposure_auto` the
+			// resolved value is the live metered factor; Ctrl+Drag or typing
+			// pins a fixed EV and drops metering (UE "Fixed Exposure").
+			let ev_resolved = -resolved_exposure.log2();
 			if lit {
 				let exposure_id = frame.id("##viewport-exposure");
 				let ctrl_drag_bounds = self.toolbar.exposure_box.map_or(bounds, to_bounds);
-				let mut exposure_val = post.exposure;
+				let mut ev_val = ev_resolved;
 				if frame.input_f32_ctrl_drag_in_box(
 					exposure_id,
 					bounds,
 					ctrl_drag_bounds,
-					&mut exposure_val,
+					&mut ev_val,
 					0.0,
-					EXPOSURE_MIN,
-					EXPOSURE_MAX,
-					2,
-					SliderFlags::ALWAYS_CLAMP,
+					EXPOSURE_EV_MIN,
+					EXPOSURE_EV_MAX,
+					1,
+					SliderFlags::ALWAYS_CLAMP.or(SliderFlags::SHOW_SIGN),
 					atlas,
 					size,
-				) || exposure_val != post.exposure
+				) || ev_val != ev_resolved
 				{
-					action.exposure = Some(exposure_val.clamp(EXPOSURE_MIN, EXPOSURE_MAX));
+					action.exposure = Some(ev_val.clamp(EXPOSURE_EV_MIN, EXPOSURE_EV_MAX));
+					action.exposure_auto = Some(false);
 					action.exposure_merging = self.owns_press;
 				}
 			} else {
@@ -798,7 +835,7 @@ impl ImguiViewport {
 					1.0,
 					atlas.white_texel(),
 				);
-				let readout = format!("{:.2}", post.exposure);
+				let readout = format!("{ev_resolved:+.1}");
 				let pad_x = 4.0 * scale;
 				let inner = Rect::new(
 					[bounds.min()[0] + pad_x, bounds.min()[1]],
@@ -811,12 +848,13 @@ impl ImguiViewport {
 			&mut frame,
 			self.toolbar.exposure_button,
 			"E##exposure",
-			"Exposure (Click to reset to 1.0 · Ctrl+Drag to slide)",
-			lit && (post.exposure - 1.0).abs() > 1e-4,
+			"Auto Exposure (click to toggle metering · Ctrl+Drag the field for a fixed EV)",
+			lit && post.exposure_auto,
 			lit,
-		) && (post.exposure - 1.0).abs() > 1e-4
-		{
-			action.exposure = Some(1.0);
+		) {
+			// Toggling off freezes the fixed EV at the current adapted value —
+			// `post.exposure` tracks the metered EV while auto runs.
+			action.exposure_auto = Some(!post.exposure_auto);
 			action.exposure_merging = false;
 		}
 
@@ -863,34 +901,141 @@ impl ImguiViewport {
 			);
 		}
 
-		let tool_specs = [
+		// TM [operator ▾] — tone-mapping toggle plus a view-transform picker,
+		// Maya viewport style: the button toggles, the field picks the
+		// operator the resolve applies while enabled.
+		if let Some(tm_box) = self.toolbar.tm_box {
+			frame.filled_rect(to_bounds(tm_box), atlas.white_texel(), colors[0]);
+		}
+		action.tone_mapping = button(
+			&mut frame,
+			self.toolbar.tm_button,
+			"TM##tone-mapping",
+			"Tone Mapping (click to toggle · field picks the operator)",
+			post.tone_mapping,
+			lit,
+		);
+		if let Some(tm_field) = self.toolbar.tm_field {
+			const TONE_MODES: [(ToneMappingMode, &str); 3] = [
+				(ToneMappingMode::Srgb, "sRGB"),
+				(ToneMappingMode::Aces, "ACES"),
+				(ToneMappingMode::KhronosNeutral, "Neutral"),
+			];
+			let mode_label = TONE_MODES
+				.iter()
+				.find(|(mode, _)| *mode == post.tone_mapping_mode)
+				.map_or("?", |(_, label)| label);
+			let bounds = to_bounds(tm_field);
+			if lit {
+				// Same frame + sharp filled arrow the properties combos draw.
+				if let Some(picked) = frame
+					.with_combo_in_rect(
+						"##tone-mapping-mode",
+						mode_label,
+						bounds,
+						atlas,
+						size,
+						|frame| {
+							let mut picked = None;
+							for (mode, label) in TONE_MODES {
+								if frame.selectable(
+									label,
+									post.tone_mapping_mode == mode,
+									SelectableFlags::NONE,
+									[0.0; 2],
+									atlas,
+									size,
+								) {
+									picked = Some(mode);
+								}
+							}
+							picked
+						},
+					)
+					.flatten()
+				{
+					action.tone_mapping_mode = Some(picked);
+				}
+			} else {
+				frame.rect_filled_rounded(
+					bounds,
+					dark.colors.frame_bg,
+					dark.frame_rounding,
+					RoundCorners::ALL,
+					atlas.white_texel(),
+				);
+				frame.rect_stroke(
+					bounds,
+					dark.colors.border,
+					dark.frame_rounding,
+					RoundCorners::ALL,
+					1.0,
+					atlas.white_texel(),
+				);
+				if bounds.contains(frame.mouse_pos()) {
+					show_tooltip(
+						&mut frame,
+						"Tone Mapping operator",
+						atlas,
+						size,
+						dark.colors.text_disabled,
+					);
+				}
+				let pad_x = 4.0 * scale;
+				let inner = Rect::new(
+					[bounds.min()[0] + pad_x, bounds.min()[1]],
+					[bounds.max()[0] - pad_x, bounds.max()[1]],
+				);
+				frame.label(mode_label, atlas, size, inner, [0.0, 0.5], muted);
+				let arrow_sz = size * 0.85;
+				frame.arrow(
+					[
+						bounds.max()[0] - bounds.height() + (bounds.height() - arrow_sz) * 0.5,
+						bounds.min()[1] + (bounds.height() - arrow_sz) * 0.5,
+					],
+					arrow_sz,
+					muted,
+					Dir::Down,
+					atlas.white_texel(),
+				);
+			}
+		}
+
+		let tool_specs: [_; TOOL_BUTTON_COUNT] = [
+			(
+				ViewportTool::Navigate,
+				"N##tool-navigate",
+				"N",
+				"Navigation Tool (N)",
+				"Navigation Tool (N) — Active (Drag to navigate without Alt)",
+			),
 			(
 				ViewportTool::Select,
 				"S##tool-select",
 				"S",
 				"Select Tool (Q)",
-				"Select Tool (Q) — Active (Drag to box-select, Alt+LMB to orbit)",
+				"Select Tool (Q) — Active (Drag to box-select, Alt+drag to navigate)",
 			),
 			(
 				ViewportTool::Translate,
 				"T##tool-translate",
 				"T",
 				"Translate Tool (W)",
-				"Translate Tool (W) — Active (Drag a handle, joint, or mesh; Alt+LMB to orbit)",
+				"Translate Tool (W) — Active (Drag a handle, joint, or mesh; Alt+drag to navigate)",
 			),
 			(
 				ViewportTool::Rotate,
 				"R##tool-rotate",
 				"R",
 				"Rotate Tool (E)",
-				"Rotate Tool (E) — Active (Drag gizmo rings, Alt+LMB to orbit)",
+				"Rotate Tool (E) — Active (Drag gizmo rings, Alt+drag to navigate)",
 			),
 			(
 				ViewportTool::Scale,
 				"S##tool-scale",
 				"S",
 				"Scale Tool (R)",
-				"Scale Tool (R) — Active (Drag gizmo handles, Alt+LMB to orbit)",
+				"Scale Tool (R) — Active (Drag gizmo handles, Alt+drag to navigate)",
 			),
 		];
 		let tool_rounding = 0.0;
@@ -903,15 +1048,7 @@ impl ImguiViewport {
 			let is_on = active_tool == tool;
 			let bounds = to_bounds(tool_rect);
 			let extent = [tool_rect.w as f32, tool_rect.h as f32];
-			let tool_colors = if is_on {
-				on_colors
-			} else {
-				[
-					hex_rgba(0x2B2B_2BE6),
-					hex_rgba(0x3A3A_3AF2),
-					dark.colors.button_active,
-				]
-			};
+			let tool_colors = if is_on { on_colors } else { colors };
 			frame.set_cursor(bounds.min());
 			let pressed = frame.with_child(id, extent, |frame| {
 				let pressed = frame.button_sized(id, extent, atlas.white_texel(), tool_colors);
@@ -999,6 +1136,8 @@ impl ImguiViewport {
 			);
 		}
 
+		dof_picker.draw_hint(&mut frame, atlas, size, scale, clip);
+
 		if updating {
 			let status = "Updating…";
 			let inset = (4.0 * scale).round();
@@ -1027,12 +1166,14 @@ impl ImguiViewport {
 		let blur = self.field_blur && !self.context.has_pending_input();
 		if blur {
 			if self.active_field == Some(ToolbarField::Exposure) {
-				if let Some(val) = self
-					.context
-					.finish_temp_input_f32(EXPOSURE_MIN, EXPOSURE_MAX, true)
-					&& val != post.exposure
+				if let Some(val) =
+					self
+						.context
+						.finish_temp_input_f32(EXPOSURE_EV_MIN, EXPOSURE_EV_MAX, true)
+					&& val != -resolved_exposure.log2()
 				{
 					action.exposure = Some(val);
+					action.exposure_auto = Some(false);
 					action.exposure_merging = false;
 				}
 				self.active_field = None;

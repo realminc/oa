@@ -7,8 +7,14 @@ mod test_vk_fixture;
 #[path = "render/test_glb.rs"]
 mod glb;
 
+#[path = "render/test_ktx2.rs"]
+mod ktx2;
+
 #[path = "render/test_material.rs"]
 mod material;
+
+#[path = "render/test_materialx.rs"]
+mod materialx;
 
 #[path = "render/test_mesh.rs"]
 mod mesh;

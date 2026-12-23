@@ -25,6 +25,7 @@ The Rust build resolves these direct dependencies through Cargo:
 | bitflags | typed flags | MIT OR Apache-2.0 |
 | chrono | host timestamps | MIT OR Apache-2.0 |
 | smallvec | compact retained collections | MIT OR Apache-2.0 |
+| roxmltree | bounded MaterialX XML parsing | MIT OR Apache-2.0 |
 | serde_json | metadata and evidence serialization | MIT OR Apache-2.0 |
 | unicode-normalization / unicode-general-category | text processing | MIT OR Apache-2.0 |
 | ab_glyph_rasterizer | dynamic ImGui glyph coverage | Apache-2.0 |

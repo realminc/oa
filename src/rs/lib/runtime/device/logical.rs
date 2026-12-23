@@ -56,27 +56,94 @@ pub(super) const MAX_RECYCLED_STORAGE_BYTES: usize = 256 * 1024 * 1024;
 /// a single dynamic render pass. Push constants and the material descriptor
 /// set (set 1) are re-bound per draw; the scene set (set 0) and vertex/index
 /// buffers are bound once before the loop.
+#[derive(Clone)]
 pub(crate) struct SceneDrawCmd {
-	/// First index in the shared merged index buffer.
+	/// First index in the shared mesh index buffer.
 	pub index_start: u32,
-	/// Index count for this draw (multiple of 3).
+	/// Number of indices for this draw.
 	pub index_count: u32,
+	/// Element in the frame's instance-rate vertex binding.
+	pub instance: u32,
 	/// Raw push constant bytes (must be `SURFACE_PUSH_SIZE` long).
 	pub push_data: [u8; 128],
-	/// Resolved material descriptor set (set 1).
-	pub material_set: vk::DescriptorSet,
+	/// Index into the bindless `materials[]` SSBO (also packed at offset 120 of `push_data`).
+	pub material_index: u32,
 	/// When `true` this draw belongs to the transparent/blend pass.
 	pub is_blend: bool,
 	/// Samples the HDR composite of draws behind this layer.
 	pub refracts: bool,
 	/// Blend the back faces of a two-sided thin sheet before its front faces.
 	pub split_transmission_faces: bool,
+	/// True when the draw's world bounding sphere intersects the camera frustum.
+	/// Offscreen opaque draws stay in the list for shadow cascades only.
+	pub camera_visible: bool,
+	/// True when hardware `CullModeFlagBits::BACK_BIT` can safely cull backfaces
+	/// before rasterization (single-sided opaque non-wireframe draw).
+	pub cull_back: bool,
+	/// True when shadow rasterization needs alpha-cutout fragment testing.
+	pub is_alpha_masked: bool,
+}
+
+/// Compute stage producing the per-node instance stream consumed by the
+/// Surface vertex stage's instance-rate binding, lowered into the frame's
+/// executable graph as a `GraphNode::CustomCompute` ahead of the raster node.
+///
+/// The dispatch writes `instance_buffer` through storage descriptors; the
+/// hazard plan derives the compute-write → vertex-attribute-read barrier
+/// against the raster node's declared fetch. The whole frame retires under
+/// the single submission event.
+pub(crate) struct SceneTransformDispatch {
+	/// Compute pipeline running `scene_instances.comp`; owns the push range.
+	pub pipeline: Arc<ComputePipeline>,
+	/// Set 0: node records in (binding 0), instance stream out (binding 1).
+	pub descriptor_set: vk::DescriptorSet,
+	/// Number of scene nodes in `node_buffer`.
+	pub node_count: u32,
+	/// Tangent-sign flag (1 when mesh tangents are packed in vertex colors).
+	pub tangents: u32,
+	/// Maximum hierarchy depth (`0` for flat scenes -> single dispatch).
+	pub max_depth: u32,
+	/// Workgroup count along X: `ceil(node_count / 64)`.
+	pub group_count: u32,
+	/// Node-table input read through storage descriptors.
+	pub node_buffer: vk::Buffer,
+	/// Byte range of `node_buffer` the dispatch reads.
+	pub node_size: u64,
+	/// Compute output consumed by vertex fetch; covered by the barrier.
+	pub instance_buffer: vk::Buffer,
+	/// Byte range of `instance_buffer` made visible to vertex fetch.
+	pub instance_size: u64,
+}
+
+/// Compute stage evaluating 4-influence GPU skeletal skinning into the slot's
+/// device-local vertex buffer ahead of the scene raster node.
+pub(crate) struct SceneSkinningDispatch {
+	/// Compute pipeline running `scene_skinning.comp`; owns the push range.
+	pub pipeline: Arc<ComputePipeline>,
+	/// Set 0: bind vertices (0), skin records (1), bone palette (2), out vertices (3).
+	pub descriptor_set: vk::DescriptorSet,
+	/// Raw push constant bytes: skinned vertex record count.
+	pub push_data: [u8; 4],
+	/// Workgroup count along X: `ceil(record_count / 64)`.
+	pub group_count: u32,
+	/// Optional one-time copy seeding `out_buffer` from `bind_buffer` (static +
+	/// bind vertices) when this slot first sees a new `PackedSceneGeometry`.
+	pub pre_copy: Option<(vk::Buffer, vk::Buffer, u64)>,
+	pub bind_buffer: vk::Buffer,
+	pub bind_size: u64,
+	pub records_buffer: vk::Buffer,
+	pub records_size: u64,
+	pub palette_buffer: vk::Buffer,
+	pub palette_size: u64,
+	pub out_buffer: vk::Buffer,
+	pub out_size: u64,
 }
 
 /// Parameters for the optional ground-grid pass inside
 /// [`Device::record_scene_frame`].
 ///
 /// The grid is one procedural quad drawn between opaque and blended meshes.
+#[derive(Clone)]
 pub(crate) struct SceneGridDraw {
 	/// Vertexless scene-grid pipeline with depth test and writes.
 	pub pipeline: vk::Pipeline,
@@ -85,16 +152,192 @@ pub(crate) struct SceneGridDraw {
 	pub push_data: [u8; 112],
 }
 
+#[derive(Clone)]
 pub(crate) struct SceneShadowDraw {
 	pub pipeline: vk::Pipeline,
-	pub push_data: [u8; 128],
+	pub opaque_pipeline: vk::Pipeline,
+	pub projections: [[u8; 64]; image::SCENE_SHADOW_CASCADES],
+	pub layout: SceneShadowLayout,
 }
 
-/// One draw call for the optional selection & hover silhouette mask pass.
+#[derive(Clone, Copy)]
+pub(crate) struct SceneShadowLayout {
+	pub tile_size: u32,
+	pub count: usize,
+}
+
+impl SceneShadowLayout {
+	pub(crate) fn extent(self) -> u32 {
+		if self.count == 1 {
+			self.tile_size
+		} else {
+			self.tile_size * 2
+		}
+	}
+}
+
+/// One draw call for the optional selection & hover silhouette mask pass
+/// (also reused for the optional GPU `R32_UINT` Node-ID pick pass).
+#[derive(Clone)]
 pub(crate) struct SceneSelectionMaskDraw {
 	pub index_start: u32,
 	pub index_count: u32,
+	pub instance: u32,
 	pub push_data: [u8; 128],
+}
+
+/// Optional GPU `R32_UINT` Node-ID pick pass recorded inside `SceneFrameNode`.
+#[derive(Clone)]
+pub(crate) struct ScenePickFrame {
+	pub pipeline: vk::Pipeline,
+	pub draws: Vec<SceneSelectionMaskDraw>,
+	pub color: SceneAttachmentView,
+	pub depth: SceneAttachmentView,
+	pub extent: [u32; 2],
+	pub readback: vk::Buffer,
+}
+
+/// Optional GPU instanced 3D viewport overlay pass (joint spheres, bone
+/// pyramids, and LRA line triads) drawn into the resolved display target with
+/// hardware depth occlusion.
+#[derive(Clone)]
+pub(crate) struct SceneOverlayDraw {
+	pub mesh_pipeline: vk::Pipeline,
+	pub line_pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub push_data: [u8; 96],
+	/// Static unit mesh vertex buffer (`[sphere_verts, bone_verts]`).
+	pub mesh_vertex_buffer: vk::Buffer,
+	/// Static unit mesh index buffer (`[sphere_indices, bone_indices]`).
+	pub mesh_index_buffer: vk::Buffer,
+	/// Dynamic per-instance buffer (`[sphere_instances, bone_instances]`).
+	pub instance_buffer: vk::Buffer,
+	pub sphere_index_count: u32,
+	pub sphere_instance_count: u32,
+	pub bone_index_first: u32,
+	pub bone_index_count: u32,
+	pub bone_vertex_offset: i32,
+	pub bone_instance_first: u32,
+	pub bone_instance_count: u32,
+	/// Optional dynamic vertex buffer of world-space LRA line vertices.
+	pub line_vertex_buffer: vk::Buffer,
+	pub line_vertex_count: u32,
+}
+
+/// One contiguous indirect-draw bucket for `vkCmdDrawIndexedIndirectCount`.
+#[derive(Clone, Copy)]
+pub(crate) struct SceneIndirectBucket {
+	pub cull_back: bool,
+	pub material_index: u32,
+	/// Starting command index inside `indirect_cmds_buf`.
+	pub offset: u32,
+	/// Maximum number of draws in this bucket (`maxDrawCount`).
+	pub max_count: u32,
+	/// Index into `draw_counts_buf` (`countBufferOffset = bucket_index * 4`).
+	pub bucket_index: u32,
+}
+
+/// Per-mip parameters for building the conservative max-depth Hi-Z pyramid.
+#[derive(Clone, Copy)]
+pub(crate) struct SceneHizMipStep {
+	pub descriptor_set: vk::DescriptorSet,
+	pub src_width: u32,
+	pub src_height: u32,
+	pub dst_width: u32,
+	pub dst_height: u32,
+}
+
+/// Hi-Z depth pyramid build pass recorded inside `record_scene_raster`.
+#[derive(Clone)]
+pub(crate) struct SceneHizPass {
+	pub pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub hiz_image: vk::Image,
+	pub mip_levels: u32,
+	pub old_layout: vk::ImageLayout,
+	pub steps: Vec<SceneHizMipStep>,
+}
+
+/// GPU frustum + two-phase Hi-Z occlusion culling & indirect draw compaction.
+#[derive(Clone)]
+pub(crate) struct SceneCullPass {
+	pub pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub phase0_set: vk::DescriptorSet,
+	/// Present when a valid previous-frame Hi-Z pyramid was tested in Phase 0,
+	/// enabling Phase 1 disocclusion rescue against the current frame's Hi-Z.
+	pub phase1_set: Option<vk::DescriptorSet>,
+	pub group_count: u32,
+	pub indirect_buffer: vk::Buffer,
+	pub counts_buffer: vk::Buffer,
+	pub counts_bytes: u64,
+	pub occluded_buffer: vk::Buffer,
+	pub push_data: [u8; 128],
+	pub buckets: Vec<SceneIndirectBucket>,
+}
+
+/// 2-pass GPU compute auto-exposure (256-bin log2 histogram + temporal adapt).
+#[derive(Clone)]
+pub(crate) struct SceneExposurePass {
+	pub hist_pipeline: vk::Pipeline,
+	pub hist_layout: vk::PipelineLayout,
+	pub hist_set: vk::DescriptorSet,
+	pub hist_push: [u8; 16],
+	pub adapt_pipeline: vk::Pipeline,
+	pub adapt_layout: vk::PipelineLayout,
+	pub adapt_set: vk::DescriptorSet,
+	pub adapt_push: [u8; 16],
+	pub hist_buffer: vk::Buffer,
+	pub state_buffer: vk::Buffer,
+	pub init_clear_hist: bool,
+}
+
+/// One downsample or upsample step of the compute bloom pyramid.
+#[derive(Clone, Copy)]
+pub(crate) struct SceneBloomStep {
+	pub descriptor_set: vk::DescriptorSet,
+	pub dst_mip: u32,
+	pub dst_width: u32,
+	pub dst_height: u32,
+	pub push_data: [u8; 32],
+}
+
+/// Split compute post-processing passes executed before the slim resolve pass:
+/// 1-thread sun-flare occlusion, Karis bloom pyramid, half-res SSAO/SSGI +
+/// separable bilateral blur, half-res Hi-Z SSR, and half-res tile-culled DoF.
+#[derive(Clone)]
+pub(crate) struct ScenePostComputePass {
+	pub fx_set: vk::DescriptorSet,
+	pub half_width: u32,
+	pub half_height: u32,
+	pub tile_width: u32,
+	pub tile_height: u32,
+	pub old_fx_layout: vk::ImageLayout,
+	pub old_bloom_layout: vk::ImageLayout,
+	pub fx_images: [vk::Image; 8],
+	pub bloom_image: vk::Image,
+	pub bloom_mips: u32,
+	pub exposure_state_buffer: vk::Buffer,
+	/// Optional 1-thread sun-flare disk occlusion test (`exposure_state[1].x`).
+	pub sun_occ: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 20])>,
+	/// Optional compute Karis bloom downsample + tent upsample pyramid.
+	pub bloom: Option<(vk::Pipeline, vk::PipelineLayout, Vec<SceneBloomStep>)>,
+	/// Optional half-res SSAO/SSGI + optional separable H/V bilateral blur.
+	pub ss_lighting: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 52])>,
+	pub ss_blur: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 44], [u8; 44])>,
+	/// Optional OA DNA halo-tiled `groupshared` single-dispatch fused SSAO/SSGI +
+	/// H/V bilateral blur pipeline (replaces `ss_lighting` + `ss_blur` + 2 barriers).
+	pub ss_fused: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 56], [u32; 3])>,
+	/// Optional closed-loop autotuning `(signature, route)` bracketed around the
+	/// active SS post section (`ss_fused` or split `ss_lighting + ss_blur`).
+	pub ss_route_timing: Option<(u64, crate::runtime::dna::tuning::ObservedRoute)>,
+	/// Live Vulkan timestamp query pool created during `record_scene_frame` for
+	/// `ss_route_timing`.
+	pub(crate) ss_route_timings: Option<std::sync::Arc<timestamp::RouteTimings>>,
+	/// Optional half-res Hi-Z SSR pass.
+	pub ssr: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 112])>,
+	/// Optional half-res 3-stage tile-culled DoF pass.
+	pub dof: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 48])>,
 }
 
 /// Parameters for the HDR → display resolve pass inside
@@ -105,13 +348,29 @@ pub(crate) struct SceneSelectionMaskDraw {
 pub(crate) struct ScenePostDraw<'a> {
 	pub shadow: Option<SceneShadowDraw>,
 	pub selection_mask: Option<(vk::Pipeline, &'a [SceneSelectionMaskDraw])>,
-	/// Optional single-sample G-buffer pipeline for SSR.
+	/// Optional GPU `R32_UINT` Node-ID pick pass (reuses `SceneSelectionMaskDraw`
+	/// with `face_pass = node_index + 1`).
+	pub pick: Option<(vk::Pipeline, &'a [SceneSelectionMaskDraw])>,
+	/// Optional GPU instanced 3D viewport overlay pass (skeletons/joints).
+	pub overlay: Option<SceneOverlayDraw>,
+	/// Optional single-sample G-buffer pipeline for SSR (used when MSAA or
+	/// wireframe cannot emit MRT G-buffer attachments in the main opaque pass).
 	pub gbuffer_pipeline: Option<vk::Pipeline>,
+	/// Optional MRT opaque + cull pipelines emitting HDR + SSR G-buffer in one pass.
+	pub mrt_pipelines: Option<(vk::Pipeline, vk::Pipeline)>,
 	/// Optional single-sample depth-only pipeline for translucent DoF surface depth.
 	pub dof_depth_pipeline: Option<vk::Pipeline>,
+	/// True when DoF reuses single-sample `peel.layers[0]` as translucent depth.
+	pub dof_reuse_peel_depth: bool,
 	pub transparency: Option<(&'a transparency::SceneTransparency, usize)>,
 	pub refraction: bool,
 	pub refraction_depth: bool,
+	/// True when any resolve stage or auto-exposure meter reads HDR mips > 0.
+	pub hdr_mips: bool,
+	/// True when auto-exposure metering needs the deepest HDR mip copied to host.
+	pub meter_copy: bool,
+	/// True when the caller needs full-resolution RGBA8 GPU→host color readback.
+	pub color_readback: bool,
 	/// Hardware raster sample count and resolved depth mode, when enabled.
 	pub multisample: Option<(vk::SampleCountFlags, vk::ResolveModeFlags)>,
 	/// Vertexless scene-post pipeline (no depth, opaque).
@@ -122,6 +381,125 @@ pub(crate) struct ScenePostDraw<'a> {
 	pub descriptor_set: vk::DescriptorSet,
 	/// Raw push constant bytes (must be `SCENE_POST_PUSH_SIZE` long).
 	pub push_data: Vec<u8>,
+	/// Optional Hi-Z depth pyramid build pass.
+	pub hiz: Option<SceneHizPass>,
+	/// Optional GPU frustum + two-phase Hi-Z indirect opaque culling pass.
+	pub cull: Option<SceneCullPass>,
+	/// Optional 2-pass GPU compute auto-exposure histogram & adaptation pass.
+	pub exposure: Option<SceneExposurePass>,
+	/// Optional split compute post-processing passes (bloom, SSAO/SSGI, SSR, DoF, sun-occ).
+	pub post_compute: Option<ScenePostComputePass>,
+}
+
+/// Image/view handles extracted from an owned `RenderAttachment` for a
+/// pass payload — the owning attachment stays in the render target.
+#[derive(Clone, Copy)]
+pub(crate) struct SceneAttachmentView {
+	pub image: vk::Image,
+	pub view: vk::ImageView,
+}
+
+/// One raster frame as executable-graph data — the `GraphNode::Scene`
+/// payload.
+///
+/// `record_scene_frame` resolves attachments, peel layers and layouts on
+/// the host, then packs them here: every image/view, draw list, pipeline
+/// and push record the pass body needs, plus the raw-handle buffer reads
+/// the hazard plan orders against the frame's producers. Recording stays
+/// imperative inside the node — attachment and layout sequencing are
+/// internal — while compute→fetch buffer edges come from the shared
+/// planner.
+#[derive(Clone)]
+pub(crate) struct SceneFrameNode {
+	/// Declared raw-handle buffer accesses — vertex/index/instance fetch
+	/// and uniform reads — joined into the executable hazard plan.
+	pub graphics: Vec<crate::runtime::graph::executable::GraphicsBufferUse>,
+	pub width: u32,
+	pub height: u32,
+	/// Final UNORM display attachment.
+	pub color_image: vk::Image,
+	pub color_view: vk::ImageView,
+	/// Scene depth attachment.
+	pub depth_image: vk::Image,
+	pub depth_view: vk::ImageView,
+	/// Linear HDR scene attachment sampled by the resolve.
+	pub hdr_image: vk::Image,
+	pub hdr_view: vk::ImageView,
+	pub hdr_mip_levels: u32,
+	/// True when this frame must generate HDR mips `1..hdr_mip_levels`.
+	pub hdr_mips: bool,
+	/// True when this frame must copy `color_image` into `readback_buf`.
+	pub color_readback: bool,
+	/// Selection-silhouette mask attachment.
+	pub selection_image: vk::Image,
+	pub selection_view: vk::ImageView,
+	/// Layouts the frame restores its attachments to on completion.
+	pub old_color_layout: vk::ImageLayout,
+	pub old_hdr_layout: vk::ImageLayout,
+	pub old_selection_layout: vk::ImageLayout,
+	pub old_gbuffer_layout: vk::ImageLayout,
+	/// Readback destination for the final color image. When a mip chain
+	/// exists, its tail also holds the deepest HDR mip for exposure metering.
+	pub readback_buf: vk::Buffer,
+	/// `(buffer_offset, width, height)` of the deepest-HDR-mip texel block in
+	/// `readback_buf` for the auto-exposure meter.
+	pub meter_region: Option<(u64, u32, u32)>,
+	/// Vertex-rate then instance-rate vertex buffer bindings.
+	pub vertex_buffers: [vk::Buffer; 2],
+	pub index_buffer: vk::Buffer,
+	/// Display-referred clear decoded to linear for the HDR attachment.
+	pub clear_linear: [f32; 4],
+	pub push_stages: vk::ShaderStageFlags,
+	/// Opaque Surface pipeline, its alpha-blend variant, and the
+	/// hardware back-face-culling variant for `cull_back` draws.
+	pub pipeline: vk::Pipeline,
+	pub blend_pipeline: vk::Pipeline,
+	pub cull_pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub scene_set: vk::DescriptorSet,
+	pub draws: Vec<SceneDrawCmd>,
+	pub grid: Option<SceneGridDraw>,
+	/// Shadow pipeline/push plus the resolved shadow-map image and view.
+	pub shadow: Option<(SceneShadowDraw, SceneAttachmentView)>,
+	/// Prepared depth-peel layers, descriptor sets, and pipelines.
+	pub peel: Option<transparency::PeelFrame>,
+	/// Selection-mask pipeline and owned draws.
+	pub selection: Option<(vk::Pipeline, Vec<SceneSelectionMaskDraw>)>,
+	/// Optional GPU `R32_UINT` Node-ID pick pass.
+	pub pick: Option<ScenePickFrame>,
+	/// Optional GPU instanced 3D viewport overlay pass.
+	pub overlay: Option<SceneOverlayDraw>,
+	/// MSAA sample count/depth mode plus the multisample color and depth
+	/// attachments.
+	pub multisample: Option<(
+		(vk::SampleCountFlags, vk::ResolveModeFlags),
+		[SceneAttachmentView; 2],
+	)>,
+	/// Opaque HDR snapshot for refraction and its mip count.
+	pub refraction: Option<(vk::Image, u32)>,
+	/// Opaque depth snapshot for transmission depth checks.
+	pub refraction_depth: Option<vk::Image>,
+	/// Single-sample G-buffer pipeline and its three attachments.
+	pub gbuffer: Option<(vk::Pipeline, [SceneAttachmentView; 3])>,
+	/// Optional MRT opaque + cull pipelines emitting HDR + SSR G-buffer in one pass.
+	pub mrt_pipelines: Option<(vk::Pipeline, vk::Pipeline)>,
+	/// Translucent DoF depth pipeline and its attachment.
+	pub dof_depth: Option<(vk::Pipeline, SceneAttachmentView)>,
+	/// True when DoF reuses `peel.layers[0]` as translucent depth.
+	pub dof_reuse_peel_depth: bool,
+	/// HDR → display resolve pipeline state.
+	pub post_pipeline: vk::Pipeline,
+	pub post_pipeline_layout: vk::PipelineLayout,
+	pub post_descriptor_set: vk::DescriptorSet,
+	pub post_push_data: Vec<u8>,
+	/// Optional conservative max-depth Hi-Z pyramid build pass.
+	pub hiz: Option<SceneHizPass>,
+	/// Optional GPU frustum + two-phase Hi-Z indirect opaque culling pass.
+	pub cull: Option<SceneCullPass>,
+	/// Optional 2-pass GPU compute auto-exposure histogram & adaptation pass.
+	pub exposure: Option<SceneExposurePass>,
+	/// Optional split compute post-processing passes (bloom, SSAO/SSGI, SSR, DoF, sun-occ).
+	pub post_compute: Option<ScenePostComputePass>,
 }
 
 /// Geometry source for one graphics frame record.

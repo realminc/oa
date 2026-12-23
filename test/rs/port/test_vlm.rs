@@ -1,6 +1,6 @@
 use oa::vlm::{
-	AffineDecomposition, DMat4, DQuat, DVec3, DualQuat, Mat3, Mat4, Quat, Ray, RotationOrder, Vec2,
-	Vec3, Vec4, Viewport, cartesian_to_spherical, catmull_rom, cubic, hermite,
+	AffineDecomposition, DualQuat, Mat3, Mat4, Mat4d, Quat, Quatd, Ray, RotationOrder, Vec2, Vec3,
+	Vec3d, Vec4, Viewport, cartesian_to_spherical, catmull_rom, cubic, hermite,
 	spherical_to_cartesian,
 };
 
@@ -1440,14 +1440,14 @@ fn matrix_accessors_and_products_follow_row_major_layout() {
 
 #[test]
 fn double_precision_handles_large_world_inverse() {
-	let transform = DMat4::try_compose_trs(
-		DVec3 {
+	let transform = Mat4d::try_compose_trs(
+		Vec3d {
 			x: 1.0e12,
 			y: -2.0e12,
 			z: 3.0e12,
 		},
-		DQuat::try_from_axis_angle(
-			DVec3 {
+		Quatd::try_from_axis_angle(
+			Vec3d {
 				x: 0.3,
 				y: 0.5,
 				z: 0.7,
@@ -1455,7 +1455,7 @@ fn double_precision_handles_large_world_inverse() {
 			0.9,
 		)
 		.expect("valid rotation"),
-		DVec3 {
+		Vec3d {
 			x: 2.0,
 			y: 3.0,
 			z: 4.0,
@@ -1833,7 +1833,7 @@ fn fast_path_boundaries_preserve_fail_closed_contracts() {
 	max_m4.m[2][1] = f32::NAN;
 	assert!(!max_m4.is_finite());
 
-	let mut max_dm4 = DMat4::identity();
+	let mut max_dm4 = Mat4d::identity();
 	max_dm4.m[1][3] = f64::MAX;
 	max_dm4.m[2][0] = -f64::MAX;
 	assert!(max_dm4.is_finite());

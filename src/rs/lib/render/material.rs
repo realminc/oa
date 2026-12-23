@@ -262,6 +262,10 @@ pub struct SurfaceMaterial {
 	// ── Shading model ─────────────────────────────────────────────────────────
 	/// Bypass lighting entirely: output is `base + emission`. Default `false`.
 	pub unlit: bool,
+	/// Render both faces: disables backface culling for this material and flips
+	/// the shading normal on backfaces (glTF `doubleSided` semantics). Default
+	/// `false`.
+	pub double_sided: bool,
 
 	// ── UV transform (shared across all maps) ─────────────────────────────────
 	/// UV scale applied before sampling all maps. Default `[1, 1]`.
@@ -314,6 +318,7 @@ impl Default for SurfaceMaterial {
 			alpha_mode: AlphaMode::Opaque,
 			alpha_cutoff: 0.5,
 			unlit: false,
+			double_sided: false,
 			uv_scale: [1.0, 1.0],
 			uv_rotation: 0.0,
 			uv_offset: [0.0, 0.0],

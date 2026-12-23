@@ -20,15 +20,15 @@ mod simd;
 mod spline;
 mod vector;
 
-pub use affine::{AffineDecomposition, DAffineDecomposition, DTrsDecomposition, TrsDecomposition};
-pub use dual_quaternion::{DDualQuat, DualQuat};
-pub use matrix::{DMat3, DMat4, Mat3, Mat4};
-pub use projection::{DViewport, Viewport};
-pub use quaternion::{DQuat, Quat, RotationOrder};
-pub use ray::{DRay, DTriangleIntersection, Ray, TriangleIntersection};
+pub use affine::{AffineDecomposition, AffineDecompositiond, TrsDecomposition, TrsDecompositiond};
+pub use dual_quaternion::{DualQuat, DualQuatd, DualQuatf};
+pub use matrix::{Mat3, Mat3d, Mat3f, Mat4, Mat4d, Mat4f};
+pub use projection::{Viewport, Viewportd};
+pub use quaternion::{Quat, Quatd, Quatf, RotationOrder};
+pub use ray::{Ray, Rayd, TriangleIntersection, TriangleIntersectiond};
 pub use scalar::{Float, degrees, radians};
 pub use spline::{catmull_rom, cubic, hermite};
-pub use vector::{DVec2, DVec3, DVec4, Vec2, Vec3, Vec4};
+pub use vector::{Vec2, Vec2d, Vec2f, Vec3, Vec3d, Vec3f, Vec4, Vec4d, Vec4f};
 
 pub const PI: f32 = std::f32::consts::PI;
 pub const TOLERANCE: f32 = 1.0e-5;

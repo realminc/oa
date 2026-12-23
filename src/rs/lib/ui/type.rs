@@ -1063,6 +1063,8 @@ pub enum UiIcon {
 	Camera,
 	/// Light node kind.
 	Light,
+	/// USD stage container node kind.
+	Stage,
 	/// Visibility-on eye toggle.
 	Eye,
 	/// Visibility-off eye toggle.

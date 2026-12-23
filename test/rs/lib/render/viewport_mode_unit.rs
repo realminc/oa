@@ -5,7 +5,7 @@ fn joint_sphere_shares_lighting_across_opaque_triangle_edges() -> crate::Result<
 	use std::collections::HashMap;
 
 	use crate::{
-		anim::Skeleton,
+		core::Skeleton,
 		imgui::{Context, Display, Rect, Texel, TextureId},
 		render::{Camera, Scene, SceneAnimation, SceneSkeleton},
 		ui::PixelRect,
@@ -310,7 +310,7 @@ fn display_shortcuts_retry_after_render_targets_are_released() -> crate::Result<
 #[test]
 #[ignore = "requires a Vulkan graphics device"]
 fn ground_shadows_composite_behind_model_with_grid_hidden() -> crate::Result<()> {
-	use super::StudioLighting;
+	use super::{ShadowMapResolution, StudioLighting};
 	use crate::{
 		Color, DeviceSelection, Runtime,
 		render::{
@@ -351,26 +351,46 @@ fn ground_shadows_composite_behind_model_with_grid_hidden() -> crate::Result<()>
 		z: 6.0,
 	});
 	camera.look_at(Vec3::default());
-	let render = |ground_shadows, softness, anti_aliasing, mode| -> crate::Result<Vec<u8>> {
+	let render_at = |camera: &Camera,
+	                 resolution,
+	                 ground_shadows,
+	                 softness,
+	                 anti_aliasing,
+	                 mode|
+	 -> crate::Result<Vec<u8>> {
 		renderer.collect()?;
 		renderer.begin_model_viewport(
 			&asset,
-			&camera,
+			camera,
 			mode,
 			None,
 			&ScenePostConfig {
 				enabled: false,
+				tone_mapping: false,
+				exposure_auto: false,
+				exposure: 11.0,
 				msaa_samples: if anti_aliasing { 4 } else { 1 },
 				..Default::default()
 			},
 			StudioLighting {
 				ground_shadows,
 				ground_shadow_softness: softness,
+				shadow_map_resolution: resolution,
 				..Default::default()
 			},
 			Default::default(),
 		)?;
 		renderer.submit_frame()?.consume_readback()
+	};
+	let render = |ground_shadows, softness, anti_aliasing, mode| {
+		render_at(
+			&camera,
+			ShadowMapResolution::K1,
+			ground_shadows,
+			softness,
+			anti_aliasing,
+			mode,
+		)
 	};
 	for anti_aliasing in [false, true] {
 		let without = render(false, 5.0, anti_aliasing, GlbDisplayMode::Rendered)?;
@@ -424,6 +444,51 @@ fn ground_shadows_composite_behind_model_with_grid_hidden() -> crate::Result<()>
 		render(true, 5.0, true, GlbDisplayMode::Textured)?,
 		"inspection modes must bypass the catcher"
 	);
+	let perspective =
+		Camera::new_perspective(camera.position(), Vec3::default(), 40.0, 1.5, 0.1, 25.0);
+	let perspective_alpha = |resolution, enabled| -> crate::Result<Vec<u8>> {
+		Ok(
+			render_at(
+				&perspective,
+				resolution,
+				enabled,
+				5.0,
+				false,
+				GlbDisplayMode::Rendered,
+			)?
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.map(|pixel| pixel[3])
+			.collect(),
+		)
+	};
+	let bare = perspective_alpha(ShadowMapResolution::K1, false)?;
+	let first = perspective_alpha(ShadowMapResolution::K1, true)?;
+	assert!(
+		bare
+			.iter()
+			.zip(&first)
+			.any(|(&bare, &shadow)| bare == 0 && shadow > 16)
+	);
+	for resolution in renderer
+		.supported_shadow_map_resolutions()
+		.into_iter()
+		.skip(1)
+	{
+		let resized = perspective_alpha(resolution, true)?;
+		assert_ne!(
+			first, resized,
+			"{resolution:?} must change the catcher filter footprint"
+		);
+		assert!(
+			bare
+				.iter()
+				.zip(&resized)
+				.any(|(&bare, &shadow)| bare == 0 && shadow > 16)
+		);
+	}
+	assert_eq!(first, perspective_alpha(ShadowMapResolution::K1, true)?);
 	renderer.close()
 }
 
@@ -440,7 +505,7 @@ fn move_scene_node_reorders_reparents_and_keeps_world() -> crate::Result<()> {
 		mesh: SceneMeshId(0),
 		material: None,
 		local_transform: {
-			let mut transform = Transform::default();
+			let mut transform = Transform::new();
 			transform.set_position(Vec3 { x, y: 0.0, z: 0.0 });
 			transform
 		},
@@ -766,30 +831,25 @@ fn msaa_sample_count_switch_recreates_targets_and_pipelines() -> crate::Result<(
 	renderer.close()
 }
 
-#[test]
-#[ignore = "requires a Vulkan graphics device"]
-fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::Result<()> {
-	use super::StudioLighting;
+fn emissive_viewport_fixture(
+	runtime: &crate::Runtime,
+	emitter_position: crate::vlm::Vec3,
+) -> crate::Result<(
+	crate::render::GlbScene,
+	crate::render::Renderer<'_>,
+	crate::render::MaterialId,
+)> {
 	use crate::{
-		Color, DeviceSelection, Runtime,
-		render::{
-			Camera, GlbDisplayMode, Material, Renderer, RendererConfig, ScenePostConfig,
-			compile_scene_packets, load_glb,
-		},
-		vlm::Vec3,
+		Color, Transform,
+		render::{Material, Renderer, RendererConfig, compile_scene_packets, load_glb},
 	};
 
-	let device = std::env::var("OA_TEST_DEVICE_INDEX")
-		.ok()
-		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
-		.unwrap_or_default();
-	let runtime = Runtime::builder().devices(device).build()?;
 	let host = load_glb(concat!(
 		env!("CARGO_MANIFEST_DIR"),
 		"/test/fixtures/render/static-inspection.glb"
 	))?;
 	let (mesh, _) = compile_scene_packets(host.scene())?;
-	let mut asset = host.upload(&runtime)?;
+	let mut asset = host.upload(runtime)?;
 	let material_ids: Vec<_> = asset
 		.scene()
 		.materials
@@ -825,21 +885,28 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 		emitter.emission_color = [1.0, 0.25, 0.05];
 		emitter.emission_scale = 5.0;
 	}
-	// Shift the emitter quads forward along +Z and slightly up so they sit in
-	// the +N hemisphere of the front-facing receiver quads without occluding them.
-	for node_index in 0..asset.scene().nodes.len() {
-		let uses_emitter = asset.scene().nodes[node_index].mesh.0 == 2;
-		if uses_emitter {
-			let node = asset.node_mut(node_index).expect("emitter node");
-			let mut pos = node.local_transform.position();
-			pos.y += 0.35;
-			pos.z += 0.95;
-			node.local_transform.set_position(pos);
+	// Keep one instance of each panel, with the emitter facing the receiver.
+	let mut kept_receiver = false;
+	let mut kept_emitter = false;
+	for index in 0..asset.scene().nodes.len() {
+		let node = asset.node_mut(index).expect("fixture node");
+		node.local_transform = Transform::new();
+		if node.mesh.0 == 0 {
+			continue;
+		}
+		if node.material == Some(material_ids[1]) {
+			node.visible = !kept_emitter;
+			kept_emitter = true;
+			node.local_transform.set_position(emitter_position);
+		} else {
+			node.visible = !kept_receiver;
+			kept_receiver = true;
 		}
 	}
+	assert!(kept_emitter && kept_receiver);
 
 	let renderer = Renderer::new(
-		&runtime,
+		runtime,
 		RendererConfig {
 			width: 192,
 			height: 128,
@@ -851,23 +918,59 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 			..Default::default()
 		},
 	)?;
+	Ok((asset, renderer, material_ids[1]))
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::Result<()> {
+	use super::StudioLighting;
+	use crate::{
+		DeviceSelection, Runtime,
+		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		vlm::Vec3,
+	};
+
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let (asset, renderer, _) = emissive_viewport_fixture(
+		&runtime,
+		Vec3 {
+			x: 0.8,
+			y: 0.0,
+			z: 0.43,
+		},
+	)?;
 	let camera = Camera::new_perspective(
 		Vec3 {
-			x: 0.0,
-			y: 3.0,
-			z: 6.0,
+			x: 0.35,
+			y: 0.0,
+			z: 3.0,
 		},
-		Vec3::default(),
-		35.0,
-		192.0 / 128.0,
-		0.1,
-		25.0,
+		Vec3 {
+			x: 0.35,
+			y: 0.0,
+			z: 0.0,
+		},
+		45.0,
+		1.5,
+		0.05,
+		10.0,
 	);
 	let dark_studio = |emissive_lights: bool| StudioLighting {
-		key: 0.0,
-		fill: 0.0,
-		rim: 0.0,
-		dome: 0.0,
+		env: crate::EnvironmentLight {
+			intensity: 0.0,
+			studio: crate::StudioSkyLight {
+				key: 0.0,
+				fill: 0.0,
+				rim: 0.0,
+				..crate::StudioSkyLight::new()
+			},
+			..crate::EnvironmentLight::new()
+		},
 		shadows: false,
 		ground_shadows: false,
 		use_all_lights: Some(true),
@@ -877,6 +980,8 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 	let base_post = ScenePostConfig {
 		enabled: true,
 		tone_mapping: true,
+		exposure_auto: false,
+		exposure: 10.0,
 		vignette: 0.0,
 		chromatic_aberration: 0.0,
 		ambient_occlusion: false,
@@ -923,8 +1028,12 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 		 (no_proxy=({r0},{b0}), with_proxy=({r1},{b1}))"
 	);
 
-	let shaded_no_proxy = render(GlbDisplayMode::Shaded, base_post, dark_studio(false))?;
-	let shaded_with_proxy = render(GlbDisplayMode::Shaded, base_post, dark_studio(true))?;
+	let shaded_post = ScenePostConfig {
+		exposure: 0.0,
+		..base_post
+	};
+	let shaded_no_proxy = render(GlbDisplayMode::Shaded, shaded_post, dark_studio(false))?;
+	let shaded_with_proxy = render(GlbDisplayMode::Shaded, shaded_post, dark_studio(true))?;
 	assert_ne!(
 		shaded_no_proxy, shaded_with_proxy,
 		"emissive proxy lights must also illuminate Shaded mode when L is active"
@@ -940,11 +1049,6 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 	};
 	let rendered_with_ssgi = render(GlbDisplayMode::Rendered, ssgi_post, dark_studio(false))?;
 	let (r_ssgi, _, b_ssgi) = channel_sums(&rendered_with_ssgi);
-	assert!(
-		r_ssgi > r0 + 500 && (r_ssgi - r0) > (b_ssgi - b0),
-		"SSGI must bounce orange emitter radiance onto nearby geometry \
-		 (no_ssgi=({r0},{b0}), with_ssgi=({r_ssgi},{b_ssgi}))"
-	);
 
 	// 3. Multi-mip HDR bloom produces soft glow on transparent background pixels
 	// outside the emitter silhouette.
@@ -964,6 +1068,153 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 	assert!(
 		halo_pixels > 20,
 		"HDR bloom must cast visible glow outside the emissive silhouette (halo_pixels={halo_pixels})"
+	);
+
+	assert!(
+		r_ssgi > r0 + 500 && (r_ssgi - r0) > (b_ssgi - b0),
+		"SSGI must bounce orange emitter radiance onto nearby geometry \
+		 (no_ssgi=({r0},{b0}), with_ssgi=({r_ssgi},{b_ssgi}))"
+	);
+	renderer.close()
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn physical_viewport_keeps_emissive_bounce_visible() -> crate::Result<()> {
+	use super::StudioLighting;
+	use crate::{
+		DeviceSelection, Runtime,
+		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		vlm::Vec3,
+	};
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	// Put the emitter behind the camera to isolate world-space transport.
+	let (mut asset, renderer, emission_material) = emissive_viewport_fixture(
+		&runtime,
+		Vec3 {
+			x: -0.3,
+			y: 0.0,
+			z: 1.3,
+		},
+	)?;
+	let camera = Camera::new_perspective(
+		Vec3 {
+			x: -0.2,
+			y: 0.0,
+			z: 0.9,
+		},
+		Vec3 {
+			x: -0.2,
+			y: 0.0,
+			z: 0.25,
+		},
+		45.0,
+		1.5,
+		0.05,
+		10.0,
+	);
+	let mut physical = StudioLighting::default();
+	physical.set_environment_kind(crate::EnvironmentLightType::Physical);
+	physical.env.show_dome = false;
+	physical.sync_environment(&runtime)?;
+	let physical_post = ScenePostConfig {
+		enabled: false,
+		exposure_auto: false,
+		exposure: 15.0,
+		tone_mapping: false,
+		..ScenePostConfig::default()
+	};
+	let world_gi_post = ScenePostConfig {
+		world_gi: true,
+		..physical_post
+	};
+	let render = |asset: &crate::render::GlbScene, post| -> crate::Result<Vec<u8>> {
+		renderer.collect()?;
+		renderer.begin_model_viewport(
+			asset,
+			&camera,
+			GlbDisplayMode::Rendered,
+			None,
+			&post,
+			physical.clone(),
+			Default::default(),
+		)?;
+		renderer.submit_frame()?.consume_readback()
+	};
+	let with_emitter = render(&asset, world_gi_post)?;
+	let direct = render(&asset, physical_post)?;
+	asset
+		.surface_material_mut(emission_material)
+		.expect("emitter material")
+		.emission_scale = 0.0;
+	let no_emission = render(&asset, world_gi_post)?;
+	assert_eq!(
+		direct,
+		render(&asset, physical_post)?,
+		"an off-screen emitter must not affect direct shading"
+	);
+	// With no direct sun or emitter bounce (sky dome only + a dark 0.05-albedo
+	// facing panel), raising world_gi_strength from 1.0 to 2.5 must not multiply
+	// or wash out the sky dome ambient.
+	let mut sky_only = physical.clone();
+	sky_only.env.physical.sun_intensity = 0.0;
+	let render_sky = |post| -> crate::Result<Vec<u8>> {
+		renderer.collect()?;
+		renderer.begin_model_viewport(
+			&asset,
+			&camera,
+			GlbDisplayMode::Rendered,
+			None,
+			&post,
+			sky_only.clone(),
+			Default::default(),
+		)?;
+		renderer.submit_frame()?.consume_readback()
+	};
+	let sky_base = render_sky(world_gi_post)?;
+	let sky_boosted = render_sky(ScenePostConfig {
+		world_gi_strength: 2.5,
+		..world_gi_post
+	})?;
+	let (mut covered, mut sky_wash_delta) = (0_u64, 0_u64);
+	for (base, boosted) in sky_base
+		.as_chunks::<4>()
+		.0
+		.iter()
+		.zip(sky_boosted.as_chunks::<4>().0)
+	{
+		if base[3] == 255 {
+			covered += 1;
+			sky_wash_delta += u64::from(boosted[0].abs_diff(base[0]))
+				+ u64::from(boosted[1].abs_diff(base[1]))
+				+ u64::from(boosted[2].abs_diff(base[2]));
+		}
+	}
+	assert!(
+		covered > 100 && sky_wash_delta < covered * 12,
+		"raising world_gi_strength to 2.5 must not wash out sky ambient (covered={covered}, total_rgb_delta={sky_wash_delta})"
+	);
+	let lit_receivers = with_emitter
+		.as_chunks::<4>()
+		.0
+		.iter()
+		.zip(no_emission.as_chunks::<4>().0)
+		.filter(|&(lit, unlit)| {
+			let red = i16::from(lit[0]) - i16::from(unlit[0]);
+			let blue = i16::from(lit[2]) - i16::from(unlit[2]);
+			unlit[3] == 255 && red >= 2 && red - blue >= 2
+		})
+		.count();
+	assert!(
+		lit_receivers > 20,
+		"expected visible warm GI under Physical daylight, got {lit_receivers} receiving pixels; center: lit {:?}, unlit {:?}, direct {:?}",
+		&with_emitter[(64 * 192 + 96) * 4..(64 * 192 + 97) * 4],
+		&no_emission[(64 * 192 + 96) * 4..(64 * 192 + 97) * 4],
+		&direct[(64 * 192 + 96) * 4..(64 * 192 + 97) * 4],
 	);
 
 	renderer.close()
@@ -1059,5 +1310,672 @@ fn navigation_cube_orbit_animations_handle_poles_roll_home_and_ortho() -> crate:
 	finish(&mut orbit);
 	assert!((orbit.camera.position() - home_pos).length() < 1e-3);
 	assert!(orbit.camera.transform().rotation().dot(home_rot).abs() > 0.9999);
+	Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn auto_exposure_does_not_blow_out_a_visible_dome_behind_a_dark_subject() -> crate::Result<()> {
+	use super::StudioLighting;
+	use crate::{
+		DeviceSelection, EnvironmentLightType, Runtime,
+		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		vlm::Vec3,
+	};
+	use std::rc::Rc;
+
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let (mut asset, renderer, _) = emissive_viewport_fixture(
+		&runtime,
+		Vec3 {
+			x: 0.0,
+			y: 0.0,
+			z: 8.0,
+		},
+	)?;
+	let material_ids: Vec<_> = asset
+		.scene()
+		.materials
+		.iter()
+		.map(|material| material.id)
+		.collect();
+	for id in material_ids {
+		let material = asset.surface_material_mut(id).expect("fixture material");
+		material.base_color = [0.005; 3];
+		material.emission_scale = 0.0;
+		material.roughness = 1.0;
+	}
+
+	let mut studio = StudioLighting::default();
+	studio.set_environment_kind(EnvironmentLightType::Image);
+	studio.env.show_dome = true;
+	// Uniform 1000 cd/m² background: exact luminance regardless of orbit or blur.
+	let handle = runtime.handle();
+	let storage = handle.create_storage(&[0u8, 0x3c].repeat(32))?;
+	studio.image_dome = Some((
+		handle.upload_native_hdr_image(&storage, 4, 2)?,
+		1.0,
+		Rc::new(crate::render::gi::GiDomeMap::from_pixels(
+			vec![1.0; 24],
+			4,
+			2,
+			0.0,
+		)),
+	));
+	let camera = Camera::new_perspective(
+		Vec3 {
+			x: 0.0,
+			y: 0.0,
+			z: 6.0,
+		},
+		Vec3::default(),
+		45.0,
+		1.5,
+		0.05,
+		20.0,
+	);
+	let post = ScenePostConfig {
+		enabled: false,
+		exposure_auto: true,
+		tone_mapping: false,
+		..Default::default()
+	};
+	for frame in 0..8 {
+		renderer.collect()?;
+		renderer.begin_model_viewport(
+			&asset,
+			&camera,
+			GlbDisplayMode::Rendered,
+			None,
+			&post,
+			studio.clone(),
+			Default::default(),
+		)?;
+		let rgba = renderer.submit_frame()?.consume_readback()?;
+		let corner = &rgba[..4];
+		assert_eq!(corner[3], 255);
+		assert!(
+			(115..=145).contains(&corner[0]),
+			"frame {frame}: visible dome should stay near the metered midtone, got {corner:?} at exposure {}",
+			renderer.resolved_exposure(),
+		);
+	}
+	renderer.close()
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn auto_exposure_physical_converges_without_oscillation() -> crate::Result<()> {
+	use super::StudioLighting;
+	use crate::{
+		DeviceSelection, EnvironmentLightType, Runtime,
+		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		vlm::Vec3,
+	};
+
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let (asset, renderer, _) = emissive_viewport_fixture(
+		&runtime,
+		Vec3 {
+			x: 0.0,
+			y: 0.0,
+			z: 4.0,
+		},
+	)?;
+	let mut studio = StudioLighting::default();
+	studio.set_environment_kind(EnvironmentLightType::Physical);
+	studio.env.show_dome = true;
+	studio.sync_environment(&runtime)?;
+	let mut post = ScenePostConfig {
+		enabled: true,
+		exposure_auto: true,
+		bloom: 0.25,
+		sun_flare: true,
+		..Default::default()
+	};
+	let mut evs = Vec::with_capacity(10);
+	for frame in 0..10 {
+		let angle = frame as f32 * 0.03;
+		let camera = Camera::new_perspective(
+			Vec3 {
+				x: angle.sin() * 4.0,
+				y: 0.4,
+				z: angle.cos() * 4.0,
+			},
+			Vec3::default(),
+			45.0,
+			1.5,
+			0.05,
+			40.0,
+		);
+		renderer.collect()?;
+		renderer.begin_model_viewport(
+			&asset,
+			&camera,
+			GlbDisplayMode::Rendered,
+			None,
+			&post,
+			studio.clone(),
+			Default::default(),
+		)?;
+		let resolved = renderer.resolved_exposure();
+		let ev = -resolved.log2();
+		// Mirror the live adapted EV into `post.exposure` just like
+		// `viewport_mode.rs` does — this must NOT trip `scene_fp` and snap
+		// GPU adaptation back to the analytic estimate.
+		post.exposure = ev;
+		let _rgba = renderer.submit_frame()?.consume_readback()?;
+		evs.push(ev);
+	}
+	for window in evs[5..].windows(2) {
+		let delta = (window[1] - window[0]).abs();
+		assert!(
+			delta < 0.15,
+			"Physical auto-exposure should settle without oscillating; EV sequence = {evs:?}"
+		);
+	}
+	renderer.close()
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn environment_dome_follows_source_and_visibility() -> crate::Result<()> {
+	use super::StudioLighting;
+	use crate::{
+		Color, DeviceSelection, Runtime,
+		render::{
+			Camera, EnvironmentLightType, GlbDisplayMode, Renderer, RendererConfig, ScenePostConfig,
+			compile_scene_packets, load_glb,
+		},
+		vlm::Vec3,
+	};
+
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let host = load_glb(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/test/fixtures/render/static-inspection.glb"
+	))?;
+	let (mesh, _) = compile_scene_packets(host.scene())?;
+	let asset = host.upload(&runtime)?;
+	let renderer = Renderer::new(
+		&runtime,
+		RendererConfig {
+			width: 192,
+			height: 128,
+			clear_color: Color::new(0.0, 0.0, 0.0, 0.0),
+			max_vertex_count: mesh.vertices.len() as u32,
+			max_index_count: mesh.indices.len() as u32,
+			max_materials_per_scene: 2,
+			target_slot_count: 1,
+			..Default::default()
+		},
+	)?;
+
+	// Camera faces +X at the horizon so the whole frame is dome: top half is
+	// upper-hemisphere sky, bottom half the ground fade.
+	let camera = Camera::new_perspective(
+		Vec3 {
+			x: 0.0,
+			y: 1.0,
+			z: 0.0,
+		},
+		Vec3 {
+			x: 5.0,
+			y: 1.0,
+			z: 0.0,
+		},
+		60.0,
+		1.5,
+		0.1,
+		100.0,
+	);
+	// Fixed exposure per environment (`ev` in stops): the auto-exposure
+	// meter normalizes the dome-intensity and lobe differences this test
+	// asserts on by design.
+	let sample = |studio: &mut StudioLighting, mode, ev: f32| -> crate::Result<([u8; 4], [u8; 4])> {
+		studio.sync_environment(&runtime)?;
+		renderer.collect()?;
+		renderer.begin_model_viewport(
+			&asset,
+			&camera,
+			mode,
+			None,
+			&ScenePostConfig {
+				enabled: false,
+				exposure_auto: false,
+				exposure: ev,
+				tone_mapping: false,
+				msaa_samples: 1,
+				..Default::default()
+			},
+			studio.clone(),
+			Default::default(),
+		)?;
+		let rgba = renderer.submit_frame()?.consume_readback()?;
+		let pixel = |y: usize| {
+			let offset = (y * 192 + 96) * 4;
+			rgba[offset..offset + 4].try_into().unwrap()
+		};
+		Ok((pixel(8), pixel(96)))
+	};
+
+	let mut studio = StudioLighting::default();
+	let rendered = GlbDisplayMode::Rendered;
+	let textured = GlbDisplayMode::Textured;
+	studio.set_environment_kind(EnvironmentLightType::Physical);
+	let (physical, _) = sample(&mut studio, rendered, 14.0)?;
+	assert_eq!(physical[3], 255);
+	assert!(physical[2] > physical[0] && physical[0] > 0, "{physical:?}");
+
+	// Image without an EXR must use the canvas even with Show Dome enabled.
+	studio.set_environment_kind(EnvironmentLightType::Image);
+	studio.env.show_dome = true;
+	assert_eq!(sample(&mut studio, rendered, 0.0)?.0, [0; 4]);
+	assert!(!studio.has_environment());
+
+	// Use a uniform linear red panorama so it is distinct from either bake.
+	let red_rgba16f = [0, 0x3c, 0, 0, 0, 0, 0, 0x3c];
+	let handle = runtime.handle();
+	let storage = handle.create_storage(&red_rgba16f.repeat(8))?;
+	studio.image_dome = Some((
+		handle.upload_native_hdr_image(&storage, 4, 2)?,
+		1.0,
+		std::rc::Rc::new(crate::render::gi::GiDomeMap::from_pixels(
+			[1.0, 0.0, 0.0].repeat(8),
+			4,
+			2,
+			0.0,
+		)),
+	));
+	let (image, _) = sample(&mut studio, rendered, 0.0)?;
+	// Tone mapping can desaturate the red highlight at full dome intensity.
+	assert_eq!(image[3], 255);
+	assert!(image[0] > image[1], "{image:?}");
+	assert_eq!(image[1], image[2]);
+	studio.env.intensity = 0.35;
+	let (dimmed, _) = sample(&mut studio, rendered, 0.0)?;
+	assert!(image[0] > dimmed[0], "{image:?} vs {dimmed:?}");
+	assert_eq!(dimmed[1..], [0, 0, 255]);
+	studio.env.intensity = 1.0;
+
+	studio.set_environment_kind(EnvironmentLightType::Studio);
+	assert!(studio.env.show_dome);
+	studio.env.show_dome = true;
+	let (sky, ground) = sample(&mut studio, rendered, 8.0)?;
+	assert_eq!(sky[3], 255);
+	assert!(sky[0] > ground[0], "{sky:?} vs {ground:?}");
+	assert_ne!(sky, image);
+	let baked = studio.baked_dome.as_ref().unwrap().1.clone();
+
+	studio.env.show_dome = false;
+	assert_eq!(sample(&mut studio, rendered, 8.0)?.0, [0; 4]);
+	studio.env.show_dome = true;
+	assert_eq!(sample(&mut studio, textured, 8.0)?, (sky, ground));
+
+	let original_rig = studio.env.studio;
+	let neutral_rig = crate::StudioSkyLight {
+		key_color: [1.0, 0.0, 0.0],
+		fill_color: [0.0, 1.0, 0.0],
+		rim_color: [0.0, 0.0, 1.0],
+		key_lobe_intensity: 0.0,
+		fill_lobe_intensity: 0.0,
+		rim_lobe_intensity: 0.0,
+		..original_rig
+	};
+	studio.env.blur = 1.0;
+	studio.env.studio = neutral_rig;
+	let (untinted, _) = sample(&mut studio, textured, 8.0)?;
+	for (channel, rig) in [
+		crate::StudioSkyLight {
+			key_lobe_intensity: 1000.0,
+			..neutral_rig
+		},
+		crate::StudioSkyLight {
+			fill_lobe_intensity: 1000.0,
+			..neutral_rig
+		},
+		crate::StudioSkyLight {
+			rim_lobe_intensity: 1000.0,
+			..neutral_rig
+		},
+	]
+	.into_iter()
+	.enumerate()
+	{
+		studio.env.studio = rig;
+		let (tinted, _) = sample(&mut studio, textured, 8.0)?;
+		assert!(
+			tinted[channel] > untinted[channel],
+			"{untinted:?} vs {tinted:?}"
+		);
+		for other in (0..4).filter(|&other| other != channel) {
+			assert_eq!(tinted[other], untinted[other], "{untinted:?} vs {tinted:?}");
+		}
+	}
+	studio.env.studio = original_rig;
+	studio.env.blur = 0.0;
+	assert!(std::rc::Rc::ptr_eq(
+		&studio.baked_dome.as_ref().unwrap().1,
+		&baked
+	));
+
+	studio.set_environment_kind(EnvironmentLightType::Physical);
+	assert_eq!(sample(&mut studio, textured, 14.0)?.0, physical);
+	studio.set_environment_kind(EnvironmentLightType::Image);
+	assert!(studio.env.show_dome);
+	studio.use_all_lights = Some(false);
+	assert_eq!(sample(&mut studio, rendered, 0.0)?.0, image);
+	studio.env.show_dome = false;
+	assert_eq!(sample(&mut studio, rendered, 0.0)?.0, [0; 4]);
+
+	// With the grid and vignette off, the Viewer must still submit a
+	// background-only frame, then clear it when Show Dome is switched off.
+	let mut viewport = ModelMode::open_empty(
+		&runtime,
+		crate::ui::PixelRect {
+			x: 0,
+			y: 0,
+			w: 192,
+			h: 128,
+		},
+		Default::default(),
+		None,
+	)?;
+	{
+		let mut view = viewport.content.view();
+		if let Some(frame) = view.frame.take() {
+			frame.producer().wait()?;
+		}
+		view.show_grid = false;
+		view.post.vignette = 0.0;
+		view.studio.env.show_dome = true;
+		view.dirty = true;
+	}
+	viewport.update_frame()?;
+	{
+		let mut view = viewport.content.view();
+		let rgba = view
+			.frame
+			.take()
+			.expect("dome-only frame")
+			.consume_readback()?;
+		assert_eq!(rgba[3], 255);
+		view.studio.env.show_dome = false;
+		view.dirty = true;
+	}
+	viewport.update_frame()?;
+	assert!(viewport.content.view().frame.is_none());
+	Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn model_import_merges_repeated_files_under_namespaces() -> crate::Result<()> {
+	use std::path::Path;
+
+	use super::{PixelRect, Runtime};
+
+	let runtime = Runtime::builder()
+		.devices(crate::DeviceSelection::Index(0))
+		.build()?;
+	let path =
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/render/static-inspection.glb");
+	let rect = PixelRect::new(0, 0, 320, 240);
+	let mut model = ModelMode::open(&runtime, &path, rect, Default::default(), None)?;
+	let nodes = model.content.view().asset.scene().nodes.len();
+	let bounds = model.content.view().bounds;
+	model.import_model(&path)?;
+	model.import_model(&path)?;
+	{
+		let view = model.content.view();
+		assert_eq!(view.asset.scene().nodes.len(), nodes * 3);
+		assert!(
+			view.asset.scene().nodes[nodes..nodes * 2]
+				.iter()
+				.all(|node| node.name.starts_with("static_inspection:")),
+			"first import is not under the file namespace"
+		);
+		assert!(
+			view.asset.scene().nodes[nodes * 2..]
+				.iter()
+				.all(|node| node.name.starts_with("static_inspection_2:")),
+			"second import did not get a suffixed namespace"
+		);
+	}
+	model.update_frame()?;
+	// Importing the same file again keeps the existing bounds (same geometry).
+	assert_eq!(model.content.view().bounds, bounds);
+	model.close()
+}
+
+#[test]
+fn scene_camera_seeds_orbit_view() -> crate::Result<()> {
+	use super::{Aabb, CameraNavigationConfig, Orbit, Vec3};
+	use crate::{
+		Transform,
+		render::{Scene, SceneCamera, SceneMeshId, SceneNode, SceneNodeId, SceneProjection},
+	};
+
+	let bounds = Aabb {
+		min: Vec3 {
+			x: -1.0,
+			y: -1.0,
+			z: -1.0,
+		},
+		max: Vec3 {
+			x: 1.0,
+			y: 1.0,
+			z: 1.0,
+		},
+	};
+	let mut orbit = Orbit::fit(
+		bounds,
+		1.0,
+		Vec3 {
+			x: 0.0,
+			y: 0.0,
+			z: 1.0,
+		},
+		bounds,
+		(60.0, CameraNavigationConfig::default()),
+	)?;
+
+	// Camera at (0, 2, 5), pitched so −Z passes the origin.
+	let mut cam_node = SceneNode {
+		id: SceneNodeId(1),
+		name: "shot".into(),
+		parent: SceneNodeId(0),
+		mesh: SceneMeshId(0),
+		material: None,
+		local_transform: Transform::new(),
+		visible: true,
+	};
+	cam_node.local_transform.set_position(Vec3 {
+		x: 0.0,
+		y: 2.0,
+		z: 5.0,
+	});
+	let pitch = (-(2.0_f32 / 5.0)).atan().to_degrees();
+	cam_node.local_transform.set_rotation_degrees(
+		Vec3 {
+			x: pitch,
+			y: 0.0,
+			z: 0.0,
+		},
+		crate::vlm::RotationOrder::Xyz,
+	);
+	let scene = Scene {
+		nodes: vec![cam_node],
+		..Scene::default()
+	};
+	let scene_cam = SceneCamera {
+		node: SceneNodeId(1),
+		name: "shot".into(),
+		projection: SceneProjection::Perspective,
+		focal_length_mm: 35.0,
+		sensor_width_mm: 24.0,
+		sensor_height_mm: 18.0,
+		clip_near: 0.5,
+		clip_far: 500.0,
+	};
+	orbit.apply_scene_camera(&scene, &scene_cam)?;
+
+	let pos = orbit.camera.position();
+	assert!(
+		(pos
+			- Vec3 {
+				x: 0.0,
+				y: 2.0,
+				z: 5.0
+			})
+		.length()
+			< 1.0e-5
+	);
+	// View direction (camera-forward = local −Z) aims at the origin.
+	let view = orbit.camera.transform().forward();
+	let aim = (Vec3::default() - pos)
+		.try_normalized()
+		.ok_or(crate::Error::invalid_argument("zero aim"))?;
+	assert!((view - aim).length() < 1.0e-3);
+	// Lens: fov_y = 2·atan(sensor_h / (2·focal)).
+	let expected_fov = (2.0_f32 * (18.0_f32 / 70.0).atan()).to_degrees();
+	assert!((orbit.camera.effective_fov_y() - expected_fov).abs() < 1.0e-3);
+	// The pivot lands one fit radius ahead along the view direction.
+	assert!(orbit.pivot.z < 5.0);
+	assert!((orbit.pivot - (pos + view * orbit.radius)).length() < 1.0e-4);
+
+	// A dangling node reference errors rather than guessing.
+	let mut orphan = scene_cam.clone();
+	orphan.node = SceneNodeId(9);
+	assert!(orbit.apply_scene_camera(&scene, &orphan).is_err());
+	Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn gpu_instanced_skeleton_overlay_renders_joints_and_bones() -> crate::Result<()> {
+	use super::{
+		SceneSelectionHighlight, SkeletonOverlayOptions, StudioLighting, build_skeleton_overlay_payload,
+	};
+	use crate::{
+		Color, DeviceSelection, Runtime,
+		core::Skeleton,
+		render::{
+			Camera, GlbDisplayMode, Renderer, RendererConfig, Scene, SceneAnimation, ScenePostConfig,
+			SceneSkeleton,
+		},
+		vlm::{Mat4, Vec3},
+	};
+	let runtime = Runtime::builder()
+		.devices(DeviceSelection::Index(0))
+		.build()?;
+	let mut child_local = Mat4::identity();
+	child_local.m[3][1] = 1.0;
+	let (skeleton, _) = Skeleton::from_usd_paths(
+		1,
+		"Rig",
+		&["root".into(), "root/child".into()],
+		None,
+		Some(&[Mat4::identity(), child_local]),
+	)?;
+	let mut animation = SceneAnimation::default();
+	animation.skeletons.push(SceneSkeleton {
+		skeleton,
+		root_node: None,
+		joint_nodes: vec![Some(0), Some(1)],
+		joint_display_radii: vec![0.12, 0.12],
+		rest_scale: 1.0,
+		joint_bind_frames: Vec::new(),
+		active_clip: None,
+	});
+	animation.finalize(&Scene::default());
+
+	let mut camera = Camera::new_perspective(
+		Vec3 {
+			x: 0.0,
+			y: 0.5,
+			z: 3.0,
+		},
+		Vec3 {
+			x: 0.0,
+			y: 0.5,
+			z: 0.0,
+		},
+		45.0,
+		1.0,
+		0.1,
+		50.0,
+	);
+	camera.look_at(Vec3 {
+		x: 0.0,
+		y: 0.5,
+		z: 0.0,
+	});
+
+	let mut opts = SkeletonOverlayOptions::new();
+	opts.primary_node = Some(0);
+	opts.show_joint_axes = true;
+	let payload = build_skeleton_overlay_payload(&animation, &camera, 1.0, opts)
+		.expect("non-empty skeleton overlay payload");
+	assert_eq!(payload.sphere_instances.len(), 2);
+	assert_eq!(payload.bone_instances.len(), 1);
+	assert!(!payload.line_vertices.is_empty());
+
+	let asset = crate::render::load_glb(
+		std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("test/fixtures/render/static-inspection.glb"),
+	)?
+	.upload(&runtime)?;
+	let renderer = Renderer::new(
+		&runtime,
+		RendererConfig {
+			width: 128,
+			height: 128,
+			target_slot_count: 1,
+			max_vertex_count: 1024,
+			max_index_count: 4096,
+			max_materials_per_scene: 4,
+			clear_color: Color::new(0.0, 0.0, 0.0, 0.0),
+			..Default::default()
+		},
+	)?;
+	let mut studio = StudioLighting::for_model_viewport();
+	studio.sync_environment(&runtime)?;
+	renderer.begin_model_viewport_with_overlay(
+		&asset,
+		&camera,
+		GlbDisplayMode::Shaded,
+		None,
+		&ScenePostConfig::default(),
+		studio,
+		SceneSelectionHighlight::default(),
+		Some(payload),
+	)?;
+	let frame = renderer.submit_frame()?;
+	assert!(frame.has_gpu_overlay());
+	let pixels = frame.consume_readback()?;
+	let lit_pixels = pixels
+		.as_chunks::<4>()
+		.0
+		.iter()
+		.filter(|px| px[3] > 200 && (px[0] > 40 || px[1] > 40 || px[2] > 40))
+		.count();
+	assert!(
+		lit_pixels > 50,
+		"expected GPU instanced skeleton overlay pixels, got {lit_pixels}"
+	);
+	renderer.close()?;
 	Ok(())
 }

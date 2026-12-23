@@ -130,7 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 		anilm.add_option(
 			"--preset",
 			|a: &mut Args| &mut a.anilm.preset,
-			"train: named architecture preset: tiny|small|demo-4m|medium|medium-9m|large",
+			"train: named architecture preset: tiny|small|cmp-4m|medium|medium-8m|large",
 		);
 		anilm.add_option(
 			"--config",

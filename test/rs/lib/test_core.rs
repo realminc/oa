@@ -26,6 +26,8 @@ mod env_flag;
 mod filesystem;
 #[path = "core/test_image.rs"]
 mod image;
+#[path = "core/test_joint.rs"]
+mod joint;
 #[path = "core/test_log_metrics.rs"]
 mod log_metrics;
 #[path = "core/test_mapped_file.rs"]
@@ -34,8 +36,14 @@ mod mapped_file;
 mod memory;
 #[path = "core/test_perf_stat.rs"]
 mod perf_stat;
+
+#[path = "core/test_skeleton.rs"]
+mod skeleton;
 #[path = "core/test_time.rs"]
 mod time;
+
+#[path = "core/test_track.rs"]
+mod track;
 #[path = "core/test_transform.rs"]
 mod transform;
 #[path = "core/test_validation.rs"]

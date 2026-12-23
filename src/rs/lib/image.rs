@@ -30,7 +30,7 @@ pub use image::{Image, ImageFormat, ImageLayout};
 
 pub use codec::{
 	ImageCodec, can_decode, can_encode, decode_file, decode_file_on, decode_memory, decode_memory_on,
-	encode, save_file, save_rgba_file,
+	encode, encode_rgba, save_file, save_rgba_file,
 };
 pub use color::{
 	ColorConversion, ColorMap, NormalizationConfig, apply_color_map, convert_color, cvt_color,

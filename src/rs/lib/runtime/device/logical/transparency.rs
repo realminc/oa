@@ -10,7 +10,7 @@ use crate::{Error, Result, runtime::Device};
 
 use super::{
 	SceneDrawCmd,
-	image::{PEEL_DEPTH_USAGE, RenderAttachment, RenderTarget},
+	image::{RenderAttachment, RenderTarget, SAMPLED_SCENE_DEPTH_USAGE},
 	pipeline::{
 		GraphicsBlend, GraphicsDepth, GraphicsLayoutSource, GraphicsPipeline, GraphicsPipelineDesc,
 		render::{RENDER_DEPTH_FORMAT, SurfaceDescriptorLayouts, surface_pipeline_desc},
@@ -35,7 +35,6 @@ struct Pipelines {
 pub(crate) struct SceneTransparency {
 	device: Arc<Device>,
 	scene_layout: vk::DescriptorSetLayout,
-	material_layout: vk::DescriptorSetLayout,
 	pipelines: Rc<Pipelines>,
 	/// `[select, composite]` pairs per MSAA sample count, built on first use.
 	msaa_pipelines: RefCell<HashMap<u32, Rc<Pipelines>>>,
@@ -137,7 +136,6 @@ impl SceneTransparency {
 		let pipelines = Self::create_pipelines(
 			device,
 			layouts.scene_layout,
-			layouts.material_layout,
 			descriptors.layout,
 			vk::SampleCountFlagBits::_1_BIT,
 			include_bytes!(concat!(
@@ -149,7 +147,6 @@ impl SceneTransparency {
 		Ok(Self {
 			device: Arc::clone(device),
 			scene_layout: layouts.scene_layout,
-			material_layout: layouts.material_layout,
 			pipelines: Rc::new(pipelines),
 			msaa_pipelines: RefCell::new(HashMap::new()),
 			descriptors,
@@ -160,12 +157,11 @@ impl SceneTransparency {
 	fn create_pipelines(
 		device: &Device,
 		scene_layout: vk::DescriptorSetLayout,
-		material_layout: vk::DescriptorSetLayout,
 		peel_layout: vk::DescriptorSetLayout,
 		samples: vk::SampleCountFlags,
 		fragment_spv: &'static [u8],
 	) -> Result<Pipelines> {
-		let mut desc = surface_pipeline_desc(scene_layout, material_layout);
+		let mut desc = surface_pipeline_desc(scene_layout);
 		let cache = device.pipeline_cache()?;
 		let create_pipeline = |desc: &GraphicsPipelineDesc| {
 			GraphicsPipeline::create(
@@ -205,7 +201,6 @@ impl SceneTransparency {
 		let pipelines = Rc::new(Self::create_pipelines(
 			&self.device,
 			self.scene_layout,
-			self.material_layout,
 			self.descriptors.layout,
 			samples,
 			include_bytes!(concat!(
@@ -254,13 +249,13 @@ impl SceneTransparency {
 		Ok(count)
 	}
 
-	pub(in crate::runtime) fn frame<'a>(
-		&'a self,
-		target: &'a RenderTarget,
+	pub(in crate::runtime) fn frame(
+		&self,
+		target: &RenderTarget,
 		slot: usize,
 		count: usize,
 		samples: Option<vk::SampleCountFlags>,
-	) -> Result<PeelFrame<'a>> {
+	) -> Result<PeelFrame> {
 		let pipelines = match samples {
 			Some(samples) => self
 				.msaa_pipelines
@@ -273,8 +268,15 @@ impl SceneTransparency {
 		let first = slot * LAYER_LIMIT;
 		Ok(PeelFrame {
 			pipelines,
-			layers: target.peel_depths(count),
-			sets: &self.descriptors.sets[first..first + count],
+			layers: target
+				.peel_depths(count)
+				.iter()
+				.map(|layer| PeelLayer {
+					image: layer.image,
+					view: layer.view,
+				})
+				.collect(),
+			sets: self.descriptors.sets[first..first + count].to_vec(),
 			solid_image: if samples.is_some() {
 				target
 					.msaa
@@ -288,14 +290,25 @@ impl SceneTransparency {
 	}
 }
 
-pub(in crate::runtime) struct PeelFrame<'a> {
+/// Image/view pair for one prepared depth-peel layer. Owned so the frame
+/// payload can live inside an executable-graph node.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct PeelLayer {
+	pub(in crate::runtime) image: vk::Image,
+	pub(in crate::runtime) view: vk::ImageView,
+}
+
+/// Owned peel-layer data for one frame: pipelines, layer attachments, the
+/// descriptor sets binding each previous layer, and the opaque-depth image.
+#[derive(Clone)]
+pub(in crate::runtime) struct PeelFrame {
 	pipelines: Rc<Pipelines>,
-	pub(in crate::runtime) layers: &'a [RenderAttachment],
-	sets: &'a [vk::DescriptorSet],
+	pub(in crate::runtime) layers: Vec<PeelLayer>,
+	sets: Vec<vk::DescriptorSet>,
 	solid_image: vk::Image,
 }
 
-impl PeelFrame<'_> {
+impl PeelFrame {
 	pub(in crate::runtime) fn composite(&self) -> &GraphicsPipeline {
 		&self.pipelines.composite
 	}
@@ -343,7 +356,7 @@ impl PeelFrame<'_> {
 		.set_dst_access_mask(sample_read)])?;
 		let select = &self.pipelines.select;
 		unsafe { device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, select.raw()) }?;
-		for (index, (layer, &set)) in self.layers.iter().zip(self.sets).enumerate() {
+		for (index, (layer, &set)) in self.layers.iter().zip(&self.sets).enumerate() {
 			barrier(&[transition(
 				layer.image,
 				vk::ImageLayout::UNDEFINED,
@@ -375,11 +388,14 @@ impl PeelFrame<'_> {
 					cmd,
 					vk::PipelineBindPoint::GRAPHICS,
 					select.layout(),
-					2,
+					1,
 					&[set],
 					&[],
 				)?;
-				for draw in draws.iter().filter(|draw| draw.is_blend) {
+				for draw in draws
+					.iter()
+					.filter(|draw| draw.is_blend && draw.camera_visible)
+				{
 					let mut push_data = draw.push_data;
 					push_data[PEEL_PREVIOUS_OFFSET..PEEL_PREVIOUS_OFFSET + 4]
 						.copy_from_slice(&u32::from(index != 0).to_le_bytes());
@@ -424,7 +440,7 @@ impl Device {
 			.set_format(RENDER_DEPTH_FORMAT)
 			.set_type(vk::ImageType::_2D)
 			.set_tiling(vk::ImageTiling::OPTIMAL)
-			.set_usage(PEEL_DEPTH_USAGE);
+			.set_usage(SAMPLED_SCENE_DEPTH_USAGE);
 		let mut result = vk::ImageFormatProperties2::new();
 		let supported = unsafe {
 			self
@@ -439,7 +455,7 @@ impl Device {
 			&& properties.sample_counts.contains(samples)
 	}
 
-	/// Bind one Surface material and issue its indexed draw.
+	/// Push constants and issue one indexed Surface draw (material is indexed via set 0).
 	pub(in crate::runtime) unsafe fn record_surface_draw(
 		&self,
 		cmd: vk::CommandBuffer,
@@ -455,15 +471,7 @@ impl Device {
 				0,
 				push_data,
 			)?;
-			self.cmd_bind_descriptor_sets(
-				cmd,
-				vk::PipelineBindPoint::GRAPHICS,
-				layout,
-				1,
-				&[draw.material_set],
-				&[],
-			)?;
-			self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, 0)?;
+			self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, draw.instance)?;
 		}
 		Ok(())
 	}

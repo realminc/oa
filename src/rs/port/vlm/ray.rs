@@ -20,8 +20,8 @@ pub struct TriangleIntersection<T: Float = f32> {
 	pub distance: T,
 }
 
-pub type DRay = Ray<f64>;
-pub type DTriangleIntersection = TriangleIntersection<f64>;
+pub type Rayd = Ray<f64>;
+pub type TriangleIntersectiond = TriangleIntersection<f64>;
 
 impl<T: Float> Ray<T> {
 	/// Normalizes `direction`, returning `None` for a degenerate or

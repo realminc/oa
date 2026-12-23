@@ -11,6 +11,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct MenuActions {
 	pub(super) open_file: bool,
+	pub(super) import_file: bool,
 	pub(super) fit_to_window: bool,
 	pub(super) quit: bool,
 }
@@ -35,6 +36,16 @@ pub(super) fn draw(
 			font_size,
 		) {
 			actions.open_file = true;
+		}
+		if frame.menu_item(
+			"Import…",
+			"",
+			false,
+			matches!(media, MediaState::Model(_)),
+			font,
+			font_size,
+		) {
+			actions.import_file = true;
 		}
 		if frame.menu_item("Quit", "", false, true, font, font_size) {
 			actions.quit = true;
@@ -193,6 +204,15 @@ pub(super) fn draw(
 				) {
 					config.camera_preset = preset;
 					model.set_camera_preset(preset);
+				}
+			}
+			let labels = model.scene_camera_labels();
+			if !labels.is_empty() {
+				frame.separator(font);
+				for (index, label) in labels.iter().enumerate() {
+					if frame.menu_item(label, "", false, true, font, font_size) {
+						model.apply_scene_camera(index);
+					}
 				}
 			}
 		});

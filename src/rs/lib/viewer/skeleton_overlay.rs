@@ -79,14 +79,18 @@ impl JointHighlight {
 		}
 	}
 
-	fn edge_rgba(self, alpha: f32) -> u32 {
+	fn edge_rgb(self) -> [f32; 3] {
 		match self {
-			// Crisp opaque ridge edges matching the solid Unreal bone/sphere finish.
-			Self::Normal => col_from_f32([0.62, 0.65, 0.70, alpha]),
-			Self::Hovered => col_from_f32([0.85, 0.96, 1.0, alpha]),
-			Self::Selected => col_from_f32([0.66, 0.98, 0.80, alpha]),
-			Self::Primary => col_from_f32([1.0, 0.88, 0.45, alpha]),
+			Self::Normal => [0.62, 0.65, 0.70],
+			Self::Hovered => [0.85, 0.96, 1.0],
+			Self::Selected => [0.66, 0.98, 0.80],
+			Self::Primary => [1.0, 0.88, 0.45],
 		}
+	}
+
+	fn edge_rgba(self, alpha: f32) -> u32 {
+		let [r, g, b] = self.edge_rgb();
+		col_from_f32([r, g, b, alpha])
 	}
 }
 
@@ -704,6 +708,196 @@ pub fn draw_skeletons(
 		}
 	}
 	frame.pop_clip_rect();
+}
+
+/// Build GPU instanced 3D skeleton overlay records (joint spheres, tapered
+/// octahedral bone pyramids, and LRA line triads) matching [`draw_skeletons`]
+/// 1:1 in geometry and Unreal Persona shading, without CPU triangle projection
+/// or per-facet sorting.
+pub(crate) fn build_skeleton_overlay_payload(
+	animation: &SceneAnimation,
+	camera: &Camera,
+	scale: f32,
+	opts: SkeletonOverlayOptions<'_>,
+) -> Option<crate::render::renderer::SceneOverlayPayload> {
+	if !animation.has_skeletons() {
+		return None;
+	}
+	let cam_tr = camera.transform();
+	let cam_right = cam_tr.right();
+	let cam_up = cam_tr.up();
+	let cam_back = -cam_tr.forward();
+	let key_dir = (cam_right * 0.45 + cam_up * 0.70 + cam_back * 0.55)
+		.try_normalized()
+		.unwrap_or(cam_back);
+	let fill_dir = (cam_right * -0.60 + cam_up * -0.25 + cam_back * 0.40)
+		.try_normalized()
+		.unwrap_or(cam_back);
+	let alpha = if opts.opacity > 0.0 {
+		opts.opacity.clamp(0.05, 1.0)
+	} else {
+		1.0
+	};
+	let edge_width_px = (1.25 * scale).max(1.0);
+
+	let mut sphere_instances: Vec<[f32; 20]> = Vec::new();
+	let mut bone_instances: Vec<[f32; 20]> = Vec::new();
+	let mut line_vertices: Vec<[f32; 9]> = Vec::new();
+
+	for (skel_idx, skel_entry) in animation.skeletons.iter().enumerate() {
+		let worlds = animation.skeleton_world_matrices(skel_idx);
+		let joint_count = skel_entry.skeleton.joint_count().min(worlds.len());
+		if joint_count == 0 {
+			continue;
+		}
+		let joint_world_r = |idx| joint_world_radius(skel_entry, idx, opts);
+
+		let edges = if opts.highlighted_only {
+			&[]
+		} else {
+			skel_entry.skeleton.bone_edges()
+		};
+		for edge in edges {
+			let p_idx = edge.parent as usize;
+			let c_idx = edge.child as usize;
+			if p_idx >= joint_count || c_idx >= joint_count {
+				continue;
+			}
+			let p_world = world_pos(&worlds[p_idx]);
+			let c_world = world_pos(&worlds[c_idx]);
+			let diff = c_world - p_world;
+			let len = diff.length();
+			let r_p = joint_world_r(p_idx);
+			let r_c = joint_world_r(c_idx);
+			if !len.is_finite() || len <= r_p + r_c + 1.0e-5 {
+				continue;
+			}
+			let dir = diff * (1.0 / len);
+			let (u_bind, _, _) = world_bind_frame(
+				&worlds[p_idx],
+				skel_entry.joint_bind_frames.get(p_idx).copied(),
+			);
+			let (u, v) = if let Some(u_proj) = (u_bind - dir * u_bind.dot(dir)).try_normalized() {
+				let v_proj = dir.cross(u_proj).try_normalized().unwrap_or(Vec3 {
+					x: 0.0,
+					y: 0.0,
+					z: 1.0,
+				});
+				(u_proj, v_proj)
+			} else {
+				bone_cross_basis(&worlds[p_idx], dir)
+			};
+			let base_center = p_world + dir * r_p;
+			let tip = c_world - dir * r_c;
+			let span = tip - base_center;
+			let v_rh = if u.cross(span).dot(v) < 0.0 { -v } else { v };
+			let hl = joint_highlight(skel_entry.joint_nodes.get(p_idx).copied().flatten(), opts);
+			let base_rgb = hl.base_rgb();
+			let edge_rgb = hl.edge_rgb();
+			bone_instances.push([
+				u.x * r_p,
+				span.x,
+				v_rh.x * r_p,
+				base_center.x,
+				u.y * r_p,
+				span.y,
+				v_rh.y * r_p,
+				base_center.y,
+				u.z * r_p,
+				span.z,
+				v_rh.z * r_p,
+				base_center.z,
+				base_rgb[0],
+				base_rgb[1],
+				base_rgb[2],
+				alpha,
+				edge_rgb[0],
+				edge_rgb[1],
+				edge_rgb[2],
+				1.0,
+			]);
+		}
+
+		for (j, world) in worlds.iter().enumerate().take(joint_count) {
+			let pos = world_pos(world);
+			let node_opt = skel_entry.joint_nodes.get(j).copied().flatten();
+			let hl = joint_highlight(node_opt, opts);
+			if opts.highlighted_only && hl == JointHighlight::Normal {
+				continue;
+			}
+			let world_r = joint_world_r(j);
+			if !world_r.is_finite() || world_r <= 0.0 {
+				continue;
+			}
+			let (u_s, v_s, axis_s) =
+				world_bind_frame(world, skel_entry.joint_bind_frames.get(j).copied());
+			let v_rh = if u_s.cross(axis_s).dot(v_s) < 0.0 {
+				-v_s
+			} else {
+				v_s
+			};
+			let base_rgb = hl.base_rgb();
+			sphere_instances.push([
+				u_s.x * world_r,
+				axis_s.x * world_r,
+				v_rh.x * world_r,
+				pos.x,
+				u_s.y * world_r,
+				axis_s.y * world_r,
+				v_rh.y * world_r,
+				pos.y,
+				u_s.z * world_r,
+				axis_s.z * world_r,
+				v_rh.z * world_r,
+				pos.z,
+				base_rgb[0],
+				base_rgb[1],
+				base_rgb[2],
+				alpha,
+				0.0,
+				0.0,
+				0.0,
+				0.0,
+			]);
+			if opts.show_joint_axes || hl == JointHighlight::Primary {
+				let axis_len = world_r * 4.2;
+				let axis_colors = [
+					[
+						0xE8 as f32 / 255.0,
+						0x4C as f32 / 255.0,
+						0x3D as f32 / 255.0,
+					],
+					[
+						0x44 as f32 / 255.0,
+						0xC7 as f32 / 255.0,
+						0x67 as f32 / 255.0,
+					],
+					[
+						0x3B as f32 / 255.0,
+						0x8E as f32 / 255.0,
+						0xEA as f32 / 255.0,
+					],
+				];
+				for (axis_idx, rgb) in axis_colors.into_iter().enumerate() {
+					if let Some(dir) = axis_from_row(world, axis_idx) {
+						let tip = pos + dir * axis_len;
+						line_vertices.push([pos.x, pos.y, pos.z, 1.0, 0.0, 0.0, rgb[0], rgb[1], rgb[2]]);
+						line_vertices.push([tip.x, tip.y, tip.z, 1.0, 0.0, 0.0, rgb[0], rgb[1], rgb[2]]);
+					}
+				}
+			}
+		}
+	}
+
+	let payload = crate::render::renderer::SceneOverlayPayload {
+		sphere_instances,
+		bone_instances,
+		line_vertices,
+		key_dir: [key_dir.x, key_dir.y, key_dir.z],
+		fill_dir: [fill_dir.x, fill_dir.y, fill_dir.z],
+		edge_width_px,
+	};
+	(!payload.is_empty()).then_some(payload)
 }
 
 /// Pick the closest skeleton joint or bone shaft under screen coordinate `mouse`.

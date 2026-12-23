@@ -25,6 +25,7 @@ impl UiIcon {
 			Self::Node => 0xE2E5,
 			Self::Camera => 0xE1A5,
 			Self::Light => 0xE1C2,
+			Self::Stage => 0xE529,
 			Self::Eye => 0xE0BA,
 			Self::EyeOff => 0xE0BB,
 		}

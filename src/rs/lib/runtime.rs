@@ -83,12 +83,12 @@ pub use window::SdlWindow;
 pub(crate) use window::decoration as window_decoration;
 
 pub(crate) use device::Device;
-pub(in crate::runtime) use device::DevicePhysical;
 pub(in crate::runtime) use device::logical::buffer::Buffer;
 pub(crate) use device::logical::buffer::MeshBuffer;
 pub(in crate::runtime) use device::logical::command::{
-	RecordedCommandBuffer, ReusableCommandBuffer,
+	CommandPoolKind, RecordedCommandBuffer, ReusableCommandBuffer,
 };
+pub(crate) use device::logical::image::SCENE_SHADOW_CASCADES;
 pub(in crate::runtime) use device::logical::retirement::{
 	DeferredRetirement, RetirementService, RetirementTicket,
 };
@@ -96,6 +96,7 @@ pub(in crate::runtime) use device::logical::retirement::{
 pub(crate) use device::logical::secret_buffer::SecretErasure;
 #[allow(unused_imports)]
 pub(in crate::runtime) use device::logical::secret_buffer::{SecretBinding, SecretBuffer};
+pub(crate) use device::logical::specialization::RenderComputeAdmission;
 #[cfg(feature = "window")]
 pub(in crate::runtime) use device::logical::swapchain::PresentationSwapchain;
 pub(in crate::runtime) use device::logical::timestamp::TimestampPair;
@@ -104,21 +105,37 @@ pub(crate) use device::logical::video::NativeDecodedFrame;
 #[cfg(feature = "video")]
 pub(in crate::runtime) use device::logical::video::{DecodeSession, EncodeSession};
 pub(crate) use device::logical::{
-	SceneDrawCmd, SceneGridDraw, ScenePostDraw, SceneSelectionMaskDraw, SceneShadowDraw,
+	SceneBloomStep, SceneCullPass, SceneDrawCmd, SceneExposurePass, SceneGridDraw, SceneHizMipStep,
+	SceneHizPass, SceneIndirectBucket, SceneOverlayDraw, ScenePostComputePass, ScenePostDraw,
+	SceneSelectionMaskDraw, SceneShadowDraw, SceneShadowLayout, SceneSkinningDispatch,
+	SceneTransformDispatch,
 };
+pub(in crate::runtime) use device::{DevicePhysical, TimelineWait};
+pub(crate) use dna::tuning::ObservedRoute;
 pub(in crate::runtime) use instance::Instance;
 #[cfg(feature = "window")]
 pub use presentation::PresentationSurface;
 
 pub(crate) use device::logical::pipeline::render::{
-	MaterialMipFilter, SurfaceDescriptorArena, SurfaceDescriptorLayouts, UnlitDescriptorArena,
-	UnlitDescriptorLayouts,
+	BINDLESS_TEXTURE_CAPACITY, MaterialMipFilter, SCENE_CULL_PARAMS_STRIDE, SCENE_CULL_WORKGROUP,
+	SCENE_SKINNING_WORKGROUP, SCENE_TRANSFORM_WORKGROUP, SceneCullDescriptors,
+	SceneExposureDescriptors, SceneHizDescriptors, ScenePostComputeDescriptors,
+	ScenePostComputePipelines, SceneSkinningDescriptors, SceneTransformDescriptors,
+	SurfaceDescriptorArena, SurfaceDescriptorLayouts, UnlitDescriptorArena, UnlitDescriptorLayouts,
 };
 #[allow(unused_imports)]
 pub(crate) use device::logical::pipeline::ui::{UiLayouts, UiPipelines};
-pub(crate) use device::logical::pipeline::{GraphicsPipeline, decode_spirv_bytes};
+pub(crate) use device::logical::pipeline::{
+	ComputePipeline, GraphicsPipeline, OVERLAY_INSTANCE_STRIDE, OVERLAY_VERTEX_STRIDE,
+	SURFACE_INSTANCE_STRIDE, decode_spirv_bytes,
+};
 
-pub(crate) use device::logical::image::{NativeRgbaImage, RenderTarget};
+pub(crate) use device::logical::image::{
+	NativeRgbaImage, PrefilteredDome, RenderAttachment, RenderTarget,
+};
+#[allow(unused_imports)]
+pub(in crate::runtime) use device::logical::image::{TransientAttachmentPool, TransientImageSpec};
+pub(crate) use device::logical::pipeline::render::ENV_SH_RESULT_SIZE;
 pub(crate) use device::logical::transparency::SceneTransparency;
 
 #[cfg(test)]
@@ -128,6 +145,10 @@ mod bounded_add_unit;
 #[cfg(test)]
 #[path = "../../../test/rs/lib/runtime/compatibility_runtime_unit.rs"]
 mod compatibility_runtime_unit;
+
+#[cfg(test)]
+#[path = "../../../test/rs/lib/runtime/render_graph_unit.rs"]
+mod render_graph_unit;
 
 #[cfg(feature = "window")]
 #[path = "runtime/parity.gen.rs"]

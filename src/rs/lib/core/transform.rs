@@ -58,12 +58,19 @@ impl Default for Transform {
 }
 
 impl Transform {
-	/// Construct from explicit components.
+	/// Identity transform: zero translation, identity rotation, unit scale, no shear, zero pivot.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Construct from explicit TRS+shear components.
 	///
 	/// `rotation` is normalized on construction. `scale` must be non-zero on
 	/// each axis for the transform to be invertible, but construction does not
 	/// enforce this.
-	pub fn new(translation: Vec3, rotation: Quat, scale: Vec3, shear: Vec3) -> Self {
+	pub fn new_trs_shear(translation: Vec3, rotation: Quat, scale: Vec3, shear: Vec3) -> Self {
 		Self {
 			translation,
 			rotation: rotation.try_normalized().unwrap_or(Quat::identity()),

@@ -802,10 +802,10 @@ class GeneratorTests(unittest.TestCase):
 			with self.subTest(kernel=row["name"]):
 				path = REPOSITORY_ROOT / row["source"]
 				source = path.read_text()
-				# Entry files may share the push ABI through a sibling include.
+				# Entry files may share the push ABI through a sibling or parent include.
 				abi_source = source + "\n".join(
-					path.with_name(included).read_text()
-					for included in re.findall(r'^#include "([\w.]+\.slang)"', source, re.MULTILINE)
+					(path.parent / included).resolve().read_text()
+					for included in re.findall(r'^#include "([\w./-]+\.slang)"', source, re.MULTILINE)
 				)
 				declaration = re.search(r"\[\[vk::push_constant\]\]\s*(\w+)\s+\w+", abi_source)
 				push_name = declaration.group(1) if declaration else "PushConstants"

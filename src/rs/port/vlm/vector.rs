@@ -344,9 +344,12 @@ vector_type!(Vec2 { x, y });
 vector_type!(Vec3 { x, y, z });
 vector_type!(Vec4 { x, y, z, w });
 
-pub type DVec2 = Vec2<f64>;
-pub type DVec3 = Vec3<f64>;
-pub type DVec4 = Vec4<f64>;
+pub type Vec2f = Vec2<f32>;
+pub type Vec3f = Vec3<f32>;
+pub type Vec4f = Vec4<f32>;
+pub type Vec2d = Vec2<f64>;
+pub type Vec3d = Vec3<f64>;
+pub type Vec4d = Vec4<f64>;
 
 impl<T: Float> Vec2<T> {
 	#[inline(always)]

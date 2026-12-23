@@ -24,7 +24,7 @@
 //   offset 88 : float2 fade_radii           inner, outer
 //   offset 96 : uint   flags — 1 background · 2 axes · 4 grid · 8 fade · 16 dither
 
-#include "../render/spatial_dither.slang"
+#include "../graphics/common/spatial_dither.slang"
 
 struct PushConstants {
 	int dst_x;

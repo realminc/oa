@@ -23,8 +23,8 @@ pub struct AffineDecomposition<T: Float = f32> {
 	pub reflected: bool,
 }
 
-pub type DTrsDecomposition = TrsDecomposition<f64>;
-pub type DAffineDecomposition = AffineDecomposition<f64>;
+pub type TrsDecompositiond = TrsDecomposition<f64>;
+pub type AffineDecompositiond = AffineDecomposition<f64>;
 
 impl<T: Float> Default for TrsDecomposition<T> {
 	#[inline]

@@ -7,5 +7,8 @@
 #[path = "anim/test_anim.rs"]
 mod anim;
 
+#[path = "anim/test_playback.rs"]
+mod playback;
+
 #[path = "anim/test_skeleton.rs"]
 mod skeleton;

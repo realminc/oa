@@ -5,46 +5,100 @@ pub use super::skeleton_overlay::{
 };
 use super::{
 	ViewerConfig, overlay,
-	skeleton_overlay::{SkeletonOverlayOptions, draw_skeletons},
+	skeleton_overlay::{SkeletonOverlayOptions, build_skeleton_overlay_payload, draw_skeletons},
 };
-pub use crate::render::renderer::StudioLighting;
+pub use crate::render::renderer::{ShadowMapResolution, StudioLighting};
 use crate::{
 	Color, Error, Result, Runtime, Texture, Transform,
-	anim::{AnimWrapMode, PlaybackState},
+	anim::PlaybackState,
+	core::AnimWrapMode,
 	imgui::{Context as ImguiContext, Display as ImguiDisplay, Style as ImguiStyle},
 	input::{
 		CameraGesture, CameraNavigationConfig, CameraPreset, InputEvent, InputEventKind,
 		InputModifiers, Key,
 	},
 	render::{
-		Aabb, Camera, CameraProjection, GlbDisplayMode, GlbScene, RenderFrame, Renderer,
-		RendererConfig, Scene, SceneGridConfig, ScenePostConfig, compile_scene_packets, load_glb,
-		load_gltf, load_usd, renderer::SceneSelectionHighlight,
+		Aabb, Camera, CameraProjection, EnvironmentLight, EnvironmentLightType, GlbDisplayMode,
+		GlbScene, RenderFrame, Renderer, RendererConfig, Scene, SceneCamera, SceneGridConfig,
+		SceneLight, ScenePostConfig, SceneProjection, load_glb, load_gltf, load_usd, load_usd_preview,
+		renderer::SceneSelectionHighlight,
 	},
 	ui::{PixelRect, Ui, UiStyle, imgui::BakedFont},
 	vlm::{Mat4, Quat, Vec3},
 };
 use std::{
 	cell::{RefCell, RefMut},
-	collections::{HashMap, HashSet},
-	path::Path,
+	collections::HashMap,
+	path::{Path, PathBuf},
 	time::Instant,
 };
 
 impl StudioLighting {
-	/// Load or clear an equirectangular EXR environment on this Runtime.
+	/// Load an equirectangular EXR as the `Image` dome, or clear it.
 	///
 	/// # Errors
 	/// Returns a decode, upload, or capability error. Failed loads keep the current environment.
 	pub fn set_environment_file(&mut self, runtime: &Runtime, path: Option<&Path>) -> Result<()> {
-		self.environment = path
-			.map(|path| super::environment::load(&runtime.handle(), path))
-			.transpose()?;
+		match path {
+			Some(path) => {
+				let (image, mean, cpu_dome) = super::environment::load(&runtime.handle(), path)?;
+				self.image_dome = Some((image, mean, cpu_dome));
+				self.set_environment_kind(EnvironmentLightType::Image);
+			}
+			None => {
+				self.image_dome = None;
+				self.baked_dome = None;
+				if self.env.kind == EnvironmentLightType::Image {
+					self.set_environment_kind(EnvironmentLightType::Studio);
+				}
+			}
+		}
 		Ok(())
 	}
 
 	pub fn has_environment(&self) -> bool {
-		self.environment.is_some()
+		self.environment_image().is_some()
+	}
+
+	/// Whether an EXR is loaded, regardless of the active source.
+	pub fn has_environment_file(&self) -> bool {
+		self.image_dome.is_some()
+	}
+
+	/// Refresh the procedural dome when its bake inputs change.
+	/// `Image` domes load via [`Self::set_environment_file`]. `Physical` and
+	/// `Studio` kinds are baked synchronously on the GPU. Intensity,
+	/// rotation, blur, and the studio rig/lobe controls are sampling
+	/// parameters and never trigger a bake.
+	///
+	/// # Errors
+	/// Returns a capability, pipeline, or submission error from the bake.
+	pub fn sync_environment(&mut self, runtime: &Runtime) -> Result<()> {
+		let source = match self.env.kind {
+			EnvironmentLightType::Image => return Ok(()),
+			EnvironmentLightType::Physical => EnvironmentLight {
+				kind: EnvironmentLightType::Physical,
+				physical: self.env.physical,
+				..EnvironmentLight::default()
+			},
+			EnvironmentLightType::Studio => EnvironmentLight {
+				studio: crate::StudioSkyLight {
+					sky_color: self.env.studio.sky_color,
+					ground_color: self.env.studio.ground_color,
+					..crate::StudioSkyLight::default()
+				},
+				..EnvironmentLight::default()
+			},
+		};
+		if !self
+			.baked_dome
+			.as_ref()
+			.is_some_and(|(baked, _)| *baked == source)
+		{
+			let image = runtime.handle().bake_environment_dome(&source)?;
+			self.baked_dome = Some((source, image));
+		}
+		Ok(())
 	}
 }
 
@@ -57,8 +111,11 @@ pub const VIEWPORT_INDIRECT_STRENGTH: f32 = 0.65;
 pub const VIEWPORT_WORLD_GI_STRENGTH: f32 = 1.0;
 pub const VIEWPORT_SSR_STRENGTH: f32 = 1.0;
 pub const DEFAULT_JOINT_RADIUS: f32 = 1.0;
-pub const EXPOSURE_MIN: f32 = 0.1;
-pub const EXPOSURE_MAX: f32 = 4.0;
+/// Fixed-exposure bounds in EV stops — `ScenePostConfig::exposure` is a stop
+/// value, and the resolve applies `2^-EV`. Daylight scenes meter around
+/// EV 11–15 (UE's EV100 convention).
+pub const EXPOSURE_EV_MIN: f32 = -10.0;
+pub const EXPOSURE_EV_MAX: f32 = 30.0;
 pub const SCREEN_PERCENTAGE_MIN: u32 = 25;
 pub const SCREEN_PERCENTAGE_MAX: u32 = 100;
 pub const SCREEN_PERCENTAGE_PRESETS: [u32; 4] = [100, 75, 50, 25];
@@ -114,6 +171,9 @@ pub enum ViewportCameraAction {
 pub struct WorkspaceMenuActions {
 	pub new_scene: bool,
 	pub open_file: bool,
+	pub import_file: bool,
+	pub save_scene: bool,
+	pub save_scene_as: bool,
 	pub export_all: bool,
 	pub export_selection: bool,
 	pub exit: bool,
@@ -148,9 +208,20 @@ pub trait ModelWorkspace {
 	fn take_clipboard_read(&mut self) -> bool;
 	fn provide_clipboard(&mut self, text: String);
 	fn cancel_pointer(&mut self);
-	fn camera_preset_changed(&mut self);
 	/// Reset model-specific application state after receiving a replacement view.
 	fn reopened(&mut self);
+	#[doc(hidden)]
+	fn allows_model_import(&self) -> bool {
+		true
+	}
+	#[doc(hidden)]
+	fn authored_save_path(&self) -> Option<PathBuf> {
+		None
+	}
+	#[doc(hidden)]
+	fn save_authored_scene(&mut self) -> Result<Option<PathBuf>> {
+		Ok(None)
+	}
 	/// Draw workspace-owned title-bar menus. Returning `None` keeps the Viewer's default menus.
 	fn draw_menu(
 		&mut self,
@@ -214,11 +285,18 @@ pub struct ModelView {
 	config: ViewerConfig,
 	grid: SceneGridConfig,
 	pub post: ScenePostConfig,
+	/// The pre-tonemap exposure multiplier applied by the most recent frame
+	/// (metered while `post.exposure_auto`, else `2^-post.exposure`). Read
+	/// back for the toolbar's live EV readout; `1.0` before the first frame.
+	pub resolved_exposure: f32,
 	default_msaa_samples: u32,
 	pub supported_msaa: Vec<u32>,
+	/// Map sizes that fit a four-cascade atlas on the selected device.
+	pub supported_shadow_map_resolutions: Vec<ShadowMapResolution>,
 	pub studio: StudioLighting,
 	pub viewport_rect: PixelRect,
 	pub dirty: bool,
+	preview_asset_changed: bool,
 	last_isolated_nodes: Vec<usize>,
 	pub screen_percentage: u32,
 	pub show_grid: bool,
@@ -228,6 +306,9 @@ pub struct ModelView {
 	pub playback: PlaybackState,
 	/// Whether Unreal/Maya 3D skeletal joint display is enabled.
 	pub show_joints: bool,
+	/// Whether single-sided opaque surfaces cull backfaces (Maya-style
+	/// viewport shading override; defaults to enabled).
+	pub backface_culling: bool,
 	/// Whether Local Rotation Axes (LRA) are drawn on all skeleton joints.
 	pub show_joint_axes: bool,
 	/// Uniform display radius within each skeleton (`1.0` default; `0.0`
@@ -239,6 +320,49 @@ pub struct ModelView {
 }
 
 impl ModelView {
+	/// Replace the evaluated preview without changing the current camera.
+	#[doc(hidden)]
+	pub fn replace_preview_asset(&mut self, asset: GlbScene) {
+		let mut bounds = None;
+		for row in scene_node_info(asset.scene())
+			.iter()
+			.filter(|row| row.parent.is_none())
+		{
+			if let Some(part) = row.bounds {
+				expand(&mut bounds, part);
+			}
+		}
+		if let Some(part) = asset.animation().skeleton_bounds() {
+			expand(&mut bounds, part);
+		}
+		if let Some(bounds) = bounds {
+			self.bounds = bounds;
+		}
+		self.asset = asset;
+		self.playback = PlaybackState::new();
+		let animation = self.asset.animation();
+		if !animation.clips.is_empty() {
+			let clip = animation.default_clip.min(animation.clips.len() - 1);
+			let active = animation.active_scene_clips(clip);
+			let clips: Vec<_> = active
+				.iter()
+				.filter_map(|&index| animation.clips.get(index))
+				.collect();
+			self.playback.configure_from_clips(clip, &clips);
+		}
+		self.last_isolated_nodes.clear();
+		self.preview_asset_changed = true;
+		self.dirty = true;
+	}
+
+	/// Mark the preview scene as changed in place (merged or pruned content)
+	/// so the next frame rebuilds the renderer with the scene's budgets.
+	#[doc(hidden)]
+	pub fn mark_preview_asset_changed(&mut self) {
+		self.preview_asset_changed = true;
+		self.dirty = true;
+	}
+
 	/// Latest submitted color image, with premultiplied alpha.
 	pub fn image(&self) -> Option<&Texture> {
 		self.frame.as_ref().map(RenderFrame::color)
@@ -316,7 +440,7 @@ impl ModelView {
 	/// ranges over all concurrently active scene clips, and evaluate the scene pose.
 	pub fn select_animation_clip(&mut self, index: usize) {
 		if let Some(clip) = self.asset.animation().clips.get(index)
-			&& let crate::anim::AnimationClipData::DenseSkeletal(dense) = &clip.data
+			&& let crate::core::AnimationClipData::DenseSkeletal(dense) = &clip.data
 		{
 			let skel_idx = dense.skeleton_index;
 			let _ = self.asset.set_skeleton_active_clip(skel_idx, Some(index));
@@ -438,7 +562,13 @@ impl ModelView {
 		if let Some(frame) = &self.frame {
 			ui.premultiplied_image_at(frame.color(), rect)?;
 		}
-		if self.show_joints && self.asset.animation().has_skeletons() {
+		if self.show_joints
+			&& self.asset.animation().has_skeletons()
+			&& !self
+				.frame
+				.as_ref()
+				.is_some_and(RenderFrame::has_gpu_overlay)
+		{
 			self.draw_preview_skeleton_overlay(ui, rect)?;
 		}
 		Ok(())
@@ -605,6 +735,77 @@ impl Orbit {
 			home_rot,
 			anim: None,
 		})
+	}
+
+	/// Seed the view from a scene-authored camera (USD `Camera` prim / glTF
+	/// `cameras`): the anchor node's world transform places and orients the
+	/// camera (pxr looks down local −Z), `focalLength`/aperture give the
+	/// lens, and `clippingRange` gives near/far. The orbit pivot sits one
+	/// fit radius ahead along the view direction.
+	///
+	/// # Errors
+	/// Returns an error when the camera's anchor node is missing, the view
+	/// direction or lens parameters are degenerate, or the resulting camera
+	/// fails validation.
+	pub fn apply_scene_camera(&mut self, scene: &Scene, cam: &SceneCamera) -> Result<()> {
+		let mut world = Mat4::identity();
+		let mut id = cam.node;
+		while id.0 != 0 {
+			let Some(node) = scene.nodes.iter().find(|n| n.id == id) else {
+				return Err(Error::invalid_argument(
+					"scene camera references a missing node",
+				));
+			};
+			world *= node.local_transform.get_matrix();
+			id = node.parent;
+		}
+		let position = world.transform_point(Vec3::default());
+		let forward = world
+			.transform_direction(Vec3 {
+				x: 0.0,
+				y: 0.0,
+				z: -1.0,
+			})
+			.try_normalized()
+			.ok_or_else(|| Error::invalid_argument("scene camera view direction is degenerate"))?;
+		let distance = self.radius.max(1.0e-4);
+		let pivot = position + forward * distance;
+		let aspect = self.camera.aspect().max(1.0e-4);
+		let near = cam.clip_near.max(1.0e-6);
+		let far = cam.clip_far.max(near + 1.0e-3);
+		let mut camera = match cam.projection {
+			SceneProjection::Perspective => {
+				if !(cam.focal_length_mm > 0.0 && cam.sensor_height_mm > 0.0) {
+					return Err(Error::invalid_argument(
+						"scene camera lens parameters are degenerate",
+					));
+				}
+				let fov_y: f32 =
+					(2.0 * (cam.sensor_height_mm / (2.0 * cam.focal_length_mm)).atan()).to_degrees();
+				Camera::new_perspective(position, pivot, fov_y, aspect, near, far)
+			}
+			SceneProjection::Orthographic => {
+				let mut c = Camera::new_orthographic(
+					cam.sensor_width_mm.max(1.0e-3),
+					cam.sensor_height_mm.max(1.0e-3),
+					near,
+					far,
+				);
+				c.set_aspect(aspect);
+				c
+			}
+		};
+		// keep the authored orientation (including roll) rather than
+		// re-aiming at the pivot.
+		camera.transform_mut().set_matrix(world)?;
+		camera.set_orbit_target(pivot);
+		camera.validate()?;
+		self.pivot = pivot;
+		self.home_pivot = pivot;
+		self.home_distance = distance;
+		self.home_rot = camera.transform().rotation();
+		self.camera = camera;
+		Ok(())
 	}
 
 	fn clip_for(&self, distance: f32) -> (f32, f32) {
@@ -784,7 +985,7 @@ impl Orbit {
 				z: 0.0,
 			}
 		};
-		let mut probe = Transform::default();
+		let mut probe = Transform::new();
 		probe.set_position(self.pivot + unit * distance);
 		probe.look_at(self.pivot, up);
 		self.start_animation(probe.rotation(), self.pivot, distance);
@@ -899,16 +1100,25 @@ impl Orbit {
 	}
 
 	pub fn handle(&mut self, event: &InputEvent, rect: PixelRect, permit_start: bool) -> bool {
+		let gesture = self.navigation.gesture(event.button, event.modifiers);
+		self.handle_with_gesture(event, rect, permit_start, gesture)
+	}
+
+	/// Route an input event using the host's resolved camera gesture on a new press.
+	pub fn handle_with_gesture(
+		&mut self,
+		event: &InputEvent,
+		rect: PixelRect,
+		permit_start: bool,
+		gesture: Option<CameraGesture>,
+	) -> bool {
 		let inside = permit_start && rect.contains(event.mouse_x, event.mouse_y);
 		let height = rect.h.max(1) as f32;
 		match event.kind {
 			InputEventKind::MouseDown
 				if inside && self.drag_gesture.is_none() && matches!(event.button, 1..=3) =>
 			{
-				self.drag_gesture = self
-					.navigation
-					.gesture(event.button, event.modifiers)
-					.map(|gesture| (event.button, gesture));
+				self.drag_gesture = gesture.map(|gesture| (event.button, gesture));
 				self.press = Some((event.button, event.mouse_x, event.mouse_y, event.modifiers));
 				self.press_drag = 0.0;
 			}
@@ -1027,6 +1237,9 @@ pub struct ModelMode<'runtime> {
 	runtime: &'runtime Runtime,
 	renderer: Renderer<'runtime>,
 	content: Content,
+	/// USD file the live scene persists to with `File → Save` (`Ctrl+S`);
+	/// `None` for untitled scenes and sources we cannot write back (GLB/glTF).
+	save_path: Option<std::path::PathBuf>,
 }
 
 impl<'runtime> ModelMode<'runtime> {
@@ -1051,7 +1264,7 @@ impl<'runtime> ModelMode<'runtime> {
 		)
 	}
 
-	/// Open a fresh empty default scene (`persp` camera + default `ibl` studio
+	/// Open a fresh empty default scene (`persp` camera + default `env` studio
 	/// lighting + world-origin ground grid) for `oa edit` / `File → New`.
 	///
 	/// # Errors
@@ -1064,14 +1277,14 @@ impl<'runtime> ModelMode<'runtime> {
 	) -> Result<Self> {
 		let default_bounds = Aabb {
 			min: Vec3 {
-				x: -1.5,
+				x: -0.75,
 				y: 0.0,
-				z: -1.5,
+				z: -0.75,
 			},
 			max: Vec3 {
-				x: 1.5,
-				y: 2.0,
-				z: 1.5,
+				x: 0.75,
+				y: 1.0,
+				z: 0.75,
 			},
 		};
 		Self::from_asset(
@@ -1101,7 +1314,11 @@ impl<'runtime> ModelMode<'runtime> {
 					|| ext.eq_ignore_ascii_case("usda")
 					|| ext.eq_ignore_ascii_case("usd") =>
 			{
-				load_usd(path)?
+				if create.is_none() {
+					load_usd_preview(path)?
+				} else {
+					load_usd(path)?
+				}
 			}
 			_ => load_glb(path)?,
 		};
@@ -1128,7 +1345,7 @@ impl<'runtime> ModelMode<'runtime> {
 		}
 		let bounds = bounds
 			.ok_or_else(|| Error::invalid_argument("model contains no geometry or skeleton to frame"))?;
-		Self::from_asset(
+		let mut model = Self::from_asset(
 			runtime,
 			host,
 			bounds,
@@ -1136,7 +1353,11 @@ impl<'runtime> ModelMode<'runtime> {
 			navigation,
 			display_mode,
 			create,
-		)
+		)?;
+		if is_usd_path(path) {
+			model.save_path = Some(path.to_path_buf());
+		}
+		Ok(model)
 	}
 
 	fn from_asset(
@@ -1148,17 +1369,39 @@ impl<'runtime> ModelMode<'runtime> {
 		display_mode: GlbDisplayMode,
 		create: Option<&dyn Fn(ModelView) -> Box<dyn ModelWorkspace>>,
 	) -> Result<Self> {
-		let (mesh, packets) = compile_scene_packets(host.scene())?;
-		let material_count = packets
+		let scene = host.scene();
+		// A scene-authored DomeLight (USD) seeds the environment dome.
+		let dome = scene.lights.iter().find_map(|light| match light {
+			SceneLight::Dome {
+				texture: Some(texture),
+				intensity,
+				..
+			} => Some((texture.clone(), *intensity)),
+			_ => None,
+		});
+		let (vertices, indices) = scene
+			.meshes
 			.iter()
-			.map(|packet| packet.material_id)
-			.collect::<HashSet<_>>()
-			.len();
-		let max_vertex_count = (mesh.vertices.len() as u32).max(64);
-		let max_index_count = u32::try_from(mesh.indices.len() * 2)
-			.map_err(|_| Error::out_of_range("GLB wireframe exceeds u32 index capacity"))?
+			.try_fold((0u32, 0u32), |(vertices, indices), mesh| {
+				Some((
+					vertices.checked_add(u32::try_from(mesh.data.vertices.len()).ok()?)?,
+					indices.checked_add(u32::try_from(mesh.data.indices.len()).ok()?)?,
+				))
+			})
+			.ok_or_else(|| Error::out_of_range("GLB exceeds u32 geometry capacity"))?;
+		let max_vertex_count = vertices.max(64);
+		let max_index_count = indices
+			.checked_mul(2)
+			.ok_or_else(|| Error::out_of_range("GLB wireframe exceeds u32 index capacity"))?
 			.max(192);
-		let renderer = Renderer::new(
+		let material_count = scene.materials.len()
+			+ usize::from(
+				scene
+					.nodes
+					.iter()
+					.any(|node| node.mesh.0 != 0 && node.material.is_none()),
+			);
+		let renderer = Renderer::new_viewport(
 			runtime,
 			RendererConfig {
 				width: viewport.w,
@@ -1166,19 +1409,33 @@ impl<'runtime> ModelMode<'runtime> {
 				target_slot_count: 4,
 				max_vertex_count,
 				max_index_count,
-				max_materials_per_scene: (material_count as u32).max(1),
+				max_materials_per_scene: material_count.clamp(1, 1024) as u32,
 				clear_color: OA_CLEAR_COLOR,
 				..Default::default()
 			},
 		)?;
-		let orbit = Orbit::fit(
+		// Enable the GPU R32_UINT Node-ID pick buffer in Editor mode for O(1)
+		// viewport hover/click picking and O(rect) marquee selection (including
+		// GPU-skinned meshes).
+		renderer.set_pick_buffer_enabled(create.is_some());
+		let mut orbit = Orbit::fit(
 			bounds,
 			aspect(viewport),
 			OA_ANGLE,
 			bounds,
 			(OA_FOV, navigation),
 		)?;
+		// A scene-authored camera (USD `Camera` prim) seeds the initial view;
+		// an authored `RenderSettings.camera` picks which one.
+		if let Some(scene_cam) = scene
+			.default_camera
+			.and_then(|i| scene.cameras.get(i))
+			.or_else(|| scene.cameras.first())
+		{
+			orbit.apply_scene_camera(scene, scene_cam)?;
+		}
 		let supported_msaa = renderer.supported_msaa_samples();
+		let supported_shadow_map_resolutions = renderer.supported_shadow_map_resolutions();
 		// Preserve the original four-sample default where it is supported.
 		let default_msaa_samples = supported_msaa
 			.iter()
@@ -1186,11 +1443,11 @@ impl<'runtime> ModelMode<'runtime> {
 			.or_else(|| supported_msaa.first())
 			.copied()
 			.unwrap_or(1);
-		let grid = world_locked_grid(bounds);
+		let grid = metric_grid();
 
 		let mut uploaded = host.upload(runtime)?;
 		let has_skeletons = uploaded.animation().has_skeletons();
-		let mut playback = PlaybackState::default();
+		let mut playback = PlaybackState::new();
 		if !uploaded.animation().clips.is_empty() {
 			let default_clip = uploaded
 				.animation()
@@ -1214,6 +1471,28 @@ impl<'runtime> ModelMode<'runtime> {
 			}
 		}
 
+		let mut studio = StudioLighting::for_model_viewport();
+		if let Some((texture, usd_intensity)) = dome {
+			match studio.set_environment_file(runtime, Some(Path::new(&texture))) {
+				Ok(()) => {
+					// `Image` intensity targets absolute luminance; USD
+					// `intensity` scales the authored dome radiance —
+					// median × usd_intensity yields authored × intensity
+					// at sample time.
+					if let Some((_, median, _)) = studio.image_dome.as_ref() {
+						studio.env.intensity = *median * usd_intensity;
+					}
+				}
+				Err(error) => {
+					runtime.log(
+						crate::LogLevel::Warn,
+						crate::LogComponent::UI,
+						format!("Viewer: scene dome light '{texture}' could not load: {error}"),
+					)?;
+				}
+			}
+		}
+
 		let view = ModelView {
 			asset: uploaded,
 			orbit,
@@ -1227,6 +1506,7 @@ impl<'runtime> ModelMode<'runtime> {
 				msaa_samples: default_msaa_samples,
 				ambient_occlusion: true,
 				bloom: VIEWPORT_BLOOM_STRENGTH,
+				sun_flare: true,
 				indirect_lighting: true,
 				indirect_strength: VIEWPORT_INDIRECT_STRENGTH,
 				world_gi: true,
@@ -1235,16 +1515,14 @@ impl<'runtime> ModelMode<'runtime> {
 				ssr_strength: VIEWPORT_SSR_STRENGTH,
 				..ScenePostConfig::default()
 			},
+			resolved_exposure: 1.0,
 			default_msaa_samples,
 			supported_msaa,
-			studio: StudioLighting {
-				use_all_lights: None,
-				shadows_in_preview: true,
-				emissive_lights: true,
-				..StudioLighting::default()
-			},
+			supported_shadow_map_resolutions,
+			studio,
 			viewport_rect: viewport,
 			dirty: true,
+			preview_asset_changed: false,
 			last_isolated_nodes: Vec::new(),
 			screen_percentage: SCREEN_PERCENTAGE_MAX,
 			show_grid: ViewerConfig::default().show_canvas_grid,
@@ -1252,6 +1530,7 @@ impl<'runtime> ModelMode<'runtime> {
 			last_config_grid: ViewerConfig::default().show_canvas_grid,
 			playback,
 			show_joints: has_skeletons,
+			backface_culling: true,
 			show_joint_axes: false,
 			joint_radius: DEFAULT_JOINT_RADIUS,
 			last_playback_tick: Instant::now(),
@@ -1266,6 +1545,7 @@ impl<'runtime> ModelMode<'runtime> {
 			runtime,
 			renderer,
 			content,
+			save_path: None,
 		};
 		model.update_frame()?;
 		Ok(model)
@@ -1281,21 +1561,54 @@ impl<'runtime> ModelMode<'runtime> {
 		let render_w = ((viewport.w as f32 * scale).round() as u32).max(1);
 		let render_h = ((viewport.h as f32 * scale).round() as u32).max(1);
 		let config = self.renderer.config();
-		if (config.width, config.height) != (render_w, render_h) {
-			let next = Renderer::new(
-				self.runtime,
-				RendererConfig {
-					width: render_w,
-					height: render_h,
-					..config.clone()
-				},
-			)?;
+		let mut desired = config.clone();
+		desired.width = render_w;
+		desired.height = render_h;
+		if shared.preview_asset_changed {
+			let scene = shared.asset.scene();
+			let (vertices, indices) = scene
+				.meshes
+				.iter()
+				.try_fold((0u32, 0u32), |(vertices, indices), mesh| {
+					Some((
+						vertices.checked_add(u32::try_from(mesh.data.vertices.len()).ok()?)?,
+						indices.checked_add(u32::try_from(mesh.data.indices.len()).ok()?)?,
+					))
+				})
+				.ok_or_else(|| Error::out_of_range("preview exceeds u32 geometry capacity"))?;
+			let indices = indices
+				.checked_mul(2)
+				.ok_or_else(|| Error::out_of_range("preview exceeds u32 wireframe capacity"))?;
+			let materials = scene.materials.len()
+				+ usize::from(
+					scene
+						.nodes
+						.iter()
+						.any(|node| node.mesh.0 != 0 && node.material.is_none()),
+				);
+			desired.max_vertex_count = desired.max_vertex_count.max(vertices);
+			desired.max_index_count = desired.max_index_count.max(indices);
+			desired.max_materials_per_scene = desired
+				.max_materials_per_scene
+				.max(materials.clamp(1, 1024) as u32);
+		}
+		let capacity_changed = config.max_vertex_count != desired.max_vertex_count
+			|| config.max_index_count != desired.max_index_count
+			|| config.max_materials_per_scene != desired.max_materials_per_scene;
+		if capacity_changed {
+			let next = Renderer::new_viewport(self.runtime, desired)?;
 			self.renderer.close()?;
 			self.renderer = next;
 			shared.frame = None;
 			shared.orbit.set_aspect(aspect(viewport));
 			shared.dirty = true;
+		} else if (config.width, config.height) != (render_w, render_h) {
+			shared.frame = None;
+			self.renderer.resize(render_w, render_h)?;
+			shared.orbit.set_aspect(aspect(viewport));
+			shared.dirty = true;
 		}
+		shared.preview_asset_changed = false;
 		if shared.orbit.step_animation() {
 			shared.dirty = true;
 		}
@@ -1310,10 +1623,9 @@ impl<'runtime> ModelMode<'runtime> {
 		if !shared.dirty {
 			return Ok(());
 		}
-		// Non-destructive Isolate Selection: when active on one or more DAG nodes,
-		// expose only the selected nodes, their ancestor chains (so inherited
-		// visibility reaches them), and their descendants for this render
-		// submission, then restore the scene's original visibility flags.
+		// Non-destructive Isolate Selection: compute a per-node visibility mask
+		// without mutating `shared.asset` (which would invalidate cached geometry
+		// on every camera orbit frame).
 		let scene = shared.asset.scene();
 		let indices: HashMap<_, _> = scene
 			.nodes
@@ -1326,94 +1638,115 @@ impl<'runtime> ModelMode<'runtime> {
 			.iter()
 			.map(|node| indices.get(&node.parent).copied())
 			.collect();
-		let saved_visibility = (!isolated_nodes.is_empty()).then(|| {
-			let count = shared.asset.scene().nodes.len();
-			let saved: Vec<bool> = shared
-				.asset
-				.scene()
+		let isolated_visibility = (!isolated_nodes.is_empty()).then(|| {
+			let count = scene.nodes.len();
+			let mut selected_set = vec![false; count];
+			for &target in &isolated_nodes {
+				if target < count {
+					selected_set[target] = true;
+				}
+			}
+			let mut keep = vec![false; count];
+			for (idx, slot) in keep.iter_mut().enumerate() {
+				let mut cur = Some(idx);
+				let mut visible = true;
+				while let Some(n) = cur {
+					if selected_set[n] {
+						*slot = visible;
+						break;
+					}
+					if !scene.nodes[n].visible {
+						visible = false;
+					}
+					cur = parents[n];
+				}
+			}
+			keep
+		});
+		let has_geometry = if let Some(keep) = isolated_visibility.as_deref() {
+			scene
 				.nodes
 				.iter()
-				.map(|node| node.visible)
-				.collect();
-			let mut keep = vec![false; count];
-			let mut in_subtree = vec![false; count];
-			for &target in &isolated_nodes {
-				if target >= count {
-					continue;
-				}
-				let mut cur = Some(target);
-				while let Some(idx) = cur {
-					keep[idx] = true;
-					cur = parents[idx];
-				}
-				in_subtree[target] = true;
-			}
-			for idx in 0..count {
-				if parents[idx].is_some_and(|parent| in_subtree[parent]) {
-					in_subtree[idx] = true;
-					keep[idx] = saved[idx];
-				}
-			}
-			for (idx, &vis) in keep.iter().enumerate() {
-				if shared.asset.scene().nodes[idx].visible != vis {
-					shared.asset.set_visible(idx, vis);
-				}
-			}
-			saved
-		});
-		let render_result = (|| -> Result<()> {
-			let has_geometry = has_visible_geometry(shared.asset.scene(), &parents);
-			let show_grid = shared.show_grid;
-			let background_post =
-				shared.display_mode.is_lit() && shared.post.enabled && shared.post.vignette > 0.0;
-			if !has_geometry && !background_post && !show_grid {
-				shared.frame = None;
-				shared.dirty = false;
-				return Ok(());
-			}
-			// Keep the newest request pending while the current scene frame is
-			// on the GPU. Rapid input must not queue stale views ahead of it.
-			if let Some(frame) = &shared.frame
-				&& !frame.producer().is_complete()?
-			{
-				return Ok(());
-			}
-			self.renderer.collect()?;
-			if !self.renderer.has_free_target() {
-				return Ok(());
-			}
-			// The world-origin ground grid stays visible even when every scene
-			// node is hidden.
-			let grid = show_grid.then_some(&shared.grid);
-			let selected = highlight_subtrees(&parents, &highlights.selected);
-			let primary = highlight_subtrees(&parents, highlights.primary.as_slice());
-			let hovered = highlight_subtrees(&parents, &highlights.hovered);
-			let selection_highlight = SceneSelectionHighlight {
-				selected: &selected,
-				primary: &primary,
-				hovered: &hovered,
-			};
-			self.renderer.begin_model_viewport(
-				&shared.asset,
-				&shared.orbit.camera,
-				shared.display_mode,
-				grid,
-				&shared.post,
-				shared.studio.clone(),
-				selection_highlight,
-			)?;
-			shared.frame = Some(self.renderer.submit_frame()?);
+				.enumerate()
+				.any(|(idx, node)| node.mesh.0 != 0 && keep[idx])
+		} else {
+			has_visible_geometry(scene, &parents)
+		};
+		let show_grid = shared.show_grid;
+		let background_post =
+			shared.display_mode.is_lit() && shared.post.enabled && shared.post.vignette > 0.0;
+		let background_dome = shared.studio.shows_dome()
+			&& (shared.studio.env.kind != EnvironmentLightType::Image || shared.studio.has_environment());
+		let skeleton_overlay = if shared.asset.animation().has_skeletons() {
+			let mut opts = SkeletonOverlayOptions::new();
+			opts.highlighted_only = !shared.show_joints;
+			opts.selected_nodes = &highlights.selected;
+			opts.primary_node = highlights.primary;
+			opts.hovered_node = highlights.hovered.first().copied();
+			opts.show_joint_axes = shared.show_joint_axes;
+			opts.uniform_radius = (shared.joint_radius > 0.0).then_some(shared.joint_radius);
+			build_skeleton_overlay_payload(shared.asset.animation(), &shared.orbit.camera, 1.0, opts)
+		} else {
+			None
+		};
+		if !has_geometry
+			&& !background_post
+			&& !show_grid
+			&& !background_dome
+			&& skeleton_overlay.is_none()
+		{
+			shared.frame = None;
 			shared.dirty = false;
-			Ok(())
-		})();
-		if let Some(saved) = saved_visibility {
-			for (idx, vis) in saved.into_iter().enumerate() {
-				if shared.asset.scene().nodes[idx].visible != vis {
-					shared.asset.set_visible(idx, vis);
-				}
-			}
+			return Ok(());
 		}
-		render_result
+		// Keep the newest request pending while the current scene frame is
+		// on the GPU. Rapid input must not queue stale views ahead of it.
+		if let Some(frame) = &shared.frame
+			&& !frame.producer().is_complete()?
+		{
+			return Ok(());
+		}
+		self.renderer.collect()?;
+		if !self.renderer.has_free_target() {
+			return Ok(());
+		}
+		// Physical/Studio domes re-bake here on parameter change; sampling
+		// params (intensity/rotation/blur) cost nothing per frame.
+		shared.studio.sync_environment(self.runtime)?;
+		// The world-origin ground grid stays visible even when every scene
+		// node is hidden.
+		let grid = show_grid.then_some(&shared.grid);
+		let selected = highlight_subtrees(&parents, &highlights.selected);
+		let primary = highlight_subtrees(&parents, highlights.primary.as_slice());
+		let hovered = highlight_subtrees(&parents, &highlights.hovered);
+		let selection_highlight = SceneSelectionHighlight {
+			selected: &selected,
+			primary: &primary,
+			hovered: &hovered,
+			visible_nodes: isolated_visibility.as_deref(),
+		};
+		self.renderer.set_backface_culling(shared.backface_culling);
+		self.renderer.begin_model_viewport_with_overlay(
+			&shared.asset,
+			&shared.orbit.camera,
+			shared.display_mode,
+			grid,
+			&shared.post,
+			shared.studio.clone(),
+			selection_highlight,
+			skeleton_overlay,
+		)?;
+		shared.resolved_exposure = self.renderer.resolved_exposure();
+		if shared.post.exposure_auto {
+			// Mirror the metered EV into the fixed-exposure field so a
+			// manual edit freezes at the current adapted exposure
+			// (like UE's EV slider) instead of snapping to a stale value.
+			shared.post.exposure =
+				(-shared.resolved_exposure.log2()).clamp(EXPOSURE_EV_MIN, EXPOSURE_EV_MAX);
+		}
+		shared.frame = Some(self.renderer.submit_frame()?);
+		shared.dirty = false;
+		Ok(())
 	}
 
 	/// A secondary press stays with the active camera gesture.
@@ -1443,6 +1776,20 @@ impl<'runtime> ModelMode<'runtime> {
 		let mut shared = self.content.view();
 		shared.post.enabled = !shared.post.enabled;
 		shared.dirty = true;
+	}
+
+	/// True when the viewport has no pending 3D redraw, active playback,
+	/// camera animation, drag gesture, or in-flight GPU scene frame.
+	pub(super) fn is_idle(&self) -> bool {
+		let view = self.content.view();
+		!view.dirty
+			&& !view.playback.is_playing()
+			&& view.orbit.anim.is_none()
+			&& view.orbit.drag_gesture.is_none()
+			&& view
+				.frame
+				.as_ref()
+				.is_none_or(|frame| frame.producer().is_complete().unwrap_or(false))
 	}
 
 	pub fn handle_event(&mut self, event: &InputEvent, permit_start: bool) -> Result<bool> {
@@ -1624,10 +1971,197 @@ impl<'runtime> ModelMode<'runtime> {
 		Ok(())
 	}
 
+	/// USD file `File → Save` writes back to, if the scene has one.
+	pub(super) fn scene_save_path(&self) -> Option<&Path> {
+		self.save_path.as_deref()
+	}
+
+	pub(super) fn has_authored_save_path(&mut self) -> bool {
+		self
+			.workspace()
+			.and_then(|editor| editor.authored_save_path())
+			.is_some()
+	}
+
+	/// Record the path a successful `Save As` wrote, so `Ctrl+S` keeps
+	/// updating the same file.
+	pub(super) fn set_scene_save_path(&mut self, path: &Path) {
+		if is_usd_path(path) {
+			self.save_path = Some(path.to_path_buf());
+		}
+	}
+
+	/// Persist the live scene to its recorded USD path (`File → Save`).
+	///
+	/// # Errors
+	/// Returns an error when the scene has no save path yet (`Save As` picks
+	/// one) or when the USD export fails.
+	pub(super) fn save_scene(&mut self) -> Result<PathBuf> {
+		if let Some(editor) = self.workspace()
+			&& let Some(path) = editor.save_authored_scene()?
+		{
+			return Ok(path);
+		}
+		let Some(path) = self.save_path.clone() else {
+			return Err(Error::invalid_argument(
+				"scene has no save path yet — use Save As",
+			));
+		};
+		self.export_workspace_scene(&path, false)?;
+		Ok(path)
+	}
+
+	/// Merge another model file into the live scene (`File → Import`).
+	///
+	/// The loaded asset is appended under a namespace named after the file
+	/// stem (suffixed when it collides), the workspace's outliner rows are
+	/// rebuilt, and the renderer is recreated when the merged scene exceeds
+	/// the geometry capacity it was created for.
+	///
+	/// # Errors
+	/// Returns a model load, upload, merge, or renderer error.
+	pub(super) fn import_model(&mut self, path: &Path) -> Result<()> {
+		if self
+			.workspace()
+			.is_some_and(|editor| !editor.allows_model_import())
+		{
+			return Err(Error::failed_precondition(
+				"Use Add Reference in the Stage tab",
+			));
+		}
+		let host = match path.extension().and_then(|ext| ext.to_str()) {
+			Some(ext) if ext.eq_ignore_ascii_case("gltf") => load_gltf(path)?,
+			Some(ext)
+				if ext.eq_ignore_ascii_case("usdz")
+					|| ext.eq_ignore_ascii_case("usdc")
+					|| ext.eq_ignore_ascii_case("usda")
+					|| ext.eq_ignore_ascii_case("usd") =>
+			{
+				load_usd(path)?
+			}
+			_ => load_glb(path)?,
+		};
+		let mut added_bounds = None;
+		for row in scene_node_info(host.scene())
+			.iter()
+			.filter(|row| row.parent.is_none())
+		{
+			if let Some(part) = row.bounds {
+				expand(&mut added_bounds, part);
+			}
+		}
+		if let Some(skel_bounds) = host.animation().skeleton_bounds() {
+			expand(&mut added_bounds, skel_bounds);
+		}
+		let stem = import_namespace_stem(path);
+		let mut view = self.content.view();
+		let (mut ns_prefix, mut suffix) = (stem.clone(), 1);
+		while view
+			.asset
+			.namespaces()
+			.contains(view.asset.scene(), &ns_prefix)
+		{
+			suffix += 1;
+			ns_prefix = format!("{stem}_{suffix}");
+		}
+		view.asset.import(host, &ns_prefix)?;
+		if let Some(part) = added_bounds {
+			let mut bounds = Some(view.bounds);
+			expand(&mut bounds, part);
+			view.bounds = bounds.unwrap_or(view.bounds);
+		}
+		let scene = view.asset.scene();
+		let (vertices, indices) = scene
+			.meshes
+			.iter()
+			.try_fold((0u32, 0u32), |(vertices, indices), mesh| {
+				Some((
+					vertices.checked_add(u32::try_from(mesh.data.vertices.len()).ok()?)?,
+					indices.checked_add(u32::try_from(mesh.data.indices.len()).ok()?)?,
+				))
+			})
+			.ok_or_else(|| Error::out_of_range("import exceeds u32 geometry capacity"))?;
+		let material_count = scene.materials.len()
+			+ usize::from(
+				scene
+					.nodes
+					.iter()
+					.any(|node| node.mesh.0 != 0 && node.material.is_none()),
+			);
+		let config = self.renderer.config();
+		if vertices > config.max_vertex_count
+			|| indices > config.max_index_count
+			|| u32::try_from(material_count).unwrap_or(u32::MAX) > config.max_materials_per_scene
+		{
+			let next = Renderer::new(
+				self.runtime,
+				RendererConfig {
+					max_vertex_count: vertices.max(64),
+					max_index_count: indices
+						.checked_mul(2)
+						.ok_or_else(|| Error::out_of_range("import exceeds u32 wireframe capacity"))?
+						.max(192),
+					max_materials_per_scene: u32::try_from(material_count)
+						.map_err(|_| Error::out_of_range("import exceeds u32 material capacity"))?
+						.clamp(1, 1024),
+					..config.clone()
+				},
+			)?;
+			self.renderer.close()?;
+			self.renderer = next;
+			view.frame = None;
+		}
+		view.dirty = true;
+		drop(view);
+		if let Some(editor) = self.workspace() {
+			editor.reopened();
+		}
+		Ok(())
+	}
+
 	pub(super) fn set_camera_preset(&mut self, preset: CameraPreset) {
 		self.content.view().orbit.navigation = CameraNavigationConfig::preset(preset);
-		if let Some(editor) = self.workspace() {
-			editor.camera_preset_changed();
+	}
+	/// Menu labels for the scene's authored cameras (`Camera N` when unnamed).
+	pub(super) fn scene_camera_labels(&self) -> Vec<String> {
+		self
+			.content
+			.view()
+			.asset
+			.scene()
+			.cameras
+			.iter()
+			.enumerate()
+			.map(|(index, cam)| {
+				if cam.name.is_empty() {
+					format!("Camera {}", index + 1)
+				} else {
+					cam.name.clone()
+				}
+			})
+			.collect()
+	}
+	/// Jump the viewport to the scene-authored camera at `index`. The camera's
+	/// anchor node may carry animation — this applies the rest/current local
+	/// transforms, not a sampled pose.
+	pub(super) fn apply_scene_camera(&mut self, index: usize) {
+		let view = &mut *self.content.view();
+		let scene = view.asset.scene();
+		let Some(cam) = scene.cameras.get(index) else {
+			return;
+		};
+		match view.orbit.apply_scene_camera(scene, cam) {
+			Ok(()) => view.dirty = true,
+			Err(error) => {
+				let _ = self.runtime.log(
+					crate::LogLevel::Warn,
+					crate::LogComponent::UI,
+					format!(
+						"Viewer: scene camera '{}' could not be applied: {error}",
+						cam.name
+					),
+				);
+			}
 		}
 	}
 	pub(super) fn take_grid_toggle(&mut self) -> bool {
@@ -1671,10 +2205,16 @@ impl<'runtime> ModelMode<'runtime> {
 	}
 }
 pub(super) fn is_model_path(path: &Path) -> bool {
+	is_usd_path(path)
+		|| path
+			.extension()
+			.is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
+}
+
+/// Whether a path names a USD-family file the editor can save back to.
+fn is_usd_path(path: &Path) -> bool {
 	path.extension().is_some_and(|ext| {
-		ext.eq_ignore_ascii_case("glb")
-			|| ext.eq_ignore_ascii_case("gltf")
-			|| ext.eq_ignore_ascii_case("usdz")
+		ext.eq_ignore_ascii_case("usdz")
 			|| ext.eq_ignore_ascii_case("usdc")
 			|| ext.eq_ignore_ascii_case("usda")
 			|| ext.eq_ignore_ascii_case("usd")
@@ -1735,43 +2275,28 @@ fn aspect(rect: PixelRect) -> f32 {
 	rect.w as f32 / rect.h as f32
 }
 
-/// Snap a raw grid cell size to a clean `1 / 2 / 5 × 10^k` world-unit spacing.
-fn nice_grid_spacing(raw: f32) -> f32 {
-	let raw = raw.max(1e-4);
-	let exp = raw.log10().floor();
-	let base = 10.0_f32.powf(exp);
-	let norm = raw / base;
-	let step = if norm <= 1.5 {
-		1.0
-	} else if norm <= 3.5 {
-		2.0
-	} else if norm <= 7.5 {
-		5.0
-	} else {
-		10.0
-	};
-	step * base
-}
+/// Metric grid minor spacing: one grid unit is 10 cm, majors land on meters.
+pub(crate) const GRID_MINOR_METERS: f32 = 0.1;
+/// Solid grid radius: 10 majors (1 m each) — 20 m of fully opaque grid.
+pub(crate) const GRID_SOLID_METERS: f32 = 10.0;
+/// The radial fade runs 5 majors past the solid region (10 m → 15 m).
+pub(crate) const GRID_FADE_METERS: f32 = 5.0;
+/// The quad extends 5 m beyond the fade so the gradient fully resolves
+/// inside the sheet — no clipped tail at the geometry edge.
+pub(crate) const GRID_MARGIN_METERS: f32 = 5.0;
 
-/// Build a fixed world-origin (`Y = 0`, `XZ = (0, 0)`) grid configuration sized
-/// once from the asset's initial bounds so hiding or isolating nodes never
-/// moves or rescales the grid.
-fn world_locked_grid(bounds: Aabb) -> SceneGridConfig {
-	let reach = bounds
-		.min
-		.x
-		.abs()
-		.max(bounds.max.x.abs())
-		.max(bounds.min.z.abs())
-		.max(bounds.max.z.abs())
-		.max(0.5);
-	let raw_extent = reach * 8.0;
-	let spacing = nice_grid_spacing(raw_extent / 24.0);
-	let extent = (spacing * 60.0).max(raw_extent * 2.5);
+/// The fixed metric ground grid: world-origin (`Y = 0`, `XZ = (0, 0)`),
+/// 10 cm minors, 1 m majors, fully opaque across a 10 m radius and fading
+/// to transparent over the next 5 m. The scale never moves with the scene
+/// so the grid is a readable metric ruler regardless of model size.
+fn metric_grid() -> SceneGridConfig {
 	SceneGridConfig {
 		plane_y: 0.0,
-		extent,
-		spacing,
+		extent: GRID_SOLID_METERS + GRID_FADE_METERS + GRID_MARGIN_METERS,
+		spacing: GRID_MINOR_METERS,
+		fade_inner: GRID_SOLID_METERS,
+		fade_outer: GRID_SOLID_METERS + GRID_FADE_METERS,
+		major_every: 10,
 		..SceneGridConfig::default()
 	}
 }
@@ -1830,6 +2355,28 @@ pub fn scene_node_info(scene: &Scene) -> Vec<SceneNodeInfo> {
 
 fn expand(bounds: &mut Option<Aabb>, other: Aabb) {
 	bounds.get_or_insert(other).expand(other);
+}
+
+/// Namespace prefix for an imported model file: the stem normalized to a
+/// namespace path (`"import"` when the stem yields no valid segment).
+fn import_namespace_stem(path: &Path) -> String {
+	let cleaned: String = path
+		.file_stem()
+		.map(|s| s.to_string_lossy().into_owned())
+		.unwrap_or_default()
+		.chars()
+		.map(|c| {
+			if c.is_ascii_alphanumeric() || c == '_' {
+				c
+			} else {
+				'_'
+			}
+		})
+		.collect();
+	match crate::render::normalize_namespace(&cleaned) {
+		Ok(ns) if !ns.is_empty() => ns,
+		_ => "import".to_owned(),
+	}
 }
 
 fn has_visible_geometry(scene: &Scene, parents: &[Option<usize>]) -> bool {

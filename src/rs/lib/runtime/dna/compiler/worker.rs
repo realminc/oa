@@ -1,16 +1,37 @@
 //! Bounded compiler worker; owns its Slang session and no Device or GPU resource.
 //! Donor: device/jit.rs; channel bounds and detached-owner lifecycle unchanged.
-use super::{CompiledChain, SlangCompiler};
+use super::{CompiledChain, SlangCompiler, SlangStage, validate_with_spirv_tools};
 use crate::runtime::dna::{fusion::census::JitOutcome, ir::elementwise::Program};
 
 /// Compilations waiting on the single background worker; together with the
 /// admission bound this caps total compile work per device lifetime.
 const MAX_QUEUED_COMPILATIONS: usize = 16;
+
+/// Payload submitted to the background Slang compiler worker.
+pub(in crate::runtime) enum CompileTask {
+	Elementwise(Program),
+	ShaderStage {
+		key: Vec<u8>,
+		source: String,
+		entry: &'static str,
+		stage: SlangStage,
+	},
+}
+
 /// One queued specialization: everything the worker needs to compile the
-/// program for the device's descriptor profile.
+/// program or shader stage for the device's descriptor profile.
 pub(in crate::runtime) struct CompileRequest {
-	pub(in crate::runtime) program: Program,
+	pub(in crate::runtime) task: CompileTask,
 	pub(in crate::runtime) bounded: bool,
+}
+
+/// Validated SPIR-V output returned by the background compiler worker.
+pub(in crate::runtime) enum CompileArtifact {
+	Chain(CompiledChain),
+	StageWords {
+		words: Vec<u32>,
+		compile_time: std::time::Duration,
+	},
 }
 
 /// Folded back under the jit lock by the next admission, record lookup or
@@ -18,7 +39,7 @@ pub(in crate::runtime) struct CompileRequest {
 pub(in crate::runtime) struct CompileResult {
 	pub(in crate::runtime) key: Vec<u8>,
 	pub(in crate::runtime) compiler_version: String,
-	pub(in crate::runtime) result: Result<CompiledChain, JitOutcome>,
+	pub(in crate::runtime) result: Result<CompileArtifact, JitOutcome>,
 }
 
 /// Bounded background compiler: Slang compilation, `spirv-val` and ABI
@@ -54,18 +75,51 @@ fn compile_worker_main(
 	outbox: std::sync::mpsc::Sender<CompileResult>,
 ) {
 	while let Ok(request) = inbox.recv() {
+		let (key, result) = match request.task {
+			CompileTask::Elementwise(program) => {
+				let key = program.artifact_key();
+				let compiled = compiler
+					.compile_program(&program, request.bounded)
+					.map(CompileArtifact::Chain)
+					.map_err(|error| {
+						crate::log_warn!(
+							crate::LogComponent::RUNTIME,
+							"JIT specialization admission rejected: {error:?}"
+						);
+						JitOutcome::CompileRejected
+					});
+				(key, compiled)
+			}
+			CompileTask::ShaderStage {
+				key,
+				source,
+				entry,
+				stage,
+			} => {
+				let started = std::time::Instant::now();
+				let compiled = compiler
+					.compile_stage_source(&source, entry, stage, request.bounded)
+					.and_then(|words| {
+						validate_with_spirv_tools(&words, request.bounded)?;
+						Ok(CompileArtifact::StageWords {
+							words,
+							compile_time: started.elapsed(),
+						})
+					})
+					.map_err(|error| {
+						crate::log_warn!(
+							crate::LogComponent::RUNTIME,
+							"JIT shader-stage specialization rejected: {error:?}"
+						);
+						JitOutcome::CompileRejected
+					});
+				(key, compiled)
+			}
+		};
 		let result = CompileResult {
-			key: request.program.artifact_key(),
+			key,
 			compiler_version: compiler.version.clone(),
-			result: compiler
-				.compile_program(&request.program, request.bounded)
-				.map_err(|error| {
-					crate::log_warn!(
-						crate::LogComponent::RUNTIME,
-						"JIT specialization admission rejected: {error:?}"
-					);
-					JitOutcome::CompileRejected
-				}),
+			result,
 		};
 		if outbox.send(result).is_err() {
 			return;

@@ -1,57 +1,28 @@
-//! Host-side skeletal animation values and operations.
+//! Host-side skeletal-animation operations.
 //!
-//! Sparse keyframe curves, uniform sampled clips, validated skeleton poses,
-//! and Maya-semantic joints. This domain is host-only: it composes
-//! [`crate::core::Transform`] and [`crate::vlm`] math without depending on
-//! the Vulkan runtime.
+//! Validated construction and evaluation of the [`crate::core`] animation
+//! value types (`AnimClip`, `AnimCurve`, `SkeletonPose`), Maya-style playback
+//! transport state, and the four-influence linear-blend skinning evaluator.
+//! All math is host-only: it composes [`crate::core::Transform`] and
+//! [`crate::vlm`] without depending on the Vulkan device path.
 //!
-//! Donor: `oa/animation/*` (`oacpp/source/cpp/include/oa/animation/` and
-//! `oacpp/source/cpp/lib/oa/animation/`).
-//!
-//! | C++ | Rust |
-//! | --- | --- |
-//! | `oa::Duration` (core) | [`crate::core::Duration`] |
-//! | `oa::AnimInterpolation` | [`AnimInterpolation`] |
-//! | `oa::AnimWrapMode` | [`AnimWrapMode`] |
-//! | `oa::Keyframe<T>` | [`Keyframe<T>`] |
-//! | `oa::AnimCurve<T>` | [`AnimCurve<T>`] |
-//! | `oa::AnimClip` | [`AnimClip`] |
-//! | `oa::SkelPose` | [`SkelPose`] |
-//! | `oa::Joint` | [`Joint`] |
-//! | `oa::JointDegreesOfFreedom` | [`JointDegreesOfFreedom`] |
-//! | `oa::JointRotationLimits` | [`JointRotationLimits`] |
-//! | `oa::FnAnim::*` | free functions in this module |
-//! | `oa::FnJoint::*` | [`Joint`] methods |
-//!
-//! The C++ overloaded `FnAnim` operation names are spelled out per value
-//! type (`create_clip`, `sample_clip`, `create_curve`, `sample_curve`, …)
+//! Donor: `oa::FnAnim::*` (`oacpp/source/cpp/lib/oa/animation/`). The C++
+//! overloaded operation names are spelled out per value type
+//! (`create_clip`, `sample_clip`, `create_curve`, `sample_curve`, …)
 //! because Rust does not overload on argument type.
 
-mod clip;
-mod curve;
-mod joint;
-mod keyframe;
 mod playback;
-mod pose;
-mod skeleton;
 mod skin;
-mod track;
 
-pub use clip::{AnimClip, AnimWrapMode};
-pub use curve::AnimCurve;
-pub use joint::{Joint, JointDegreesOfFreedom, JointRotationLimits};
-pub use keyframe::{AnimCurveValue, AnimInterpolation, Keyframe};
 pub use playback::{PlaybackLoopMode, PlaybackState};
-pub use pose::SkelPose;
-pub use skeleton::{BoneEdge, Skeleton, SkeletonJoint};
-pub use skin::{SkinBinding, SkinInfluence, skin_vertices};
-pub use track::{
-	AnimationClip, AnimationClipData, ClipEvalCursor, DenseSkeletalClip, TrackSamples, TransformTrack,
-};
+pub use skin::skin_vertices;
 
 use crate::{
 	Error, Result,
-	core::{Duration, Transform},
+	core::{
+		AnimClip, AnimCurve, AnimCurveValue, AnimInterpolation, AnimWrapMode, Duration, Keyframe,
+		SkeletonPose, Transform,
+	},
 	vlm,
 };
 
@@ -91,7 +62,7 @@ fn validate_clip_metadata(clip: &AnimClip) -> Result<()> {
 }
 
 fn interpolate_transform(a: &Transform, b: &Transform, weight: f32) -> Transform {
-	let mut result = Transform::default();
+	let mut result = Transform::new();
 	result.set_position(a.position().lerp(b.position(), weight));
 	result.set_rotation(
 		a.rotation()
@@ -268,7 +239,7 @@ fn checked_bake_time(start_nanoseconds: i64, frame: u32, frames_per_second: f32)
 	Some(start_nanoseconds + offset)
 }
 
-/// Create a validated [`SkelPose`] from local joint transforms.
+/// Create a validated [`SkeletonPose`] from local joint transforms.
 ///
 /// # Errors
 ///
@@ -276,30 +247,30 @@ fn checked_bake_time(start_nanoseconds: i64, frame: u32, frames_per_second: f32)
 /// transform, or exceeds the supported joint count.
 ///
 /// Donor: `oa::FnAnim::createPose`.
-pub fn create_pose(skeleton_id: u32, local_transforms: &[Transform]) -> Result<SkelPose> {
+pub fn create_pose(skeleton_id: u32, local_transforms: &[Transform]) -> Result<SkeletonPose> {
 	validate_transforms(local_transforms)?;
 	if local_transforms.len() > u32::MAX as usize {
 		return Err(Error::out_of_range(
-			"SkelPose joint count exceeds the supported range",
+			"SkeletonPose joint count exceeds the supported range",
 		));
 	}
-	Ok(SkelPose {
+	Ok(SkeletonPose {
 		skeleton_id,
 		local_transforms: local_transforms.to_vec(),
 	})
 }
 
-/// Re-validate a [`SkelPose`].
+/// Re-validate a [`SkeletonPose`].
 ///
 /// # Errors
 ///
 /// Returns an error under the same contract as [`create_pose`].
 ///
-/// Donor: `oa::FnAnim::validate(SkelPose)`.
-pub fn validate_pose(pose: &SkelPose) -> Result<()> {
+/// Donor: `oa::FnAnim::validate(SkeletonPose)`.
+pub fn validate_pose(pose: &SkeletonPose) -> Result<()> {
 	if pose.local_transforms.len() > u32::MAX as usize {
 		return Err(Error::out_of_range(
-			"SkelPose joint count exceeds the supported range",
+			"SkeletonPose joint count exceeds the supported range",
 		));
 	}
 	validate_transforms(&pose.local_transforms)
@@ -367,7 +338,7 @@ pub fn validate_clip(clip: &AnimClip) -> Result<()> {
 /// Returns an error when the clip is invalid or `frame` is out of range.
 ///
 /// Donor: `oa::FnAnim::getFrame`.
-pub fn frame(clip: &AnimClip, frame: u32) -> Result<SkelPose> {
+pub fn frame(clip: &AnimClip, frame: u32) -> Result<SkeletonPose> {
 	validate_clip_metadata(clip)?;
 	if frame >= clip.frame_count {
 		return Err(Error::out_of_range("AnimClip frame is out of range"));
@@ -391,7 +362,7 @@ pub fn sample_clip(
 	clip: &AnimClip,
 	time_seconds: f64,
 	wrap_mode: AnimWrapMode,
-) -> Result<SkelPose> {
+) -> Result<SkeletonPose> {
 	validate_clip_metadata(clip)?;
 	if !time_seconds.is_finite() {
 		return Err(Error::invalid_argument(
@@ -441,7 +412,7 @@ pub fn sample_clip(
 			weight,
 		));
 	}
-	Ok(SkelPose {
+	Ok(SkeletonPose {
 		skeleton_id: clip.skeleton_id,
 		local_transforms,
 	})

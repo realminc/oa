@@ -24,7 +24,8 @@ pub struct Quat<T: Float = f32> {
 	pub w: T,
 }
 
-pub type DQuat = Quat<f64>;
+pub type Quatf = Quat<f32>;
+pub type Quatd = Quat<f64>;
 
 impl<T: Float> Default for Quat<T> {
 	#[inline]

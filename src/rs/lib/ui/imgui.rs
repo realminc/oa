@@ -17,7 +17,7 @@ pub use crate::imgui::{
 	DragDropPayload, Font, Frame, Key, ListClipper, MouseButton, MouseCursor, PopupFlags, Rect,
 	RoundCorners, ScrollbarStyle, SelectableFlags, SliderFlags, SortDirection, Style, TabBarFlags,
 	TableColumnFlags, TableColumnSortSpec, TableFlags, TableSortSpecs, Texel, TextFieldStyle,
-	TextureId, TreeNodeFlags, WindowFlags, hex_rgba, mul_alpha,
+	TextureId, TreeNodeFlags, WindowFlags, hex_rgba, mul_alpha, mul_rgb,
 };
 
 pub use super::text::BakedFont;

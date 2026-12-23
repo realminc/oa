@@ -3,7 +3,9 @@ use crate::{
 	runtime::{
 		BufferAccess, PushConstant,
 		dna::{kernel::PhysicalWriteContract, tuning::ObservedRoute},
-		graph::executable::{BufferCopyNode, BufferHazard, ComputeNode, ExecutableGraph, GraphNode},
+		graph::executable::{
+			BufferCopyNode, BufferHazard, ComputeNode, CustomComputeNode, ExecutableGraph, GraphNode,
+		},
 	},
 };
 
@@ -277,6 +279,7 @@ impl CommandPool {
 					validate_buffer_copy(copy)?;
 					Ok(None)
 				}
+				GraphNode::CustomCompute(_) | GraphNode::Scene(_) => Ok(None),
 				#[cfg(feature = "video")]
 				GraphNode::VideoDecode(video) => {
 					if reusable_device.is_some() {
@@ -420,6 +423,20 @@ impl CommandPool {
 				GraphNode::BufferCopy(copy) => {
 					record_buffer_copy(device, command_buffer, copy)?;
 					copy_writes = true;
+					continue;
+				}
+				GraphNode::CustomCompute(node) => {
+					record_custom_compute(device, command_buffer, node)?;
+					compute_writes |= node
+						.buffers
+						.iter()
+						.any(|usage| usage.access != BufferAccess::Read)
+						|| node.graphics.iter().any(|usage| usage.access.writes());
+					jit_pipelines.push(node.retained.clone());
+					continue;
+				}
+				GraphNode::Scene(node) => {
+					context.record_scene_raster(command_buffer, node)?;
 					continue;
 				}
 				#[cfg(feature = "video")]
@@ -909,6 +926,70 @@ fn record_buffer_barriers(
 	Ok(())
 }
 
+/// Record one data-carried compute dispatch outside the kernel registry:
+/// pipeline, set, push bytes, and workgroups arrive in the node.
+fn record_custom_compute(
+	device: &Device,
+	command_buffer: vk::CommandBuffer,
+	node: &CustomComputeNode,
+) -> Result<()> {
+	// SAFETY: the node owns an admitted pipeline, a written descriptor set,
+	// and workgroups bounded against pipeline limits at construction.
+	unsafe {
+		if let Some((src, dst, size)) = node.pre_copy
+			&& size > 0
+		{
+			let region = vk::BufferCopy::new().set_size(size);
+			device.cmd_copy_buffer(command_buffer, src, dst, &[region])?;
+			let barrier = vk::BufferMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+				.set_dst_stage_mask(
+					vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+						| vk::PipelineStageFlagBits2::VERTEX_ATTRIBUTE_INPUT_BIT,
+				)
+				.set_dst_access_mask(
+					vk::AccessFlagBits2::SHADER_WRITE_BIT | vk::AccessFlagBits2::VERTEX_ATTRIBUTE_READ_BIT,
+				)
+				.set_buffer(dst)
+				.set_size(size);
+			device.pipeline_barrier(
+				command_buffer,
+				&vk::DependencyInfo::new()
+					.set_buffer_memory_barriers(std::slice::from_ref(&barrier))
+					.map_err(Error::from)?,
+			)?;
+		}
+		device.cmd_bind_pipeline(
+			command_buffer,
+			vk::PipelineBindPoint::COMPUTE,
+			node.pipeline,
+		)?;
+		device.cmd_bind_descriptor_sets(
+			command_buffer,
+			vk::PipelineBindPoint::COMPUTE,
+			node.pipeline_layout,
+			0,
+			&[node.descriptor_set],
+			&[],
+		)?;
+		device.cmd_push_constants(
+			command_buffer,
+			node.pipeline_layout,
+			vk::ShaderStageFlagBits::COMPUTE_BIT,
+			0,
+			&node.push_data,
+		)?;
+		device.cmd_dispatch(
+			command_buffer,
+			node.workgroups[0],
+			node.workgroups[1],
+			node.workgroups[2],
+		)?;
+	}
+	Ok(())
+}
+
 fn validate_buffer_copy(copy: &BufferCopyNode) -> Result<()> {
 	let [source, destination] = &copy.buffers;
 	if source.buffer.same_as(&destination.buffer)
@@ -1187,7 +1268,7 @@ impl RecordedCommandBuffer {
 		}
 	}
 
-	pub(in crate::runtime::device) fn pool_kind(&self) -> CommandPoolKind {
+	pub(in crate::runtime) fn pool_kind(&self) -> CommandPoolKind {
 		match &self.allocation {
 			CommandBufferAllocation::Owned { pool, .. } => *pool,
 			CommandBufferAllocation::Reusable(command) => command.inner.pool,
@@ -1205,6 +1286,14 @@ impl RecordedCommandBuffer {
 	/// without exposing it on the submission event.
 	pub(in crate::runtime) fn suppress_event_timing(&mut self) {
 		self.event_timing_suppressed = true;
+	}
+
+	/// Retain a graphics/compute [`RouteTimings`] query pool until this command
+	/// buffer retires after GPU completion.
+	pub(in crate::runtime::device) fn attach_route_timings(&mut self, timings: Arc<RouteTimings>) {
+		if let CommandBufferAllocation::Owned { _route_timings, .. } = &mut self.allocation {
+			*_route_timings = Some(timings);
+		}
 	}
 
 	pub(in crate::runtime::device) fn reusable(&self) -> Option<ReusableCommandBuffer> {

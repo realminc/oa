@@ -20,9 +20,10 @@ use crate::{Color, DType, Error, Image, ImageFormat, ImageLayout, Matrix, Result
 /// Internal backing for a `Texture` value.
 #[derive(Clone)]
 enum TextureBacking {
-	/// Buffer-backed: a U8 Matrix `[H, W, 4]` plus an uploaded native image.
-	BufferBacked {
-		data: Matrix,
+	/// Device-local Vulkan image backing without a duplicate `Matrix` SSBO copy.
+	/// Host readback uses an explicit on-demand level-0 GPU→host transfer.
+	ImageBacked {
+		runtime: crate::runtime::RuntimeHandle,
 		native: Rc<crate::runtime::NativeRgbaImage>,
 	},
 	/// Render-target-backed: a non-owning view of an already-allocated native
@@ -83,7 +84,7 @@ impl Texture {
 
 	pub(crate) fn runtime(&self) -> &crate::runtime::RuntimeHandle {
 		match &self.backing {
-			TextureBacking::BufferBacked { data, .. } => data.runtime(),
+			TextureBacking::ImageBacked { runtime, .. } => runtime,
 			TextureBacking::RenderTarget { runtime, .. } => runtime,
 		}
 	}
@@ -91,7 +92,7 @@ impl Texture {
 	/// Return the texture width.
 	pub fn width(&self) -> usize {
 		match &self.backing {
-			TextureBacking::BufferBacked { data, .. } => data.shape()[1],
+			TextureBacking::ImageBacked { native, .. } => native.width() as usize,
 			TextureBacking::RenderTarget { width, .. } => *width as usize,
 		}
 	}
@@ -99,7 +100,7 @@ impl Texture {
 	/// Return the texture height.
 	pub fn height(&self) -> usize {
 		match &self.backing {
-			TextureBacking::BufferBacked { data, .. } => data.shape()[0],
+			TextureBacking::ImageBacked { native, .. } => native.height() as usize,
 			TextureBacking::RenderTarget { height, .. } => *height as usize,
 		}
 	}
@@ -107,14 +108,13 @@ impl Texture {
 	/// Return the packed byte dtype (always `U8` for RGBA8 textures).
 	pub fn dtype(&self) -> DType {
 		match &self.backing {
-			TextureBacking::BufferBacked { data, .. } => data.dtype(),
-			TextureBacking::RenderTarget { .. } => DType::U8,
+			TextureBacking::ImageBacked { .. } | TextureBacking::RenderTarget { .. } => DType::U8,
 		}
 	}
 
 	/// Read packed row-major RGBA8 pixels to host memory.
 	///
-	/// Only available for buffer-backed textures. Render-target-backed textures
+	/// Only available for image-backed textures. Render-target-backed textures
 	/// must use `RenderFrame::consume_readback` instead.
 	///
 	/// # Errors
@@ -123,7 +123,14 @@ impl Texture {
 	/// invalidation fails, or when called on a render-target-backed Texture.
 	pub fn read_rgba8(&self) -> Result<Vec<u8>> {
 		match &self.backing {
-			TextureBacking::BufferBacked { data, .. } => data.read::<u8>(),
+			TextureBacking::ImageBacked { runtime, native } => {
+				if native.is_compressed() {
+					return Err(Error::invalid_argument(
+						"render::Texture::read_rgba8 is not available for GPU block-compressed textures",
+					));
+				}
+				runtime.readback_native_rgba_level_zero(native)
+			}
 			TextureBacking::RenderTarget { .. } => Err(Error::failed_precondition(
 				"render::Texture::read_rgba8 is not available for render-target-backed textures; \
 				 use RenderFrame::consume_readback",
@@ -133,7 +140,7 @@ impl Texture {
 
 	pub(crate) fn native(&self) -> Option<Rc<crate::runtime::NativeRgbaImage>> {
 		match &self.backing {
-			TextureBacking::BufferBacked { native, .. } => Some(native.clone()),
+			TextureBacking::ImageBacked { native, .. } => Some(native.clone()),
 			TextureBacking::RenderTarget { .. } => None,
 		}
 	}
@@ -159,7 +166,7 @@ impl Texture {
 					.borrow_mut()
 					.mark_texture_consumed(lease.slot, lease.generation, event)
 			}
-			TextureBacking::BufferBacked { .. } => Err(Error::failed_precondition(
+			TextureBacking::ImageBacked { .. } => Err(Error::failed_precondition(
 				"consumer completion applies only to render-target-backed textures",
 			)),
 		}
@@ -176,7 +183,7 @@ impl Texture {
 				height,
 				..
 			} => Some((*image, *view, *width, *height, owner.clone())),
-			TextureBacking::BufferBacked { .. } => None,
+			TextureBacking::ImageBacked { .. } => None,
 		}
 	}
 
@@ -228,8 +235,13 @@ pub fn texture_from_rgba8_on(
 			"render::texture_from_rgba8 requires exactly width * height * 4 bytes",
 		));
 	}
-	let data = Matrix::new_from_slice_on(runtime, [height, width, 4], rgba)?;
-	texture_from_matrix(data, width, height)
+	let w32 =
+		u32::try_from(width).map_err(|_| Error::out_of_range("texture width exceeds Vulkan limits"))?;
+	let h32 = u32::try_from(height)
+		.map_err(|_| Error::out_of_range("texture height exceeds Vulkan limits"))?;
+	let handle = runtime.handle();
+	let native = handle.upload_native_rgba_bytes(rgba, w32, h32, false)?;
+	texture_from_native(handle, native)
 }
 
 /// Convert one packed RGBA8 HWC image into an independent Texture value.
@@ -251,10 +263,16 @@ pub fn texture_from_image(image: &Image) -> Result<Texture> {
 			"render::texture_from_image requires an HWC RGBA U8 image",
 		));
 	}
-	let data = crate::matrix::copy(image.as_matrix())?;
-	let width = image.as_matrix().shape()[1];
-	let height = image.as_matrix().shape()[0];
-	texture_from_matrix(data, width, height)
+	let matrix = image.as_matrix();
+	let width = matrix.shape()[1];
+	let height = matrix.shape()[0];
+	let w32 =
+		u32::try_from(width).map_err(|_| Error::out_of_range("texture width exceeds Vulkan limits"))?;
+	let h32 = u32::try_from(height)
+		.map_err(|_| Error::out_of_range("texture height exceeds Vulkan limits"))?;
+	let handle = matrix.runtime().clone();
+	let native = handle.upload_native_rgba_image(matrix.storage(), w32, h32, false)?;
+	texture_from_native(handle, native)
 }
 
 /// Decode a still-image file directly into a packed RGBA8 Texture.
@@ -307,15 +325,17 @@ pub fn texture_from_file_on(runtime: &Runtime, path: impl AsRef<Path>) -> Result
 ///
 /// Returns an error when the device copy cannot be recorded.
 pub fn blit(texture: &Texture) -> Result<Texture> {
-	let data = match &texture.backing {
-		TextureBacking::BufferBacked { data, .. } => crate::matrix::copy(data)?,
+	let (runtime, native) = match &texture.backing {
+		TextureBacking::ImageBacked { runtime, native } => {
+			(runtime.clone(), runtime.copy_native_rgba_image(native)?)
+		}
 		TextureBacking::RenderTarget { .. } => {
 			return Err(Error::failed_precondition(
 				"render::blit is not available for render-target-backed textures",
 			));
 		}
 	};
-	texture_from_matrix(data, texture.width(), texture.height())
+	texture_from_native(runtime, native)
 }
 
 /// Return an independent packed Texture filled with one RGBA8 clear color.
@@ -347,15 +367,12 @@ pub fn clear(texture: &Texture, color: Color) -> Result<Texture> {
 
 fn texture_from_rgba8_from_runtime(texture: &Texture, rgba: &[u8]) -> Result<Texture> {
 	let runtime = texture.runtime().clone();
-	let element_count = rgba.len();
-	let data = Matrix::allocate(
-		&runtime,
-		vec![texture.height(), texture.width(), 4],
-		element_count,
-		DType::U8,
-	)?;
-	data.write_values(rgba)?;
-	texture_from_matrix(data, texture.width(), texture.height())
+	let w32 = u32::try_from(texture.width())
+		.map_err(|_| Error::out_of_range("texture width exceeds Vulkan limits"))?;
+	let h32 = u32::try_from(texture.height())
+		.map_err(|_| Error::out_of_range("texture height exceeds Vulkan limits"))?;
+	let native = runtime.upload_native_rgba_bytes(rgba, w32, h32, false)?;
+	texture_from_native(runtime, native)
 }
 
 pub(crate) fn texture_from_matrix(data: Matrix, width: usize, height: usize) -> Result<Texture> {
@@ -363,16 +380,47 @@ pub(crate) fn texture_from_matrix(data: Matrix, width: usize, height: usize) -> 
 		u32::try_from(width).map_err(|_| Error::out_of_range("texture width exceeds Vulkan limits"))?;
 	let h32 = u32::try_from(height)
 		.map_err(|_| Error::out_of_range("texture height exceeds Vulkan limits"))?;
-	let native = data
-		.runtime()
-		.upload_native_rgba_image(data.storage(), w32, h32, false)?;
-	let semantic = Rc::new(TextureSemantic::new()?);
-	// Keep value metadata on the Texture itself. Like Matrix constructors,
-	// construction does not add an unused external value to the eager graph.
-	// A real consuming operation owns semantic admission and physical bindings.
+	let runtime = data.runtime().clone();
+	let native = runtime.upload_native_rgba_image(data.storage(), w32, h32, false)?;
+	drop(data);
+	texture_from_native(runtime, native)
+}
 
+/// Upload a KTX2 block-compressed (`BC7`/`BC5`/`BC4`/`BC3`/`BC1`) or
+/// pre-mipped `RGBA8` texture directly to GPU memory on the default runtime.
+pub fn texture_from_ktx2(bytes: &[u8]) -> Result<Texture> {
+	texture_from_ktx2_on(&Runtime::current()?, bytes)
+}
+
+/// Upload a KTX2 block-compressed or pre-mipped texture directly to GPU memory
+/// on `runtime` without CPU RGBA8 decompression.
+pub fn texture_from_ktx2_on(runtime: &Runtime, bytes: &[u8]) -> Result<Texture> {
+	let parsed = super::Ktx2Image::parse(bytes)?;
+	let mips: Vec<&[u8]> = parsed.mips.iter().map(Vec::as_slice).collect();
+	let handle = runtime.handle();
+	let native = handle.upload_native_compressed_mips(
+		parsed.width,
+		parsed.height,
+		parsed.format.vk_format(),
+		&mips,
+	)?;
+	texture_from_native(handle, native)
+}
+
+/// Load and directly upload a `.ktx2` file from disk onto `runtime`.
+pub fn texture_from_ktx2_file_on(runtime: &Runtime, path: impl AsRef<Path>) -> Result<Texture> {
+	let bytes =
+		std::fs::read(path.as_ref()).map_err(|source| Error::io("KTX2 texture file read", source))?;
+	texture_from_ktx2_on(runtime, &bytes)
+}
+
+pub(super) fn texture_from_native(
+	runtime: crate::runtime::RuntimeHandle,
+	native: Rc<crate::runtime::NativeRgbaImage>,
+) -> Result<Texture> {
+	let semantic = Rc::new(TextureSemantic::new()?);
 	Ok(Texture {
-		backing: TextureBacking::BufferBacked { data, native },
+		backing: TextureBacking::ImageBacked { runtime, native },
 		semantic,
 	})
 }

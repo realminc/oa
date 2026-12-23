@@ -1,7 +1,11 @@
 //! CPU semantic mesh, material, and scene snapshots, independent of renderer
 //! storage.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+	collections::{HashMap, HashSet},
+	hash::{DefaultHasher, Hasher},
+	sync::{Arc, Mutex, OnceLock},
+};
 
 use crate::{
 	Error, Result,
@@ -95,6 +99,127 @@ pub struct SceneNode {
 	pub visible: bool,
 }
 
+/// Projection shape of a [`SceneCamera`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SceneProjection {
+	/// Pinhole perspective projection.
+	#[default]
+	Perspective,
+	/// Parallel orthographic projection.
+	Orthographic,
+}
+
+/// Named camera anchored to a scene node.
+///
+/// The node's transform (and any node-track animation) places the camera;
+/// the record carries lens and clip parameters. `sensor_*_mm` are the
+/// physical gate dimensions paired with `focal_length_mm` — the same
+/// convention USD `horizontalAperture`/`verticalAperture` uses.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneCamera {
+	/// Node carrying the camera's placement.
+	pub node: SceneNodeId,
+	pub name: String,
+	pub projection: SceneProjection,
+	pub focal_length_mm: f32,
+	pub sensor_width_mm: f32,
+	pub sensor_height_mm: f32,
+	pub clip_near: f32,
+	pub clip_far: f32,
+}
+
+/// Scene-authored light anchored to a scene node.
+///
+/// The node's transform orients the light — `Distant` emits along the
+/// node's local −Z axis in world space (the USD `DistantLight`
+/// convention).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneLight {
+	/// Infinite-distance directional light (USD `DistantLight` /
+	/// `KHR_lights_punctual` `directional`).
+	Distant {
+		/// Node carrying the light's orientation.
+		node: SceneNodeId,
+		name: String,
+		/// Linear RGB light color.
+		color: [f32; 3],
+		/// Directional illuminance in lux.
+		intensity: f32,
+	},
+	/// Environment dome (USD `DomeLight`). `texture` is an optional dome
+	/// image asset path resolved against the source layer.
+	Dome {
+		/// Node carrying the dome's rotation.
+		node: SceneNodeId,
+		name: String,
+		/// Linear RGB tint color.
+		color: [f32; 3],
+		/// Dome radiance multiplier (USD `intensity` convention).
+		intensity: f32,
+		texture: Option<String>,
+	},
+	/// Omnidirectional punctual light (`KHR_lights_punctual` `point`; USD
+	/// `SphereLight` plus punctual approximations of `CylinderLight`,
+	/// `DiskLight`, and `RectLight`).
+	Point {
+		/// Node carrying the light's position.
+		node: SceneNodeId,
+		name: String,
+		/// Linear RGB light color.
+		color: [f32; 3],
+		/// Punctual intensity in candela-equivalent units (the 1/d²
+		/// attenuation treats `intensity` as candela; glTF `point`
+		/// intensity is natively candela).
+		intensity: f32,
+		/// Smooth influence falloff radius in world units; `0` disables
+		/// the window (glTF `range`; USD has no cutoff and passes 0).
+		radius: f32,
+	},
+	/// Cone spot light (USD `SpotLight` / `KHR_lights_punctual` `spot`).
+	/// The cone emits along the node's local −Z axis, matching the
+	/// `Distant` emission convention.
+	Spot {
+		/// Node carrying the light's position and cone axis.
+		node: SceneNodeId,
+		name: String,
+		/// Linear RGB light color.
+		color: [f32; 3],
+		/// Punctual intensity in candela-equivalent units.
+		intensity: f32,
+		/// Smooth influence falloff radius in world units; `0` disables.
+		radius: f32,
+		/// Full-intensity inner cone half-angle in radians.
+		cone_inner_rad: f32,
+		/// Cutoff outer cone half-angle in radians.
+		cone_outer_rad: f32,
+	},
+}
+
+impl SceneLight {
+	/// Node carrying the light's transform.
+	pub fn node(&self) -> SceneNodeId {
+		*self.node_ref()
+	}
+	fn node_ref(&self) -> &SceneNodeId {
+		match self {
+			Self::Distant { node, .. }
+			| Self::Dome { node, .. }
+			| Self::Point { node, .. }
+			| Self::Spot { node, .. } => node,
+		}
+	}
+	/// Mutable access to the anchoring node id (used when remapping ids
+	/// on scene import).
+	pub(crate) fn node_mut(&mut self) -> &mut SceneNodeId {
+		match self {
+			Self::Distant { node, .. }
+			| Self::Dome { node, .. }
+			| Self::Point { node, .. }
+			| Self::Spot { node, .. } => node,
+		}
+	}
+}
+
 /// Caller-owned CPU semantic scene snapshot.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
@@ -102,6 +227,18 @@ pub struct Scene {
 	/// Material library for this scene.
 	pub materials: Vec<SceneMaterial>,
 	pub nodes: Vec<SceneNode>,
+	/// Cameras authored in the scene file.
+	pub cameras: Vec<SceneCamera>,
+	/// Index into `cameras` naming the authored default view
+	/// (USD `RenderSettings.camera`). `None` falls back to the first camera.
+	pub default_camera: Option<usize>,
+	/// Lights authored in the scene file.
+	pub lights: Vec<SceneLight>,
+	/// Synthesized axis/unit-correction root node id when the importer
+	/// inserted one (USD `upAxis`/`metersPerUnit` normalization); it is not
+	/// an authored prim and should be skipped when mapping nodes back to
+	/// authored paths.
+	pub stage_root: Option<SceneNodeId>,
 }
 
 /// Validate one scene without retaining or uploading it.
@@ -116,7 +253,13 @@ pub fn validate_scene(scene: &Scene) -> Result<()> {
 		}
 		validate_mesh(&mesh.data)?;
 	}
+	validate_scene_graph(scene, |id| meshes.contains(&id))
+}
 
+pub(super) fn validate_scene_graph(
+	scene: &Scene,
+	has_mesh: impl Fn(SceneMeshId) -> bool,
+) -> Result<()> {
 	// ── Materials ─────────────────────────────────────────────────────────────
 	let mut materials = HashSet::new();
 	for mat in &scene.materials {
@@ -143,7 +286,7 @@ pub fn validate_scene(scene: &Scene) -> Result<()> {
 				"render::Scene nodes require unique non-zero IDs and finite transforms",
 			));
 		}
-		if node.mesh.0 != 0 && !meshes.contains(&node.mesh) {
+		if node.mesh.0 != 0 && !has_mesh(node.mesh) {
 			return Err(Error::invalid_argument(
 				"render::Scene node references a missing mesh",
 			));
@@ -154,6 +297,30 @@ pub fn validate_scene(scene: &Scene) -> Result<()> {
 		{
 			return Err(Error::invalid_argument(
 				"render::Scene node references a missing material",
+			));
+		}
+	}
+
+	// ── Cameras and lights ────────────────────────────────────────────────────
+	for camera in &scene.cameras {
+		if !nodes.contains_key(&camera.node) {
+			return Err(Error::invalid_argument(
+				"render::Scene camera references a missing node",
+			));
+		}
+	}
+	if scene
+		.default_camera
+		.is_some_and(|i| i >= scene.cameras.len())
+	{
+		return Err(Error::invalid_argument(
+			"render::Scene default_camera index is out of range",
+		));
+	}
+	for light in &scene.lights {
+		if !nodes.contains_key(&light.node()) {
+			return Err(Error::invalid_argument(
+				"render::Scene light references a missing node",
 			));
 		}
 	}
@@ -305,28 +472,12 @@ pub struct SceneDrawPacket {
 /// records the index range within the merged buffer that belongs to that
 /// node. Draw order follows the scene's node order.
 pub fn compile_scene_packets(scene: &Scene) -> Result<(MeshData, Vec<SceneDrawPacket>)> {
-	let (mesh, _, packets) = compile_packets(scene, false, None)?;
-	Ok((mesh, packets.into_iter().map(|draw| draw.packet).collect()))
-}
-
-pub(super) struct CompiledSceneDraw {
-	pub node_index: usize,
-	pub packet: SceneDrawPacket,
-	pub world_to_mesh: Mat4,
-}
-
-pub(super) fn compile_packets(
-	scene: &Scene,
-	preserve_front_face: bool,
-	glb_shading: Option<(&[super::glb::GlbMeshShading], bool)>,
-) -> Result<(MeshData, Vec<Vec2>, Vec<CompiledSceneDraw>)> {
 	validate_scene(scene)?;
 	let node_by_id: HashMap<_, _> = scene.nodes.iter().map(|node| (node.id, node)).collect();
 	let mesh_by_id: HashMap<_, _> = scene.meshes.iter().map(|mesh| (mesh.id, mesh)).collect();
 	let mut output = MeshData::default();
-	let mut uv1_output = Vec::new();
 	let mut packets = Vec::new();
-	for (node_index, node) in scene.nodes.iter().enumerate() {
+	for node in &scene.nodes {
 		if !is_visible(node, &node_by_id) || node.mesh.0 == 0 {
 			continue;
 		}
@@ -339,81 +490,29 @@ pub(super) fn compile_packets(
 		let index_start = u32::try_from(output.indices.len())
 			.map_err(|_| Error::out_of_range("render::Scene index count exceeds u32"))?;
 		let mesh = mesh_by_id[&node.mesh];
-		let mirrored = preserve_front_face && world.linear_part().determinant() < 0.0;
-		let shading = glb_shading.map(|(rows, _)| &rows[mesh.id.0 as usize - 1]);
-		let use_tangents = glb_shading.is_some_and(|(_, use_tangents)| use_tangents);
-		let tangents = shading.and_then(|entry| entry.tangents.as_deref());
-		let mesh_uv1 = shading.and_then(|entry| entry.uv1.as_deref());
-		if glb_shading.is_some() {
-			if let Some(uv1) = mesh_uv1 {
-				uv1_output.extend_from_slice(uv1);
-			} else {
-				uv1_output.extend(mesh.data.vertices.iter().map(|v| v.uv));
-			}
-		}
-		output.vertices.extend(
-			mesh
-				.data
-				.vertices
-				.iter()
-				.enumerate()
-				.map(|(index, vertex)| {
-					// The GLB render-preview shader consumes tangents through this private
-					// packed vertex lane. The public scene continues to carry vertex colors.
-					let color = if use_tangents {
-						tangents.map_or(crate::vlm::Vec4::default(), |tangents| {
-							let tangent = tangents[index];
-							let direction = crate::vlm::Vec3 {
-								x: tangent.x,
-								y: tangent.y,
-								z: tangent.z,
-							} * world.linear_part();
-							crate::vlm::Vec4 {
-								x: direction.x,
-								y: direction.y,
-								z: direction.z,
-								w: if mirrored { -tangent.w } else { tangent.w },
-							}
-						})
-					} else {
-						vertex.color
-					};
-					MeshVertex {
-						position: world.transform_point(vertex.position),
-						normal: if shading.is_none_or(|entry| entry.has_normals) {
-							vertex.normal * normal_matrix
-						} else {
-							crate::vlm::Vec3::default()
-						},
-						color,
-						..*vertex
-					}
-				}),
-		);
-		for triangle in mesh.data.indices.as_chunks::<3>().0 {
-			let [a, b, c] = *triangle;
-			let ordered = if mirrored { [a, c, b] } else { [a, b, c] };
-			for index in ordered {
-				output.indices.push(
-					base
-						.checked_add(index)
-						.ok_or_else(|| Error::out_of_range("render::Scene index overflows u32"))?,
-				);
-			}
+		output
+			.vertices
+			.extend(mesh.data.vertices.iter().map(|vertex| MeshVertex {
+				position: world.transform_point(vertex.position),
+				normal: vertex.normal * normal_matrix,
+				..*vertex
+			}));
+		for &index in &mesh.data.indices {
+			output.indices.push(
+				base
+					.checked_add(index)
+					.ok_or_else(|| Error::out_of_range("render::Scene index overflows u32"))?,
+			);
 		}
 		let index_count = u32::try_from(mesh.data.indices.len())
 			.map_err(|_| Error::out_of_range("render::Scene index count exceeds u32"))?;
-		packets.push(CompiledSceneDraw {
-			node_index,
-			packet: SceneDrawPacket {
-				index_start,
-				index_count,
-				material_id: node.material,
-			},
-			world_to_mesh: Mat4::new_from_affine(normal_matrix.transpose(), Default::default()),
+		packets.push(SceneDrawPacket {
+			index_start,
+			index_count,
+			material_id: node.material,
 		});
 	}
-	Ok((output, uv1_output, packets))
+	Ok((output, packets))
 }
 
 /// The nearest visible triangle hit from [`pick_node`].
@@ -448,7 +547,11 @@ pub fn pick_node(scene: &Scene, ray: Ray, tolerance: f32) -> Option<SceneHit> {
 		.iter()
 		.map(|mesh| (mesh.id, &mesh.data))
 		.collect();
-	let mut hit: Option<SceneHit> = None;
+
+	// Broad phase: compute local rays and AABB entry distances, then visit
+	// nodes front-to-back so occluded meshes behind an already-hit node exit
+	// early without traversing their BVH.
+	let mut candidates: Vec<(usize, &MeshData, Ray, f32)> = Vec::new();
 	for (index, node) in scene.nodes.iter().enumerate() {
 		if node.mesh.0 == 0 || !is_visible(node, &node_by_id) {
 			continue;
@@ -467,33 +570,379 @@ pub fn pick_node(scene: &Scene, ray: Ray, tolerance: f32) -> Option<SceneHit> {
 			continue;
 		}
 		let bounds = local_bounds(mesh);
-		if local.try_intersect_aabb(bounds.min, bounds.max).is_none() {
+		let min = [bounds.min.x, bounds.min.y, bounds.min.z];
+		let max = [bounds.max.x, bounds.max.y, bounds.max.z];
+		let Some(t_near) = ray_aabb_t_near(local, min, max, f32::INFINITY) else {
 			continue;
+		};
+		candidates.push((index, *mesh, local, t_near));
+	}
+	candidates.sort_unstable_by(|a, b| a.3.total_cmp(&b.3));
+
+	let mut hit: Option<SceneHit> = None;
+	for (index, mesh, local, t_near) in candidates {
+		if hit.is_some_and(|h| t_near >= h.distance) {
+			break;
 		}
-		for (triangle, indices) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
-			let [a, b, c] = *indices;
-			let (v0, v1, v2) = (
-				mesh.vertices[a as usize].position,
-				mesh.vertices[b as usize].position,
-				mesh.vertices[c as usize].position,
-			);
-			let Some(triangle_hit) = local.try_intersect_triangle(v0, v1, v2) else {
-				continue;
-			};
-			if triangle_hit.distance < 0.0 || hit.is_some_and(|hit| triangle_hit.distance >= hit.distance)
-			{
-				continue;
+		let triangles = mesh.indices.as_chunks::<3>().0;
+		if triangles.len() < MESH_BVH_THRESHOLD {
+			for (triangle, &[a, b, c]) in triangles.iter().enumerate() {
+				let (v0, v1, v2) = (
+					mesh.vertices[a as usize].position,
+					mesh.vertices[b as usize].position,
+					mesh.vertices[c as usize].position,
+				);
+				let Some(triangle_hit) = local.try_intersect_triangle(v0, v1, v2) else {
+					continue;
+				};
+				if triangle_hit.distance < 0.0 || hit.is_some_and(|h| triangle_hit.distance >= h.distance) {
+					continue;
+				}
+				hit = Some(SceneHit {
+					node: index,
+					distance: triangle_hit.distance,
+					point: ray.point_at(triangle_hit.distance),
+					barycentric: triangle_hit.barycentric,
+					triangle,
+				});
 			}
-			hit = Some(SceneHit {
-				node: index,
-				distance: triangle_hit.distance,
-				point: ray.point_at(triangle_hit.distance),
-				barycentric: triangle_hit.barycentric,
-				triangle,
-			});
+		} else {
+			let bvh = cached_mesh_bvh(mesh);
+			if let Some((triangle, distance, barycentric)) =
+				bvh.intersect(mesh, local, hit.map_or(f32::INFINITY, |h| h.distance))
+			{
+				hit = Some(SceneHit {
+					node: index,
+					distance,
+					point: ray.point_at(distance),
+					barycentric,
+					triangle,
+				});
+			}
 		}
 	}
 	hit
+}
+
+// ── Cached per-mesh BLAS BVH ─────────────────────────────────────────────────
+
+/// Minimum triangle count before building and caching a flat BLAS BVH.
+const MESH_BVH_THRESHOLD: usize = 64;
+/// Maximum triangles per BVH leaf node.
+const MESH_BVH_LEAF_SIZE: usize = 4;
+/// Maximum cached per-mesh BLAS BVHs kept in memory.
+const MESH_BVH_CACHE_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+struct MeshBvhNode {
+	min: [f32; 3],
+	/// Internal node: left child index (right child is `left_or_first + 1`).
+	/// Leaf node: first slot in `MeshBvh::tri_indices`.
+	left_or_first: u32,
+	max: [f32; 3],
+	/// `0` = internal node; `> 0` = triangle count in leaf.
+	count: u32,
+}
+
+struct MeshBvh {
+	nodes: Vec<MeshBvhNode>,
+	tri_indices: Vec<u32>,
+}
+
+fn ray_aabb_t_near(ray: Ray, min: [f32; 3], max: [f32; 3], t_max: f32) -> Option<f32> {
+	let origin = [ray.origin.x, ray.origin.y, ray.origin.z];
+	let dir = [ray.direction.x, ray.direction.y, ray.direction.z];
+	let mut t_min = 0.0f32;
+	let mut t_hi = t_max;
+	for axis in 0..3 {
+		let d = dir[axis];
+		if d.abs() <= 1.0e-12 {
+			if origin[axis] < min[axis] || origin[axis] > max[axis] {
+				return None;
+			}
+			continue;
+		}
+		let inv = 1.0 / d;
+		let mut t0 = (min[axis] - origin[axis]) * inv;
+		let mut t1 = (max[axis] - origin[axis]) * inv;
+		if t0 > t1 {
+			std::mem::swap(&mut t0, &mut t1);
+		}
+		t_min = t_min.max(t0);
+		t_hi = t_hi.min(t1);
+		if t_hi < t_min {
+			return None;
+		}
+	}
+	Some(t_min)
+}
+
+fn mesh_bvh_fingerprint(mesh: &MeshData) -> u64 {
+	let mut h = DefaultHasher::new();
+	h.write_usize(mesh.vertices.len());
+	h.write_usize(mesh.indices.len());
+	let bounds = local_bounds(mesh);
+	for v in [
+		bounds.min.x,
+		bounds.min.y,
+		bounds.min.z,
+		bounds.max.x,
+		bounds.max.y,
+		bounds.max.z,
+	] {
+		h.write_u32(v.to_bits());
+	}
+	let v_len = mesh.vertices.len();
+	if v_len > 0 {
+		let step = (v_len / 16).max(1);
+		let mut i = 0;
+		while i < v_len {
+			let p = mesh.vertices[i].position;
+			h.write_u32(p.x.to_bits());
+			h.write_u32(p.y.to_bits());
+			h.write_u32(p.z.to_bits());
+			i += step;
+		}
+		let last = mesh.vertices[v_len - 1].position;
+		h.write_u32(last.x.to_bits());
+		h.write_u32(last.y.to_bits());
+		h.write_u32(last.z.to_bits());
+	}
+	let i_len = mesh.indices.len();
+	if i_len > 0 {
+		let step = (i_len / 16).max(1);
+		let mut i = 0;
+		while i < i_len {
+			h.write_u32(mesh.indices[i]);
+			i += step;
+		}
+		h.write_u32(mesh.indices[i_len - 1]);
+	}
+	h.finish()
+}
+
+fn cached_mesh_bvh(mesh: &MeshData) -> Arc<MeshBvh> {
+	static CACHE: OnceLock<Mutex<HashMap<u64, Arc<MeshBvh>>>> = OnceLock::new();
+	let key = mesh_bvh_fingerprint(mesh);
+	let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+	if let Ok(guard) = cache.lock()
+		&& let Some(bvh) = guard.get(&key)
+	{
+		return Arc::clone(bvh);
+	}
+	let built = Arc::new(MeshBvh::build(mesh));
+	if let Ok(mut guard) = cache.lock() {
+		if guard.len() >= MESH_BVH_CACHE_CAPACITY {
+			guard.clear();
+		}
+		guard.insert(key, Arc::clone(&built));
+	}
+	built
+}
+
+impl MeshBvh {
+	fn build(mesh: &MeshData) -> Self {
+		let triangles = mesh.indices.as_chunks::<3>().0;
+		let tri_count = triangles.len();
+		let mut tri_bounds: Vec<([f32; 3], [f32; 3], [f32; 3])> = Vec::with_capacity(tri_count);
+		for &[a, b, c] in triangles {
+			let v0 = mesh.vertices[a as usize].position;
+			let v1 = mesh.vertices[b as usize].position;
+			let v2 = mesh.vertices[c as usize].position;
+			let min = [
+				v0.x.min(v1.x).min(v2.x),
+				v0.y.min(v1.y).min(v2.y),
+				v0.z.min(v1.z).min(v2.z),
+			];
+			let max = [
+				v0.x.max(v1.x).max(v2.x),
+				v0.y.max(v1.y).max(v2.y),
+				v0.z.max(v1.z).max(v2.z),
+			];
+			let centroid = [
+				(min[0] + max[0]) * 0.5,
+				(min[1] + max[1]) * 0.5,
+				(min[2] + max[2]) * 0.5,
+			];
+			tri_bounds.push((min, max, centroid));
+		}
+		let mut tri_indices: Vec<u32> = (0..tri_count as u32).collect();
+		let mut nodes = Vec::with_capacity((tri_count / 2).max(1));
+		nodes.push(MeshBvhNode {
+			min: [0.0; 3],
+			left_or_first: 0,
+			max: [0.0; 3],
+			count: tri_count as u32,
+		});
+		Self::subdivide(0, 0, tri_count, &tri_bounds, &mut tri_indices, &mut nodes);
+		Self { nodes, tri_indices }
+	}
+
+	fn subdivide(
+		node_idx: usize,
+		first: usize,
+		count: usize,
+		tri_bounds: &[([f32; 3], [f32; 3], [f32; 3])],
+		tri_indices: &mut [u32],
+		nodes: &mut Vec<MeshBvhNode>,
+	) {
+		let mut bmin = [f32::INFINITY; 3];
+		let mut bmax = [f32::NEG_INFINITY; 3];
+		let mut cmin = [f32::INFINITY; 3];
+		let mut cmax = [f32::NEG_INFINITY; 3];
+		for &ti in &tri_indices[first..first + count] {
+			let (tmin, tmax, tc) = tri_bounds[ti as usize];
+			for a in 0..3 {
+				bmin[a] = bmin[a].min(tmin[a]);
+				bmax[a] = bmax[a].max(tmax[a]);
+				cmin[a] = cmin[a].min(tc[a]);
+				cmax[a] = cmax[a].max(tc[a]);
+			}
+		}
+		nodes[node_idx].min = bmin;
+		nodes[node_idx].max = bmax;
+		if count <= MESH_BVH_LEAF_SIZE {
+			nodes[node_idx].left_or_first = first as u32;
+			nodes[node_idx].count = count as u32;
+			return;
+		}
+		let extents = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+		let axis = if extents[1] > extents[0] && extents[1] >= extents[2] {
+			1
+		} else if extents[2] > extents[0] {
+			2
+		} else {
+			0
+		};
+		if extents[axis] <= 1.0e-7 {
+			nodes[node_idx].left_or_first = first as u32;
+			nodes[node_idx].count = count as u32;
+			return;
+		}
+		let split = 0.5 * (cmin[axis] + cmax[axis]);
+		let mut i = first;
+		let mut j = first + count;
+		while i < j {
+			let ti = tri_indices[i] as usize;
+			if tri_bounds[ti].2[axis] < split {
+				i += 1;
+			} else {
+				j -= 1;
+				tri_indices.swap(i, j);
+			}
+		}
+		let left_count = i - first;
+		let left_count = if left_count == 0 || left_count == count {
+			count / 2
+		} else {
+			left_count
+		};
+		let right_count = count - left_count;
+		let left_child = nodes.len();
+		nodes.push(MeshBvhNode {
+			min: [0.0; 3],
+			left_or_first: first as u32,
+			max: [0.0; 3],
+			count: left_count as u32,
+		});
+		nodes.push(MeshBvhNode {
+			min: [0.0; 3],
+			left_or_first: (first + left_count) as u32,
+			max: [0.0; 3],
+			count: right_count as u32,
+		});
+		nodes[node_idx].left_or_first = left_child as u32;
+		nodes[node_idx].count = 0;
+		Self::subdivide(
+			left_child,
+			first,
+			left_count,
+			tri_bounds,
+			tri_indices,
+			nodes,
+		);
+		Self::subdivide(
+			left_child + 1,
+			first + left_count,
+			right_count,
+			tri_bounds,
+			tri_indices,
+			nodes,
+		);
+	}
+
+	fn intersect(
+		&self,
+		mesh: &MeshData,
+		local: Ray,
+		mut best_dist: f32,
+	) -> Option<(usize, f32, Vec2)> {
+		let triangles = mesh.indices.as_chunks::<3>().0;
+		let mut best: Option<(usize, f32, Vec2)> = None;
+		let mut stack = [0u32; 64];
+		let mut sp = 0usize;
+		ray_aabb_t_near(local, self.nodes[0].min, self.nodes[0].max, best_dist)?;
+		stack[sp] = 0;
+		sp += 1;
+		while sp > 0 {
+			sp -= 1;
+			let node = self.nodes[stack[sp] as usize];
+			if node.count > 0 {
+				let start = node.left_or_first as usize;
+				let end = start + node.count as usize;
+				for &tri_idx in &self.tri_indices[start..end] {
+					let [a, b, c] = triangles[tri_idx as usize];
+					let (v0, v1, v2) = (
+						mesh.vertices[a as usize].position,
+						mesh.vertices[b as usize].position,
+						mesh.vertices[c as usize].position,
+					);
+					let Some(tri_hit) = local.try_intersect_triangle(v0, v1, v2) else {
+						continue;
+					};
+					if tri_hit.distance >= 0.0 && tri_hit.distance < best_dist {
+						best_dist = tri_hit.distance;
+						best = Some((tri_idx as usize, tri_hit.distance, tri_hit.barycentric));
+					}
+				}
+			} else {
+				let left_idx = node.left_or_first;
+				let right_idx = left_idx + 1;
+				let left_node = self.nodes[left_idx as usize];
+				let right_node = self.nodes[right_idx as usize];
+				let t_left = ray_aabb_t_near(local, left_node.min, left_node.max, best_dist);
+				let t_right = ray_aabb_t_near(local, right_node.min, right_node.max, best_dist);
+				match (t_left, t_right) {
+					(Some(tl), Some(tr)) => {
+						if sp + 2 <= stack.len() {
+							if tl <= tr {
+								stack[sp] = right_idx;
+								stack[sp + 1] = left_idx;
+							} else {
+								stack[sp] = left_idx;
+								stack[sp + 1] = right_idx;
+							}
+							sp += 2;
+						}
+					}
+					(Some(_), None) => {
+						if sp < stack.len() {
+							stack[sp] = left_idx;
+							sp += 1;
+						}
+					}
+					(None, Some(_)) => {
+						if sp < stack.len() {
+							stack[sp] = right_idx;
+							sp += 1;
+						}
+					}
+					(None, None) => {}
+				}
+			}
+		}
+		best
+	}
 }
 
 /// Return `mesh`'s local-space bounds, recomputing them when the cached
@@ -530,7 +979,7 @@ fn validate_mesh(mesh: &MeshData) -> Result<()> {
 }
 
 /// Accumulate local transforms up to the root, returning a world-space Mat4.
-fn world_transform(node: &SceneNode, nodes: &HashMap<SceneNodeId, &SceneNode>) -> Mat4 {
+pub(super) fn world_transform(node: &SceneNode, nodes: &HashMap<SceneNodeId, &SceneNode>) -> Mat4 {
 	let mut result = node.local_transform.get_matrix();
 	let mut parent = node.parent;
 	while parent.0 != 0 {
@@ -541,7 +990,7 @@ fn world_transform(node: &SceneNode, nodes: &HashMap<SceneNodeId, &SceneNode>) -
 	result
 }
 
-fn is_visible(node: &SceneNode, nodes: &HashMap<SceneNodeId, &SceneNode>) -> bool {
+pub(super) fn is_visible(node: &SceneNode, nodes: &HashMap<SceneNodeId, &SceneNode>) -> bool {
 	if !node.visible {
 		return false;
 	}

@@ -1,6 +1,6 @@
 [package]
 name = "oarust"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 rust-version = "1.98"
 autotests = false
@@ -20,6 +20,7 @@ include = [
   "/test/fixtures/crypto/mldsa/keyGen-*.json", "/test/fixtures/crypto/mldsa/capture-shake256.json",
   "/test/fixtures/crypto/mlkem/keyGen-*.json", "/test/fixtures/crypto/mlkem/encapDecap-*.json",
   "/test/fixtures/crypto/mlkem/runtime-roundtrip.json",
+  "/test/fixtures/render/static-inspection.glb",
   "!**/__pycache__/**", "!**/*.pyc",
 ]
 
@@ -113,6 +114,10 @@ required-features = ["data"]
 [[test]]
 name = "render"
 path = "test/rs/lib/test_render.rs"
+
+[[test]]
+name = "usd"
+path = "test/rs/lib/test_usd.rs"
 required-features = ["render", "ui", "viewer", "plot", "window"]
 
 [features]
@@ -145,13 +150,13 @@ net = ["dep:socket2", "dep:getrandom"]
 anim = []
 window = ["dep:sdl3"]
 bundled-sdl = ["sdl3?/build-from-source-static"]
-render = ["anim", "image", "dep:image-codec", "dep:serde"]
+render = ["anim", "image", "dep:image-codec", "dep:roxmltree", "dep:serde"]
 video = ["audio", "render"]
 media = ["video", "audio-io"]
 vision = ["image"]
 ui = ["window", "render", "dep:rustybuzz", "dep:image-codec", "dep:ab_glyph_rasterizer"]
 plot = ["ui", "render", "image"]
-viewer = ["ui", "window", "render", "audio-io", "media", "ml", "dep:tempfile", "dep:zip"]
+viewer = ["ui", "window", "render", "audio-io", "media", "ml", "dep:tempfile", "dep:zip", "dep:flate2"]
 
 [package.metadata.docs.rs]
 # docs.rs has no PipeWire/libspa headers; the vendored SDL3 build is
@@ -167,6 +172,7 @@ sdl3 = { version = "0.20", features = ["use-pkg-config"], optional = true }
 bitflags = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 smallvec = "1"
+roxmltree = { version = "0.21.3", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
 unicode-normalization = "0.1"
@@ -185,6 +191,7 @@ symphonia = { version = "0.6", default-features = false, optional = true, featur
 	"wav",
 ] }
 image-codec = { package = "image", version = "0.25.10", default-features = false, optional = true, features = ["bmp", "hdr", "jpeg", "png", "tga", "tiff", "webp"] }
+flate2 = { version = "1", optional = true }
 webp-codec = { package = "webp", version = "0.3.1", default-features = false, optional = true }
 libc = "0.2"
 symphonia-opus = { version = "0.1.3", optional = true }

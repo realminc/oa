@@ -1,13 +1,13 @@
-use std::{fmt::Write as _, io::Write as _, path::Path};
+use std::path::Path;
 
 use crate::anilm::corpus::human_ml3d_recover_world_joints;
 use oa::{
 	Error, Result,
-	anim::{AnimationClip, AnimationClipData, DenseSkeletalClip, Skeleton},
+	core::{AnimationClip, AnimationClipData, DenseSkeletalClip, Skeleton},
+	usd::{self, SkelClipChannels, UsdLayer, UsdValue},
 	vlm::{Mat4, Quat, Vec3},
 };
 use tempfile::NamedTempFile;
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 pub(in crate::anilm) const CMP_FPS: f32 = 20.0;
 pub(in crate::anilm) const CMP_JOINT_COUNT: usize = 22;
@@ -43,28 +43,15 @@ pub(super) fn write_cmp_clip(path: &Path, features: &[f32], frames: usize) -> Re
 	let (world, _) = world.as_chunks::<3>();
 	let world: Vec<_> = world.iter().map(|&[x, y, z]| Vec3 { x, y, z }).collect();
 	let stage = cmp_stage(&world)?;
+	let archive = usd::write_usdz(&[("animation.usda".to_owned(), stage.into_bytes())])?;
 
 	let directory = path
 		.parent()
 		.filter(|parent| !parent.as_os_str().is_empty());
 	let mut file = NamedTempFile::new_in(directory.unwrap_or_else(|| Path::new(".")))
 		.map_err(|error| Error::io("create AniLM USDZ", error))?;
-	let mut archive = ZipWriter::new(file.as_file_mut());
-	// USDZ requires an uncompressed package and 64-byte-aligned member data.
-	archive
-		.start_file(
-			"animation.usda",
-			SimpleFileOptions::default()
-				.compression_method(CompressionMethod::Stored)
-				.with_alignment(64),
-		)
-		.map_err(|error| Error::io("start AniLM USDZ layer", error.into()))?;
-	archive
-		.write_all(stage.as_bytes())
-		.map_err(|error| Error::io("write AniLM USDZ layer", error))?;
-	archive
-		.finish()
-		.map_err(|error| Error::io("finish AniLM USDZ", error.into()))?;
+	std::io::Write::write_all(file.as_file_mut(), &archive)
+		.map_err(|error| Error::io("write AniLM USDZ", error))?;
 	file
 		.persist(path)
 		.map_err(|error| Error::io("publish AniLM USDZ", error.error))?;
@@ -215,7 +202,6 @@ fn cmp_stage(world: &[Vec3]) -> Result<String> {
 	for &(name, parent) in &CMP_JOINTS[1..] {
 		paths.push(format!("{}/{name}", paths[parent]));
 	}
-	let joints = format!("\"{}\"", paths.join("\", \""));
 	let (world_frames, _) = world.as_chunks::<{ CMP_JOINTS.len() }>();
 	let mut local_frames = world_frames.to_vec();
 	for (world, local) in world_frames.iter().zip(&mut local_frames) {
@@ -232,65 +218,71 @@ fn cmp_stage(world: &[Vec3]) -> Result<String> {
 			"AniLM preview contains non-finite joint translations",
 		));
 	}
-	let bind = world_frames[0]
+	let bind: Vec<[[f64; 4]; 4]> = world_frames[0]
 		.iter()
 		.copied()
 		.map(translation_matrix)
-		.collect::<Vec<_>>()
-		.join(", ");
-	let rest = local_frames[0]
+		.collect();
+	let rest: Vec<[[f64; 4]; 4]> = local_frames[0]
 		.iter()
 		.copied()
 		.map(translation_matrix)
-		.collect::<Vec<_>>()
-		.join(", ");
-	let mut stage = format!(
-		r#"#usda 1.0
-(
-    defaultPrim = "Rig"
-    startTimeCode = 0
-    endTimeCode = {}
-    framesPerSecond = 20
-    timeCodesPerSecond = 20
-    metersPerUnit = 1
-    upAxis = "Y"
-)
+		.collect();
+	let translations: Vec<[f32; 3]> = local_frames
+		.iter()
+		.flatten()
+		.map(|v| [v.x, v.y, v.z])
+		.collect();
+	let time_codes: Vec<f64> = (0..local_frames.len()).map(|f| f as f64).collect();
+	let rotations = vec![[0.0, 0.0, 0.0, 1.0_f32]; CMP_JOINTS.len()];
+	let scales = vec![[1.0, 1.0, 1.0_f32]; CMP_JOINTS.len()];
 
-def SkelRoot "Rig"
-{{
-    def Skeleton "Skeleton" (prepend apiSchemas = ["SkelBindingAPI"])
-    {{
-        uniform token[] joints = [{joints}]
-        uniform matrix4d[] bindTransforms = [{bind}]
-        uniform matrix4d[] restTransforms = [{rest}]
-        rel skel:animationSource = </Rig/Animation>
-    }}
-
-    def SkelAnimation "Animation"
-    {{
-        uniform token[] joints = [{joints}]
-        float3[] translations.timeSamples = {{
-"#,
-		local_frames.len() - 1
-	);
-	for (frame, row) in local_frames.iter().enumerate() {
-		let translations = row
-			.iter()
-			.map(|Vec3 { x, y, z }| format!("({x}, {y}, {z})"))
-			.collect::<Vec<_>>()
-			.join(", ");
-		writeln!(stage, "            {frame}: [{translations}],").expect("writing to String succeeds");
+	let mut layer = UsdLayer::new();
+	let root = layer.pseudo_root_mut();
+	let meta: &[(&str, UsdValue)] = &[
+		("defaultPrim", UsdValue::Token("Rig".to_owned())),
+		("startTimeCode", UsdValue::Double(0.0)),
+		(
+			"endTimeCode",
+			UsdValue::Double((local_frames.len() - 1) as f64),
+		),
+		("framesPerSecond", UsdValue::Double(f64::from(CMP_FPS))),
+		("timeCodesPerSecond", UsdValue::Double(f64::from(CMP_FPS))),
+		("metersPerUnit", UsdValue::Double(1.0)),
+		("upAxis", UsdValue::Token("Y".to_owned())),
+	];
+	for (k, v) in meta {
+		root.fields.insert((*k).to_owned(), v.clone());
 	}
-	let rotations = ["(1, 0, 0, 0)"; CMP_JOINTS.len()].join(", ");
-	let scales = ["(1, 1, 1)"; CMP_JOINTS.len()].join(", ");
-	writeln!(
-		stage,
-		"        }}\n        quatf[] rotations = [{rotations}]\n        half3[] scales = [{scales}]\n    }}\n}}"
-	)
-	.expect("writing to String succeeds");
-	Ok(stage)
+	layer.define_prim("/Rig", "SkelRoot");
+	usd::skel::add_skeleton(
+		&mut layer,
+		"/Rig/Skeleton",
+		&paths,
+		&bind,
+		&rest,
+		Some("/Rig/Animation"),
+	)?;
+	usd::skel::add_skel_animation(
+		&mut layer,
+		"/Rig/Animation",
+		&SkelClipChannels {
+			joint_paths: &paths,
+			time_codes: &time_codes,
+			translations: &translations,
+			rotations: &rotations,
+			scales: &scales,
+		},
+	)?;
+	usd::emit_usda(&layer)
 }
 
-fn translation_matrix(Vec3 { x, y, z }: Vec3) -> String {
-	format!("((1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), ({x}, {y}, {z}, 1))")
+fn translation_matrix(Vec3 { x, y, z }: Vec3) -> [[f64; 4]; 4] {
+	let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
+	[
+		[1.0, 0.0, 0.0, 0.0],
+		[0.0, 1.0, 0.0, 0.0],
+		[0.0, 0.0, 1.0, 0.0],
+		[x, y, z, 1.0],
+	]
 }

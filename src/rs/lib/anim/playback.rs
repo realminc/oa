@@ -5,7 +5,7 @@
 //! clock for smooth high-refresh sub-frame interpolation, speed multiplier,
 //! and loop mode.
 
-use super::AnimationClip;
+use crate::core::AnimationClip;
 
 /// Playback wrap policy when advancing past `playback_end` or `playback_start`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +88,13 @@ impl Default for PlaybackState {
 }
 
 impl PlaybackState {
+	/// Idle transport spanning frames `0..=120` at 30 FPS.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
+
 	/// Configure timeline bounds and FPS from an [`AnimationClip`].
 	pub fn configure_from_clip(&mut self, clip_index: usize, clip: &AnimationClip) {
 		self.configure_from_clips(clip_index, &[clip]);

@@ -9,6 +9,7 @@ pub(super) mod fusion;
 pub(super) mod ir;
 pub(super) mod kernel;
 pub(super) mod provider;
+pub(super) mod render_fusion;
 pub(super) mod tile;
 pub(super) mod tuning;
 

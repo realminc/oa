@@ -5,10 +5,80 @@
 //! required. The presentation slot or exact readback completion retains the
 //! allocation.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::runtime::UiLayouts;
 use crate::{Error, Result};
+
+/// Reusable Vulkan descriptor pool for UI frame bindings.
+///
+/// While an in-flight presentation frame retains `UiFrameBindings`, this pool's
+/// `Rc::strong_count` is `> 1`. Once the presentation fence retires that frame,
+/// the count returns to `1` (held only by `UiState::descriptor_pools`) and the
+/// pool is safe to reset via `vkResetDescriptorPool` and reuse without any
+/// per-frame `vkCreateDescriptorPool`/`vkDestroyDescriptorPool` churn.
+pub(crate) struct UiDescriptorPool {
+	device: Arc<vk::Device>,
+	_runtime: crate::runtime::RuntimeHandle,
+	pool: vk::DescriptorPool,
+	max_sets: u32,
+	max_buffers: u32,
+	max_images: u32,
+}
+
+impl UiDescriptorPool {
+	fn create(
+		runtime: &crate::runtime::RuntimeHandle,
+		max_sets: u32,
+		max_buffers: u32,
+		max_images: u32,
+	) -> Result<Self> {
+		let device = runtime.raw_device();
+		let mut sizes = Vec::new();
+		if max_buffers != 0 {
+			sizes.push(
+				vk::DescriptorPoolSize::new()
+					.set_type(vk::DescriptorType::STORAGE_BUFFER)
+					.set_descriptor_count(max_buffers),
+			);
+		}
+		if max_images != 0 {
+			sizes.push(
+				vk::DescriptorPoolSize::new()
+					.set_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+					.set_descriptor_count(max_images),
+			);
+		}
+		// SAFETY: sizes cover all per-command layouts; sets are reset as a whole pool.
+		let pool = unsafe {
+			device.create_descriptor_pool(
+				&(vk::DescriptorPoolCreateInfo::new())
+					.set_max_sets(max_sets.max(1))
+					.set_pool_sizes(&sizes)
+					.map_err(Error::from)?,
+				None,
+			)
+		}
+		.map_err(|e| Error::backend_failure("Vulkan", "UI raster descriptor pool", e))?;
+		Ok(Self {
+			device,
+			_runtime: runtime.clone(),
+			pool,
+			max_sets,
+			max_buffers,
+			max_images,
+		})
+	}
+}
+
+impl Drop for UiDescriptorPool {
+	fn drop(&mut self) {
+		// SAFETY: exact presentation/readback completion precedes final owner release.
+		let _ = unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
+	}
+}
 
 /// Immutable per-command descriptor sets for one composition.
 ///
@@ -17,9 +87,7 @@ use crate::{Error, Result};
 /// required. The presentation slot or exact readback completion retains this
 /// allocation.
 pub(crate) struct UiFrameBindings {
-	device: Arc<vk::Device>,
-	_runtime: crate::runtime::RuntimeHandle,
-	pool: vk::DescriptorPool,
+	_pool: Rc<UiDescriptorPool>,
 	pub(crate) sets: Vec<vk::DescriptorSet>,
 	pub(crate) layouts: Vec<vk::PipelineLayout>,
 }
@@ -38,6 +106,7 @@ impl UiFrameBindings {
 	pub(crate) fn new(
 		runtime: &crate::runtime::RuntimeHandle,
 		layouts: &UiLayouts,
+		pool_cache: &RefCell<Vec<Rc<UiDescriptorPool>>>,
 		commands: &[super::command::UiCmd],
 		resolve: impl Fn(u32) -> Result<vk::DescriptorBufferInfo>,
 	) -> Result<Self> {
@@ -115,36 +184,54 @@ impl UiFrameBindings {
 				}
 			}
 		}
-		let mut sizes = Vec::new();
-		if buffer_count != 0 {
-			sizes.push(
-				vk::DescriptorPoolSize::new()
-					.set_type(vk::DescriptorType::STORAGE_BUFFER)
-					.set_descriptor_count(buffer_count),
-			);
-		}
-		if image_count != 0 {
-			sizes.push(
-				vk::DescriptorPoolSize::new()
-					.set_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-					.set_descriptor_count(image_count),
-			);
-		}
-		// SAFETY: sizes cover all exact per-command layouts; sets are immutable.
-		let pool = unsafe {
-			device.create_descriptor_pool(
-				&(vk::DescriptorPoolCreateInfo::new())
-					.set_max_sets(count.max(1))
-					.set_pool_sizes(&sizes)
-					.map_err(Error::from)?,
-				None,
-			)
-		}
-		.map_err(|e| Error::backend_failure("Vulkan", "UI raster descriptor pool", e))?;
+		let needed_sets = count.max(1);
+		let pool_rc = {
+			let mut cache = pool_cache.borrow_mut();
+			if let Some(existing) = cache.iter().find(|entry| {
+				Rc::strong_count(entry) == 1
+					&& entry.max_sets >= needed_sets
+					&& entry.max_buffers >= buffer_count
+					&& entry.max_images >= image_count
+			}) {
+				// SAFETY: `strong_count == 1` proves no in-flight presentation
+				// or readback frame still references any descriptor set from this pool.
+				unsafe {
+					device
+						.reset_descriptor_pool(existing.pool, vk::DescriptorPoolResetFlags::empty())
+						.map_err(|e| Error::backend_failure("Vulkan", "UI raster descriptor pool reset", e))?;
+				}
+				Rc::clone(existing)
+			} else {
+				let cap_sets = needed_sets.max(16).next_power_of_two();
+				let cap_buffers = if buffer_count == 0 {
+					16
+				} else {
+					buffer_count.max(16).next_power_of_two()
+				};
+				let cap_images = if image_count == 0 {
+					16
+				} else {
+					image_count.max(16).next_power_of_two()
+				};
+				let fresh = Rc::new(UiDescriptorPool::create(
+					runtime,
+					cap_sets,
+					cap_buffers,
+					cap_images,
+				)?);
+				// Keep pool cache bounded by retiring one unused undersized pool.
+				if cache.len() >= 16
+					&& let Some(evict) = cache.iter().position(|entry| Rc::strong_count(entry) == 1)
+				{
+					cache.remove(evict);
+				}
+				cache.push(Rc::clone(&fresh));
+				fresh
+			}
+		};
+		let pool = pool_rc.pool;
 		let mut result = Self {
-			device: device.clone(),
-			_runtime: runtime.clone(),
-			pool,
+			_pool: pool_rc,
 			sets: Vec::new(),
 			layouts: bindings
 				.iter()
@@ -177,50 +264,54 @@ impl UiFrameBindings {
 		}
 		.map_err(|e| Error::backend_failure("Vulkan", "UI raster descriptor allocation", e))?;
 		result.sets = sets;
-		for (&set, binding) in result.sets.iter().zip(&bindings) {
+		// Batch all per-command descriptor writes into one `vkUpdateDescriptorSets` call.
+		let image_infos: Vec<Option<vk::DescriptorImageInfo>> = bindings
+			.iter()
+			.map(|binding| match binding {
+				CmdBinding::Image { view, sampler } => Some(
+					vk::DescriptorImageInfo::new()
+						.set_sampler(*sampler)
+						.set_image_view(*view)
+						.set_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+				),
+				CmdBinding::Buffers(_) => None,
+			})
+			.collect();
+		let mut writes = Vec::with_capacity(result.sets.len());
+		for ((&set, binding), image_info) in result.sets.iter().zip(&bindings).zip(&image_infos) {
 			match binding {
 				CmdBinding::Buffers(buffers) => {
 					if buffers.is_empty() {
 						continue;
 					}
-					let writes = [vk::WriteDescriptorSet::new()
-						.set_dst_set(set)
-						.set_dst_binding(0)
-						.set_descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-						.set_buffer_info(buffers)
-						.map_err(Error::from)?];
-					// SAFETY: fresh unsubmitted sets, live retained sources,
-					// exact ranges.
-					unsafe {
-						device.update_descriptor_sets(&writes, &[])?;
-					}
+					writes.push(
+						vk::WriteDescriptorSet::new()
+							.set_dst_set(set)
+							.set_dst_binding(0)
+							.set_descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+							.set_buffer_info(buffers)
+							.map_err(Error::from)?,
+					);
 				}
-				CmdBinding::Image { view, sampler } => {
-					let image = vk::DescriptorImageInfo::new()
-						.set_sampler(*sampler)
-						.set_image_view(*view)
-						.set_image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-					let writes = [vk::WriteDescriptorSet::new()
-						.set_dst_set(set)
-						.set_dst_binding(0)
-						.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-						.set_image_info(std::slice::from_ref(&image))
-						.map_err(Error::from)?];
-					// SAFETY: fresh unsubmitted set; the source Texture is
-					// retained in frame_textures through submission.
-					unsafe {
-						device.update_descriptor_sets(&writes, &[])?;
-					}
+				CmdBinding::Image { .. } => {
+					let info = image_info.as_ref().expect("image info populated");
+					writes.push(
+						vk::WriteDescriptorSet::new()
+							.set_dst_set(set)
+							.set_dst_binding(0)
+							.set_descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+							.set_image_info(std::slice::from_ref(info))
+							.map_err(Error::from)?,
+					);
 				}
 			}
 		}
+		if !writes.is_empty() {
+			// SAFETY: fresh unsubmitted sets; retained sources remain live through submission.
+			unsafe {
+				device.update_descriptor_sets(&writes, &[])?;
+			}
+		}
 		Ok(result)
-	}
-}
-
-impl Drop for UiFrameBindings {
-	fn drop(&mut self) {
-		// SAFETY: exact presentation/readback completion precedes final owner release.
-		let _ = unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
 	}
 }

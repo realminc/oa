@@ -19,7 +19,8 @@ pub struct DualQuat<T: Float = f32> {
 	pub dual: Quat<T>,
 }
 
-pub type DDualQuat = DualQuat<f64>;
+pub type DualQuatf = DualQuat<f32>;
+pub type DualQuatd = DualQuat<f64>;
 
 impl<T: Float> Default for DualQuat<T> {
 	#[inline]

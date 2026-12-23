@@ -2,6 +2,7 @@
 #include "imgui_internal.h"
 
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -415,6 +416,64 @@ void check_layout_state() {
     window->DC.LayoutType = ImGuiLayoutType_Vertical;
     ImGui::End();
     ImGui::EndFrame();
+    ImGui::DestroyContext();
+}
+
+void check_popup_cancel() {
+    auto& context = *ImGui::CreateContext();
+    auto& io = context.IO;
+    io.IniFilename = nullptr;
+    io.DisplaySize = {400, 300};
+    io.Fonts->GetTexDataAsRGBA32(nullptr, nullptr, nullptr);
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImVec2 button_center;
+    int step = 0;
+    const auto submit = [&](bool open, int popup_count, bool active) {
+        ++step;
+        ImGui::NewFrame();
+        ImGui::Begin("Panel");
+        if (open) {
+            ImGui::SetNextWindowPos({40, 50});
+            ImGui::OpenPopup("Parent");
+        }
+        if (ImGui::BeginPopup("Parent")) {
+            if (open) {
+                ImGui::SetNextWindowPos({110, 130});
+                ImGui::OpenPopup("Child");
+            }
+            if (ImGui::BeginPopup("Child")) {
+                assert(!ImGui::Button("Button"));
+                assert(ImGui::IsItemActive() == active);
+                button_center = context.LastItemData.Rect.GetCenter();
+                ImGui::EndPopup();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::End();
+        if (context.OpenPopupStack.Size != popup_count)
+            std::fprintf(stderr, "popup cancel step %d: expected %d levels, got %d\n",
+                         step, popup_count, context.OpenPopupStack.Size);
+        assert(context.OpenPopupStack.Size == popup_count);
+        ImGui::EndFrame();
+    };
+    submit(true, 2, false);
+    submit(false, 2, false);
+    io.AddMousePosEvent(button_center.x, button_center.y);
+    submit(false, 2, false);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    submit(false, 2, true);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    submit(false, 2, false);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    submit(false, 2, false);
+    submit(false, 2, false);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    submit(false, 1, false);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    submit(false, 1, false);
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    submit(false, 0, false);
     ImGui::DestroyContext();
 }
 
@@ -1332,6 +1391,7 @@ int main() {
     check_child_scroll();
     check_layout_state();
     check_scrollbar();
+    check_popup_cancel();
     check_nav();
     check_button_behavior();
     check_single_line_edit();

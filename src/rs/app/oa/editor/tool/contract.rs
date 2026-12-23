@@ -12,7 +12,7 @@ use oa::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewportTool {
-	Orbit,
+	Navigate,
 	Select,
 	Translate,
 	Rotate,

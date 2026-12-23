@@ -1,14 +1,15 @@
 //! Shared scene-level skeletal animation, skinning, and live pose evaluation
 //! attached to imported GLB/glTF and OpenUSD assets.
 
-use std::collections::HashMap;
+use std::{
+	collections::{HashMap, hash_map::DefaultHasher},
+	hash::{Hash, Hasher},
+};
 
 use crate::{
 	Transform,
-	anim::{
-		AnimWrapMode, AnimationClip, AnimationClipData, ClipEvalCursor, Skeleton, SkinBinding,
-		skin_vertices,
-	},
+	anim::skin_vertices,
+	core::{AnimWrapMode, AnimationClip, AnimationClipData, ClipEvalCursor, Skeleton, SkinBinding},
 	vlm::{INVERSE_TOLERANCE, Mat4, Vec3, Vec4},
 };
 
@@ -82,6 +83,13 @@ pub struct SceneAnimation {
 	deformed_positions: Vec<Vec3>,
 	deformed_normals: Vec<Vec3>,
 	deformed_tangents: Vec<Vec4>,
+	/// Flat row-major bone matrices (`64` bytes per joint) for all skins in
+	/// `self.skins` order, uploaded directly to the GPU skinning compute pass.
+	gpu_skin_palette_bytes: Vec<u8>,
+	/// Content fingerprint of `gpu_skin_palette_bytes` for per-slot caching.
+	gpu_skin_palette_fp: u64,
+	/// True when GPU bone palettes advanced without running CPU vertex skinning.
+	cpu_skin_dirty: bool,
 }
 
 impl SceneAnimation {
@@ -119,6 +127,7 @@ impl SceneAnimation {
 				compute_joint_display_sizes(&skel.skeleton, &worlds[..count]);
 			skel.joint_bind_frames = compute_fixed_joint_bind_frames(&skel.skeleton, &worlds[..count]);
 		}
+		self.update_gpu_skin_palettes(scene);
 	}
 
 	/// Whether this asset has at least one skeleton.
@@ -140,7 +149,7 @@ impl SceneAnimation {
 		self.last_clip = None;
 	}
 
-	/// Bind any unassigned skeleton to its own latest [`DenseSkeletalClip`](crate::anim::DenseSkeletalClip).
+	/// Bind any unassigned skeleton to its own latest [`DenseSkeletalClip`](crate::core::DenseSkeletalClip).
 	/// Called once during asset import so every imported skeleton plays its own
 	/// animation independently by default.
 	pub fn bind_default_skeleton_clips(&mut self) {
@@ -388,7 +397,7 @@ impl SceneAnimation {
 					v.position = pos;
 					v.normal = norm;
 				}
-				mesh.data.bounds_dirty = true;
+				super::mesh::compute_bounds(&mut mesh.data);
 			}
 			if let (Some(bt), Some(shading)) =
 				(&skin.bind_tangents, mesh_shading.get_mut(skin.mesh_index))
@@ -397,6 +406,8 @@ impl SceneAnimation {
 				dst.clone_from(bt);
 			}
 		}
+		self.update_gpu_skin_palettes(scene);
+		self.cpu_skin_dirty = false;
 		!scene.meshes.is_empty()
 	}
 
@@ -449,6 +460,98 @@ impl SceneAnimation {
 		}
 	}
 
+	/// Compute flat row-major bone palettes for every skin without deforming
+	/// CPU mesh vertices. Used by GPU compute skinning during live playback and
+	/// interactive joint manipulation.
+	pub(super) fn update_gpu_skin_palettes(&mut self, scene: &Scene) -> bool {
+		if self.skins.is_empty() {
+			self.gpu_skin_palette_bytes.clear();
+			self.gpu_skin_palette_fp = 0;
+			return false;
+		}
+		let node_worlds = compute_scene_node_worlds(scene);
+		let total_joints: usize = self
+			.skins
+			.iter()
+			.map(|skin| {
+				self
+					.skeletons
+					.get(skin.binding.skeleton_index)
+					.map_or(0, |s| s.skeleton.joint_count())
+			})
+			.sum();
+		self.gpu_skin_palette_bytes.clear();
+		self.gpu_skin_palette_bytes.reserve(total_joints * 64);
+		let identity = Mat4::identity();
+		for skin in &self.skins {
+			let Some(skel) = self.skeletons.get(skin.binding.skeleton_index) else {
+				continue;
+			};
+			let joint_count = skel.skeleton.joint_count();
+			if let Some(worlds) = self.skeleton_worlds.get(skin.binding.skeleton_index) {
+				let mesh_world_inv = node_worlds
+					.get(skin.node_index)
+					.and_then(|m| {
+						m.try_affine_inverse(INVERSE_TOLERANCE)
+							.or_else(|| m.try_inverse(INVERSE_TOLERANCE))
+					})
+					.unwrap_or_else(Mat4::identity);
+				skel.skeleton.compute_skinning_palette(
+					worlds,
+					skin.binding.geom_bind_transform,
+					mesh_world_inv,
+					&mut self.skin_palette,
+				);
+			} else {
+				self.skin_palette.clear();
+			}
+			for j in 0..joint_count {
+				let mat = self.skin_palette.get(j).unwrap_or(&identity);
+				for row in &mat.m {
+					for &value in row {
+						self
+							.gpu_skin_palette_bytes
+							.extend_from_slice(&value.to_le_bytes());
+					}
+				}
+			}
+		}
+		let mut hasher = DefaultHasher::new();
+		self.gpu_skin_palette_bytes.hash(&mut hasher);
+		self.gpu_skin_palette_fp = hasher.finish();
+		true
+	}
+
+	/// Packed GPU bone palette bytes (`64` bytes per joint) and content
+	/// fingerprint when the scene carries at least one skinned mesh.
+	pub(super) fn gpu_skin_palette(&self) -> Option<(&[u8], u64)> {
+		(!self.skins.is_empty() && !self.gpu_skin_palette_bytes.is_empty())
+			.then_some((&self.gpu_skin_palette_bytes, self.gpu_skin_palette_fp))
+	}
+
+	/// Update only the GPU skinning palettes and defer CPU vertex deformation
+	/// until a CPU consumer explicitly requests it.
+	pub(super) fn update_skinning_gpu_only(&mut self, scene: &Scene) -> bool {
+		if self.update_gpu_skin_palettes(scene) {
+			self.cpu_skin_dirty = true;
+			true
+		} else {
+			false
+		}
+	}
+
+	/// Materialize CPU deformed vertices on demand if live GPU playback moved
+	/// the skeleton without running CPU skinning.
+	pub(super) fn sync_cpu_skinning_if_dirty(
+		&mut self,
+		scene: &mut Scene,
+		mesh_shading: &mut [GlbMeshShading],
+	) {
+		if self.cpu_skin_dirty {
+			let _ = self.apply_skinning(scene, mesh_shading);
+		}
+	}
+
 	/// Apply live linear-blend skinning to all skinned meshes from current
 	/// `skeleton_worlds`. Returns `true` if any skinned mesh vertices were updated.
 	pub(super) fn apply_skinning(
@@ -460,6 +563,7 @@ impl SceneAnimation {
 			return false;
 		}
 		let node_worlds = compute_scene_node_worlds(scene);
+		self.gpu_skin_palette_bytes.clear();
 		for skin in &self.skins {
 			let Some(skel) = self.skeletons.get(skin.binding.skeleton_index) else {
 				continue;
@@ -480,6 +584,15 @@ impl SceneAnimation {
 				mesh_world_inv,
 				&mut self.skin_palette,
 			);
+			for mat in &self.skin_palette {
+				for row in &mat.m {
+					for &value in row {
+						self
+							.gpu_skin_palette_bytes
+							.extend_from_slice(&value.to_le_bytes());
+					}
+				}
+			}
 
 			let vcount = skin.bind_positions.len();
 			self.deformed_positions.resize(vcount, Vec3::default());
@@ -513,7 +626,7 @@ impl SceneAnimation {
 					v.position = pos;
 					v.normal = norm;
 				}
-				mesh.data.bounds_dirty = true;
+				super::mesh::compute_bounds(&mut mesh.data);
 			}
 			if has_tangents
 				&& let Some(shading) = mesh_shading.get_mut(skin.mesh_index)
@@ -523,6 +636,10 @@ impl SceneAnimation {
 				dst.copy_from_slice(&self.deformed_tangents[..vcount]);
 			}
 		}
+		let mut hasher = DefaultHasher::new();
+		self.gpu_skin_palette_bytes.hash(&mut hasher);
+		self.gpu_skin_palette_fp = hasher.finish();
+		self.cpu_skin_dirty = false;
 		true
 	}
 
@@ -539,6 +656,25 @@ impl SceneAnimation {
 		clip_index: usize,
 		time_seconds: f32,
 		wrap_mode: AnimWrapMode,
+	) -> bool {
+		self.evaluate_inner(
+			scene,
+			mesh_shading,
+			clip_index,
+			time_seconds,
+			wrap_mode,
+			true,
+		)
+	}
+
+	fn evaluate_inner(
+		&mut self,
+		scene: &mut Scene,
+		mesh_shading: &mut [GlbMeshShading],
+		clip_index: usize,
+		time_seconds: f32,
+		wrap_mode: AnimWrapMode,
+		sync_cpu_vertices: bool,
 	) -> bool {
 		if clip_index >= self.clips.len() {
 			return false;
@@ -604,7 +740,12 @@ impl SceneAnimation {
 			}
 		}
 
-		if self.apply_skinning(scene, mesh_shading) {
+		let skinned = if sync_cpu_vertices {
+			self.apply_skinning(scene, mesh_shading)
+		} else {
+			self.update_skinning_gpu_only(scene)
+		};
+		if skinned {
 			mesh_dirty = true;
 		}
 		mesh_dirty
@@ -614,7 +755,8 @@ impl SceneAnimation {
 	/// independent skeletons and disjoint animated objects) at `time_seconds`.
 	///
 	/// Unlike [`Self::evaluate`], this preserves user-authored transforms on
-	/// container/group nodes and plays every skeleton in the scene together.
+	/// container/group nodes, plays every skeleton in the scene together, and
+	/// updates only the GPU skinning bone palettes without CPU vertex loops.
 	pub(super) fn evaluate_scene(
 		&mut self,
 		scene: &mut Scene,
@@ -632,12 +774,13 @@ impl SceneAnimation {
 				self.clips[active_clips[0]].data,
 				AnimationClipData::NodeTracks(_)
 			) {
-			return self.evaluate(
+			return self.evaluate_inner(
 				scene,
 				mesh_shading,
 				active_clips[0],
 				time_seconds,
 				wrap_mode,
+				false,
 			);
 		}
 		if self.clip_cursors.len() < self.clips.len() {
@@ -710,7 +853,7 @@ impl SceneAnimation {
 		if any_node_tracks {
 			self.sync_skeleton_worlds_from_scene(scene);
 		}
-		if self.apply_skinning(scene, mesh_shading) {
+		if self.update_skinning_gpu_only(scene) {
 			mesh_dirty = true;
 		}
 		mesh_dirty

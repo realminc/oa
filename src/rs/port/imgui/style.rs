@@ -23,6 +23,13 @@ pub fn mul_alpha(color: u32, factor: f32) -> u32 {
 	(color & 0x00ff_ffff) | (a.min(255) << 24)
 }
 
+/// Scale the RGB channels of an `IM_COL32` color, keeping alpha unchanged.
+pub fn mul_rgb(color: u32, factor: f32) -> u32 {
+	let f = factor.clamp(0.0, 1.0);
+	let ch = |shift: u32| ((((color >> shift) & 0xff) as f32 * f + 0.5) as u32) & 0xff;
+	ch(0) | (ch(8) << 8) | (ch(16) << 16) | (color & 0xff00_0000)
+}
+
 /// Convert HSV (`h, s, v` in `0..=1`) to RGB (`0..=1`).
 /// Donor: `imgui.cpp::ColorConvertHSVtoRGB`.
 pub(crate) fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {

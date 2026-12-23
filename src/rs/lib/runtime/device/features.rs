@@ -36,8 +36,15 @@ impl ExecutionProfile {
 pub(in crate::runtime) struct DeviceFeatures {
 	/// Both descriptor profiles index buffer arrays with uniform push data.
 	pub(in crate::runtime) shader_storage_buffer_array_dynamic_indexing: bool,
+	pub(in crate::runtime) shader_sampled_image_array_dynamic_indexing: bool,
+	pub(in crate::runtime) multi_draw_indirect: bool,
+	pub(in crate::runtime) draw_indirect_first_instance: bool,
+	pub(in crate::runtime) draw_indirect_count: bool,
+	pub(in crate::runtime) shader_sampled_image_array_non_uniform_indexing: bool,
+	pub(in crate::runtime) descriptor_binding_sampled_image_update_after_bind: bool,
 	pub(in crate::runtime) shader_draw_parameters: bool,
 	pub(in crate::runtime) sample_rate_shading: bool,
+	pub(in crate::runtime) texture_compression_bc: bool,
 	pub(in crate::runtime) sampler_ycbcr_conversion: bool,
 	pub(in crate::runtime) shader_int64: bool,
 	pub(in crate::runtime) shader_float64: bool,
@@ -142,12 +149,26 @@ impl DeviceFeatures {
 				.features
 				.shader_storage_buffer_array_dynamic_indexing
 				== vk::TRUE,
+			shader_sampled_image_array_dynamic_indexing: features2
+				.features
+				.shader_sampled_image_array_dynamic_indexing
+				== vk::TRUE,
+			multi_draw_indirect: features2.features.multi_draw_indirect == vk::TRUE,
+			draw_indirect_first_instance: features2.features.draw_indirect_first_instance == vk::TRUE,
 			shader_int64: features2.features.shader_int64 == vk::TRUE,
 			shader_float64: features2.features.shader_float64 == vk::TRUE,
 			sample_rate_shading: features2.features.sample_rate_shading == vk::TRUE,
+			texture_compression_bc: features2.features.texture_compression_bc == vk::TRUE,
 			shader_draw_parameters: features11.shader_draw_parameters == vk::TRUE,
 			sampler_ycbcr_conversion: features11.sampler_ycbcr_conversion == vk::TRUE,
 			shader_float16: features12.shader_float16 == vk::TRUE,
+			draw_indirect_count: features12.draw_indirect_count == vk::TRUE,
+			shader_sampled_image_array_non_uniform_indexing: features12
+				.shader_sampled_image_array_non_uniform_indexing
+				== vk::TRUE,
+			descriptor_binding_sampled_image_update_after_bind: features12
+				.descriptor_binding_sampled_image_update_after_bind
+				== vk::TRUE,
 			shader_bfloat16: extensions.shader_bfloat16
 				&& shader_bfloat16.shader_b_float16_type == vk::TRUE,
 			storage_buffer_16_bit_access: features11.storage_buffer16_bit_access == vk::TRUE,

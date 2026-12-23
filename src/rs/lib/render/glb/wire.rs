@@ -11,6 +11,7 @@ const OA_MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// glTF extensions whose semantics this importer supports when required.
 const ADMITTED_EXTENSIONS: &[&str] = &[
+	"KHR_lights_punctual",
 	"KHR_materials_clearcoat",
 	"KHR_materials_emissive_strength",
 	"KHR_materials_ior",
@@ -206,6 +207,96 @@ pub(super) struct Document {
 	buffers: Vec<Buffer>,
 	buffer_views: Vec<BufferView>,
 	accessors: Vec<Accessor>,
+	#[serde(default)]
+	pub cameras: Vec<WireCamera>,
+	/// Document-level extension block (`KHR_lights_punctual`); keys for
+	/// unmodeled extensions are skipped.
+	pub extensions: Option<DocumentExtensions>,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+/// Document-level extension block.
+#[derive(Deserialize)]
+pub(super) struct DocumentExtensions {
+	/// `KHR_lights_punctual` light table referenced by node extensions.
+	#[serde(rename = "KHR_lights_punctual")]
+	pub lights_punctual: Option<PunctualLights>,
+}
+
+/// `KHR_lights_punctual` extension payload: the document's light table.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PunctualLights {
+	pub lights: Vec<PunctualLight>,
+}
+
+/// One `KHR_lights_punctual` light. `directional` maps onto
+/// `SceneLight::Distant` (lux), `point` onto `SceneLight::Point`, and
+/// `spot` onto `SceneLight::Spot` — punctual `intensity` is natively
+/// candela in both. `range` limits attenuation distance.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PunctualLight {
+	#[serde(rename = "type")]
+	pub kind: String,
+	pub color: Option<[f32; 3]>,
+	pub intensity: Option<f32>,
+	pub range: Option<f32>,
+	pub name: Option<String>,
+	pub spot: Option<WireSpot>,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+/// `KHR_lights_punctual` `spot` block: cone half-angles in radians.
+/// Absent `innerConeAngle` defaults to 0 and absent `outerConeAngle` to
+/// π/4 per the spec.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireSpot {
+	pub inner_cone_angle: Option<f32>,
+	pub outer_cone_angle: Option<f32>,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+/// glTF 2.0 camera definition (perspective or orthographic).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireCamera {
+	#[serde(rename = "type")]
+	pub kind: String,
+	pub perspective: Option<WirePerspective>,
+	pub orthographic: Option<WireOrthographic>,
+	pub name: Option<String>,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+/// Perspective projection parameters (`yfov`/`zfar` optional per spec:
+/// `zfar` absent means an infinite far plane, `aspectRatio` absent means
+/// the viewport aspect applies).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WirePerspective {
+	pub aspect_ratio: Option<f32>,
+	pub yfov: f32,
+	pub zfar: Option<f32>,
+	pub znear: f32,
+	#[serde(rename = "extras")]
+	_extras: Option<IgnoredAny>,
+}
+
+/// Orthographic projection parameters (`xmag`/`ymag` are the half extents
+/// of the view box).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WireOrthographic {
+	pub xmag: f32,
+	pub ymag: f32,
+	pub zfar: f32,
+	pub znear: f32,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
 }
@@ -240,6 +331,10 @@ pub(super) struct Node {
 	pub name: Option<String>,
 	pub mesh: Option<usize>,
 	pub skin: Option<usize>,
+	/// Index into `Document.cameras` — the node's camera.
+	pub camera: Option<usize>,
+	/// Node-level extensions (`KHR_lights_punctual` light reference).
+	pub extensions: Option<NodeExtensions>,
 	#[serde(default)]
 	pub children: Vec<usize>,
 	matrix: Option<[f32; 16]>,
@@ -250,6 +345,22 @@ pub(super) struct Node {
 	pub weights: Vec<f32>,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
+}
+
+/// Node-level extension block; unmodeled keys are skipped.
+#[derive(Deserialize)]
+pub(super) struct NodeExtensions {
+	/// `KHR_lights_punctual` light reference into the document light table.
+	#[serde(rename = "KHR_lights_punctual")]
+	pub lights_punctual: Option<NodeLightRef>,
+}
+
+/// The node's `KHR_lights_punctual` payload: an index into the document's
+/// `extensions.KHR_lights_punctual.lights` table.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NodeLightRef {
+	pub light: usize,
 }
 
 /// Skin metadata for skeletal deformation.
@@ -329,7 +440,7 @@ impl Node {
 			if !matrix.is_affine(0.0) {
 				return Err(invalid("node matrix must be finite and affine"));
 			}
-			let mut value = Transform::default();
+			let mut value = Transform::new();
 			value.set_matrix(matrix)?;
 			if value.shear().length_squared() > 1.0e-6 {
 				return Err(invalid(
@@ -348,7 +459,7 @@ impl Node {
 		} else {
 			self.scale.unwrap_or([1.0; 3])
 		};
-		let transform = Transform::new(
+		let transform = Transform::new_trs_shear(
 			vec3(self.translation.unwrap_or_default()),
 			Quat { x, y, z, w },
 			vec3(scale),
@@ -1162,7 +1273,7 @@ impl Document {
 		primitive: &Primitive,
 		vertex_count: usize,
 		buffers: &[Vec<u8>],
-	) -> Result<Option<Vec<crate::anim::SkinInfluence>>> {
+	) -> Result<Option<Vec<crate::core::SkinInfluence>>> {
 		let joints_id = primitive
 			.attributes
 			.extra
@@ -1247,7 +1358,7 @@ impl Document {
 				],
 				Component::U32 => [0.0; 4],
 			};
-			out.push(crate::anim::SkinInfluence::normalized(joints, weights));
+			out.push(crate::core::SkinInfluence::normalized(joints, weights));
 		}
 		Ok(Some(out))
 	}
@@ -1456,47 +1567,104 @@ impl Document {
 			while extent.into_iter().any(|edge| edge > OA_MAX_IMAGE_EDGE) {
 				extent = half_extent(extent);
 			}
-			sources.push(Some((decoder, usage, extent)));
+			sources.push(Some((bytes, format, usage, [width, height], extent)));
 		}
 		let cost = |usage: ImageUsage, [width, height]: [u32; 2]| usage.resident_bytes(width, height);
 		let mut remaining: usize = sources
 			.iter()
 			.flatten()
-			.map(|(_, usage, extent)| cost(*usage, *extent))
+			.map(|(_, _, usage, _, extent)| cost(*usage, *extent))
 			.sum();
 		while remaining > OA_MAX_MATERIAL_IMAGE_BYTES {
-			let (_, usage, extent) = sources
+			let (_, _, usage, _, extent) = sources
 				.iter_mut()
 				.flatten()
-				.max_by_key(|(_, usage, extent)| cost(*usage, *extent))
+				.max_by_key(|(_, _, usage, _, extent)| cost(*usage, *extent))
 				.ok_or_else(|| exhausted("decoded image budget exceeded"))?;
 			let smaller = half_extent(*extent);
 			remaining -= cost(*usage, *extent) - cost(*usage, smaller);
 			*extent = smaller;
 		}
-		sources
-			.into_iter()
-			.map(|source| {
-				source
-					.map(|(decoder, usage, [width, height])| {
-						let reduce = decoder.dimensions() != (width, height);
-						let image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
-						let image = if reduce {
-							inspection.reduced_images += 1;
-							image.resize_exact(width, height, image_codec::imageops::FilterType::Triangle)
-						} else {
-							image
-						};
-						Ok(DecodedImage {
-							usage,
-							rgba: image.into_rgba8().into_raw(),
-							width,
-							height,
-						})
-					})
-					.transpose()
-			})
-			.collect()
+		type DecodeTask<'a> = (
+			&'a [u8],
+			image_codec::ImageFormat,
+			ImageUsage,
+			[u32; 2],
+			[u32; 2],
+		);
+		type DecodeSlot = std::sync::Mutex<Option<Result<(Option<DecodedImage>, usize)>>>;
+		let decode_one = |source: Option<DecodeTask<'_>>| -> Result<(Option<DecodedImage>, usize)> {
+			let Some((bytes, format, usage, src_dims, [width, height])) = source else {
+				return Ok((None, 0));
+			};
+			let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+			let mut limits = Limits::default();
+			limits.max_image_width = Some(OA_MAX_SOURCE_IMAGE_EDGE);
+			limits.max_image_height = Some(OA_MAX_SOURCE_IMAGE_EDGE);
+			limits.max_alloc = Some(OA_MAX_IMAGE_BYTES as u64);
+			reader.limits(limits);
+			let decoder = reader.into_decoder().map_err(image_error)?;
+			let reduce = src_dims != [width, height];
+			let image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
+			let image = if reduce {
+				image.resize_exact(width, height, image_codec::imageops::FilterType::Triangle)
+			} else {
+				image
+			};
+			Ok((
+				Some(DecodedImage {
+					usage,
+					rgba: image.into_rgba8().into_raw(),
+					width,
+					height,
+				}),
+				usize::from(reduce),
+			))
+		};
+		let active_count = sources.iter().filter(|s| s.is_some()).count();
+		let worker_count = std::thread::available_parallelism()
+			.map_or(1, usize::from)
+			.min(8)
+			.min(active_count);
+		if worker_count <= 1 {
+			let mut decoded = Vec::with_capacity(sources.len());
+			for source in sources {
+				let (img, reduced) = decode_one(source)?;
+				inspection.reduced_images += reduced;
+				decoded.push(img);
+			}
+			return Ok(decoded);
+		}
+		let next_idx = std::sync::atomic::AtomicUsize::new(0);
+		let results: Vec<DecodeSlot> = (0..sources.len())
+			.map(|_| std::sync::Mutex::new(None))
+			.collect();
+		std::thread::scope(|scope| {
+			for _ in 0..worker_count {
+				scope.spawn(|| {
+					loop {
+						let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+						if i >= sources.len() {
+							break;
+						}
+						let res = decode_one(sources[i]);
+						if let Ok(mut slot) = results[i].lock() {
+							*slot = Some(res);
+						}
+					}
+				});
+			}
+		});
+		let mut decoded = Vec::with_capacity(sources.len());
+		for slot in results {
+			let res = slot
+				.into_inner()
+				.map_err(|_| Error::internal("GLB parallel image decode slot poisoned"))?
+				.ok_or_else(|| Error::internal("GLB parallel image decode slot missing"))??;
+			inspection.reduced_images += res.1;
+			decoded.push(res.0);
+		}
+		Ok(decoded)
 	}
 }
 

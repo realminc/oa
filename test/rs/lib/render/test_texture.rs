@@ -320,6 +320,8 @@ test_vk!(
 			..Default::default()
 		};
 		let scene = oa::render::Scene {
+			stage_root: None,
+			default_camera: None,
 			meshes: vec![oa::render::SceneMesh {
 				id: mesh_id,
 				name: "quad".into(),
@@ -336,9 +338,11 @@ test_vk!(
 				parent: oa::render::SceneNodeId(0),
 				mesh: mesh_id,
 				material: Some(material_id),
-				local_transform: oa::Transform::default(),
+				local_transform: oa::Transform::new(),
 				visible: true,
 			}],
+			cameras: Vec::new(),
+			lights: Vec::new(),
 		};
 		let camera = oa::render::Camera::new_orthographic(2.0, 2.0, 0.1, 10.0);
 		renderer.begin_frame_scene(&scene, &camera)?;
@@ -548,6 +552,8 @@ test_vk!(
 			..Default::default()
 		};
 		let scene = oa::render::Scene {
+			stage_root: None,
+			default_camera: None,
 			meshes: vec![
 				oa::render::SceneMesh {
 					id: mesh_a,
@@ -587,7 +593,7 @@ test_vk!(
 					parent: oa::render::SceneNodeId(0),
 					mesh: mesh_a,
 					material: Some(red_id),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 				oa::render::SceneNode {
@@ -596,10 +602,12 @@ test_vk!(
 					parent: oa::render::SceneNodeId(0),
 					mesh: mesh_b,
 					material: Some(blue_id),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 			],
+			cameras: Vec::new(),
+			lights: Vec::new(),
 		};
 		let camera = oa::render::Camera::new_orthographic(4.0, 2.0, 0.1, 10.0);
 		renderer.begin_frame_scene(&scene, &camera)?;
@@ -630,6 +638,8 @@ test_vk!(
 #[test]
 fn scene_validation_rejects_a_parent_cycle() {
 	let scene = oa::render::Scene {
+		stage_root: None,
+		default_camera: None,
 		meshes: vec![],
 		materials: vec![],
 		nodes: vec![
@@ -639,7 +649,7 @@ fn scene_validation_rejects_a_parent_cycle() {
 				parent: oa::render::SceneNodeId(2),
 				mesh: oa::render::SceneMeshId(0),
 				material: None,
-				local_transform: oa::Transform::default(),
+				local_transform: oa::Transform::new(),
 				visible: true,
 			},
 			oa::render::SceneNode {
@@ -648,10 +658,12 @@ fn scene_validation_rejects_a_parent_cycle() {
 				parent: oa::render::SceneNodeId(1),
 				mesh: oa::render::SceneMeshId(0),
 				material: None,
-				local_transform: oa::Transform::default(),
+				local_transform: oa::Transform::new(),
 				visible: true,
 			},
 		],
+		cameras: Vec::new(),
+		lights: Vec::new(),
 	};
 	assert_eq!(
 		oa::render::validate_scene(&scene)
@@ -792,13 +804,15 @@ test_vk!(
 				..Default::default()
 			},
 		)?;
-		let mut transform = Transform::default();
+		let mut transform = Transform::new();
 		transform.set_position(Vec3 {
 			x: 0.0,
 			y: 0.0,
 			z: -1.0,
 		});
 		let mut scene = Scene {
+			stage_root: None,
+			default_camera: None,
 			meshes: vec![SceneMesh {
 				id: SceneMeshId(1),
 				name: "diffuse quad".into(),
@@ -822,6 +836,8 @@ test_vk!(
 				local_transform: transform,
 				visible: true,
 			}],
+			cameras: Vec::new(),
+			lights: Vec::new(),
 		};
 		let camera = Camera::new_orthographic(2.0, 2.0, 0.1, 10.0);
 		let render = |scene: &Scene| -> oa::Result<[u8; 4]> {

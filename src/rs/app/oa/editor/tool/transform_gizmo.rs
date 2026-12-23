@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use super::{ModelToolEdit, ModelToolView, ModelTransformTool, ViewportTool};
+use super::{ModelToolEdit, ModelToolView, ModelTransformTool, ViewportTool, viewport_ray};
 use oa::{
 	Transform,
 	render::{Camera, Scene, SceneNodeId},
@@ -18,7 +18,7 @@ use oa::{
 		PixelRect,
 		imgui::{Font, Frame, Rect, RoundCorners, Texel, hex_rgba},
 	},
-	vlm::{INVERSE_TOLERANCE, Mat4, Quat, Ray, Vec3, Viewport},
+	vlm::{INVERSE_TOLERANCE, Mat4, Quat, Ray, Vec3},
 };
 
 #[cfg(test)]
@@ -128,7 +128,7 @@ struct ActiveDrag {
 
 /// Live state for the viewport's 3D Transform Gizmo.
 #[derive(Default)]
-pub(super) struct TransformGizmo {
+pub(super) struct TransformGizmoTool {
 	hovered: Option<GizmoHandle>,
 	drag: Option<ActiveDrag>,
 }
@@ -145,7 +145,7 @@ const COLOR_HOVER: u32 = 0xFFE0_4AFF;
 const COLOR_CENTER: u32 = 0xE8EE_F5FF;
 const COLOR_SCREEN_RING: u32 = 0x9BD8_F5FF;
 
-impl TransformGizmo {
+impl TransformGizmoTool {
 	/// Compute the current gizmo frame for `tool` and `selected_nodes`, if any.
 	fn compute_frame(view: ModelToolView<'_>, parents: &[Option<usize>]) -> Option<GizmoFrame> {
 		let ModelToolView {
@@ -163,12 +163,16 @@ impl TransformGizmo {
 		if roots.is_empty() {
 			return None;
 		}
-		let worlds = compute_world_matrices(scene, parents);
 		let mut pivot_sum = Vec3::default();
 		let mut pivot_count = 0usize;
+		let mut first_root_world = None;
 		for &idx in &roots {
+			let world = node_world_matrix(scene, parents, idx);
+			if first_root_world.is_none() {
+				first_root_world = Some(world);
+			}
 			let local_pivot = scene.nodes[idx].local_transform.pivot();
-			let world_pivot = worlds[idx].transform_point(local_pivot);
+			let world_pivot = world.transform_point(local_pivot);
 			if world_pivot.is_finite() {
 				pivot_sum += world_pivot;
 				pivot_count += 1;
@@ -180,7 +184,7 @@ impl TransformGizmo {
 		let pivot = pivot_sum * (1.0 / pivot_count as f32);
 
 		let axes = if tool == ViewportTool::Scale && roots.len() == 1 {
-			orthonormal_world_axes(&worlds[roots[0]])
+			orthonormal_world_axes(&first_root_world.expect("root world matrix computed"))
 		} else {
 			world_cardinal_axes()
 		};
@@ -341,12 +345,12 @@ impl TransformGizmo {
 				}
 				None
 			}
-			ViewportTool::Orbit | ViewportTool::Select => None,
+			ViewportTool::Navigate | ViewportTool::Select => None,
 		}
 	}
 }
 
-impl ModelTransformTool for TransformGizmo {
+impl ModelTransformTool for TransformGizmoTool {
 	fn is_dragging(&self) -> bool {
 		self.drag.is_some()
 	}
@@ -656,7 +660,7 @@ impl ModelTransformTool for TransformGizmo {
 					}
 				}
 			}
-			ViewportTool::Orbit | ViewportTool::Select => {}
+			ViewportTool::Navigate | ViewportTool::Select => {}
 		}
 		drag.changed |= !updates.is_empty();
 		updates
@@ -767,7 +771,7 @@ impl ModelTransformTool for TransformGizmo {
 					white,
 				);
 			}
-			ViewportTool::Orbit | ViewportTool::Select => {}
+			ViewportTool::Navigate | ViewportTool::Select => {}
 		}
 	}
 }
@@ -1490,6 +1494,20 @@ fn parent_indices(scene: &Scene) -> Vec<Option<usize>> {
 		.collect()
 }
 
+fn node_world_matrix(scene: &Scene, parents: &[Option<usize>], idx: usize) -> Mat4 {
+	let mut world = scene.nodes[idx].local_transform.get_matrix();
+	let mut cur = parents[idx];
+	let mut guard = 0usize;
+	while let Some(p) = cur
+		&& guard < scene.nodes.len()
+	{
+		world *= scene.nodes[p].local_transform.get_matrix();
+		cur = parents[p];
+		guard += 1;
+	}
+	world
+}
+
 fn compute_world_matrices(scene: &Scene, parents: &[Option<usize>]) -> Vec<Mat4> {
 	let mut worlds = Vec::with_capacity(scene.nodes.len());
 	for (node, parent) in scene.nodes.iter().zip(parents.iter().copied()) {
@@ -1524,18 +1542,6 @@ fn scale_diag_mat(factors: [f32; 3]) -> Mat4 {
 	m.m[1][1] = factors[1];
 	m.m[2][2] = factors[2];
 	m
-}
-
-fn viewport_ray(camera: &Camera, rect: PixelRect, pos: [f32; 2]) -> Option<Ray> {
-	let viewport = Viewport {
-		x: rect.x as f32,
-		y: rect.y as f32,
-		width: rect.w as f32,
-		height: rect.h as f32,
-		min_depth: 0.0,
-		max_depth: 1.0,
-	};
-	camera.try_view_ray(viewport, pos[0], pos[1], INVERSE_TOLERANCE)
 }
 
 fn project_point(p: Vec3, vp: &Mat4, rect: PixelRect) -> Option<[f32; 2]> {

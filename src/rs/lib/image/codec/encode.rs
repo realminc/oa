@@ -77,6 +77,24 @@ pub fn save_rgba_file(
 			"image::save_rgba_file expected .jpg, .jpeg, .png, .webp, .bmp, or .tga",
 		)
 	})?;
+	let encoded = encode_rgba(rgba, width, height, codec, quality)?;
+	std::fs::write(path, encoded).map_err(|source| Error::io("RGBA image file write", source))
+}
+
+/// Encode one exact packed RGBA8 host image into a still-image bitstream
+/// without touching the filesystem.
+///
+/// # Errors
+///
+/// Returns an error for zero or overflowing dimensions, a mismatched byte
+/// count, invalid quality, codec failure, or an explicit-codec violation.
+pub fn encode_rgba(
+	rgba: &[u8],
+	width: u32,
+	height: u32,
+	codec: ImageCodec,
+	quality: u32,
+) -> Result<Vec<u8>> {
 	let expected = usize::try_from(width)
 		.ok()
 		.and_then(|value| value.checked_mul(usize::try_from(height).ok()?))
@@ -84,7 +102,7 @@ pub fn save_rgba_file(
 		.ok_or_else(|| Error::out_of_range("RGBA image byte count overflows usize"))?;
 	if width == 0 || height == 0 || rgba.len() != expected {
 		return Err(Error::invalid_argument(
-			"image::save_rgba_file byte count must equal width * height * 4 for non-zero dimensions",
+			"image::encode_rgba byte count must equal width * height * 4 for non-zero dimensions",
 		));
 	}
 	let packed = PackedPixels {
@@ -93,8 +111,7 @@ pub fn save_rgba_file(
 		height,
 		format: ImageFormat::Rgba,
 	};
-	let encoded = encode_packed(&packed, codec, quality)?;
-	std::fs::write(path, encoded).map_err(|source| Error::io("RGBA image file write", source))
+	encode_packed(&packed, codec, quality)
 }
 
 struct PackedPixels {

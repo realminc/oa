@@ -54,7 +54,7 @@ use crate::{
 	Error, Result,
 	runtime::{RenderingCommands, RuntimeHandle, SyncCommands},
 };
-use bindings::UiFrameBindings;
+use bindings::{UiDescriptorPool, UiFrameBindings};
 use command::{UiCmd, UiCmdList};
 use compose_image::ComposeImage;
 pub use cv::{CvBbox, CvFrame, CvOverlay};
@@ -98,6 +98,14 @@ struct WidgetMotion {
 	last_seen: u64,
 }
 
+#[cfg(feature = "viewer")]
+pub(crate) struct OpenFilePicker {
+	pub label: &'static str,
+	pub extensions: &'static str,
+	pub directory: Option<std::path::PathBuf>,
+	pub reply: std::sync::mpsc::Sender<Result<Option<std::path::PathBuf>>>,
+}
+
 pub(crate) struct UiState {
 	pub(crate) runtime: RuntimeHandle,
 	/// Immutable core/KHR dispatch tables; Runtime retains the device lifetime.
@@ -134,6 +142,24 @@ pub(crate) struct UiState {
 	frame_textures: Vec<crate::Texture>,
 	frame_geometry: Vec<std::rc::Rc<crate::runtime::MeshBuffer>>,
 	frame_storages: Vec<crate::runtime::Storage>,
+	/// Reusable host-visible ImGui geometry pools; buffers whose `Rc::strong_count == 1`
+	/// are retired from all in-flight presentation frames and safe to overwrite.
+	#[cfg(feature = "viewer")]
+	pub(crate) imgui_vertex_pool: Vec<std::rc::Rc<crate::runtime::MeshBuffer>>,
+	#[cfg(feature = "viewer")]
+	pub(crate) imgui_index_pool: Vec<std::rc::Rc<crate::runtime::MeshBuffer>>,
+	#[cfg(feature = "viewer")]
+	pub(crate) imgui_vertex_scratch: Vec<u8>,
+	#[cfg(feature = "viewer")]
+	pub(crate) imgui_index_scratch: Vec<u8>,
+	/// Shared baked ImGui font/icon atlases keyed by `(font_id, strike)` so
+	/// panes reuse one GPU upload instead of uploading duplicate textures.
+	#[cfg(feature = "viewer")]
+	pub(crate) baked_fonts:
+		std::cell::RefCell<std::collections::HashMap<(u8, usize), crate::ui::text::BakedFont>>,
+	/// Reusable per-frame descriptor pools reset via `vkResetDescriptorPool`
+	/// once retired from all in-flight presentation frames.
+	descriptor_pools: std::cell::RefCell<Vec<std::rc::Rc<UiDescriptorPool>>>,
 	/// Whether we are inside a begin_frame / end_frame pair.
 	in_frame: bool,
 	/// Text characters queued by TextInput events for the focused widget.
@@ -167,6 +193,8 @@ pub(crate) struct UiState {
 	file_dialog_request: bool,
 	/// Path picked in the OS file dialog, pending consumption by a widget.
 	file_dialog_result: Option<String>,
+	#[cfg(feature = "viewer")]
+	open_file_picker: Option<OpenFilePicker>,
 	/// Last signed left-stick nav direction per axis — edge suppression.
 	pad_axis_dir: [i32; 2],
 	/// Focusable widget ids in render order, rebuilt each frame.
@@ -267,6 +295,17 @@ impl<'runtime> Ui<'runtime> {
 				frame_textures: Vec::new(),
 				frame_geometry: Vec::new(),
 				frame_storages: Vec::new(),
+				#[cfg(feature = "viewer")]
+				imgui_vertex_pool: Vec::new(),
+				#[cfg(feature = "viewer")]
+				imgui_index_pool: Vec::new(),
+				#[cfg(feature = "viewer")]
+				imgui_vertex_scratch: Vec::new(),
+				#[cfg(feature = "viewer")]
+				imgui_index_scratch: Vec::new(),
+				#[cfg(feature = "viewer")]
+				baked_fonts: std::cell::RefCell::new(std::collections::HashMap::new()),
+				descriptor_pools: std::cell::RefCell::new(Vec::new()),
 				in_frame: false,
 				input_pending_chars: Vec::new(),
 				input_pending_backspace: 0,
@@ -282,6 +321,8 @@ impl<'runtime> Ui<'runtime> {
 				clipboard_paste_id: 0,
 				file_dialog_request: false,
 				file_dialog_result: None,
+				#[cfg(feature = "viewer")]
+				open_file_picker: None,
 				pad_axis_dir: [0; 2],
 				focusables: Vec::new(),
 				ime_rect: None,
@@ -6933,6 +6974,43 @@ impl<'runtime> Ui<'runtime> {
 			.and_then(|state| state.file_dialog_result.take())
 	}
 
+	/// Ask the window owner to show a single-file picker with the given filter.
+	/// Its reply is scoped to this request: `None` means the user canceled.
+	///
+	/// # Errors
+	/// Returns an error if the UI is closed or already has a queued picker.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn request_open_file_picker(
+		&mut self,
+		label: &'static str,
+		extensions: &'static str,
+		directory: Option<std::path::PathBuf>,
+	) -> Result<std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf>>>> {
+		let state = self
+			.state
+			.as_mut()
+			.ok_or_else(|| Error::failed_precondition("The file picker requires an open UI"))?;
+		if state.open_file_picker.is_some() {
+			return Err(Error::failed_precondition(
+				"A file picker is already queued",
+			));
+		}
+		let (reply, result) = std::sync::mpsc::channel();
+		state.open_file_picker = Some(OpenFilePicker {
+			label,
+			extensions,
+			directory,
+			reply,
+		});
+		Ok(result)
+	}
+
+	#[cfg(feature = "viewer")]
+	pub(crate) fn take_open_file_picker(&mut self) -> Option<OpenFilePicker> {
+		self.state.as_mut()?.open_file_picker.take()
+	}
+
 	/// Emit positioned glyph quads from a pre-shaped buffer.
 	///
 	/// `glyphs` is a slice of `(x, y, codepoint, color_rgba)` values built by
@@ -7067,6 +7145,7 @@ impl<'runtime> Ui<'runtime> {
 		Ok(std::rc::Rc::new(UiFrameBindings::new(
 			runtime,
 			&state.pipelines.layouts,
+			&state.descriptor_pools,
 			&state.cmds.cmds,
 			|index| {
 				buffers

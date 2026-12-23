@@ -1399,7 +1399,10 @@ impl ExecutionPlan {
 			for barrier in barriers {
 				output.push_str(if barrier_index == 0 { "\n" } else { ",\n" });
 				barrier_index = barrier_index.saturating_add(1);
-				let resource = graph_resource_id(&lifetimes, &barrier.buffer)
+				let resource = barrier
+					.buffer
+					.as_buffer()
+					.and_then(|buffer| graph_resource_id(&lifetimes, buffer))
 					.expect("planned barrier resource must have a lifetime");
 				let [first_source, last_source] = barrier.source_nodes;
 				let source_stage = barrier.source.vk_stages().as_raw();
@@ -1411,7 +1414,7 @@ impl ExecutionPlan {
 					format_args!(
 						"    {{\"reason\": \"{}\", \"scope\": \"buffer\", \"source_nodes\": [{first_source}, {last_source}], \"destination_node\": {destination_node}, \"source_resource\": {resource}, \"destination_resource\": {resource}, \"hazard_domain\": {resource}, \"range\": {{\"offset\": 0, \"bytes\": {}}}, \"source_queue\": \"{}\", \"destination_queue\": \"{}\", \"source_family\": {}, \"destination_family\": {}, \"cross_queue\": {}, \"ownership_transfer\": {}, \"source_stage_mask\": \"0x{source_stage:016x}\", \"source_stages\": [",
 						hazard_reason(barrier.source, barrier.destination),
-						barrier.buffer.byte_len(),
+						barrier.buffer.size(),
 						barrier.source_queue.name(),
 						barrier.destination_queue.name(),
 						barrier.source_family,
@@ -1536,6 +1539,22 @@ impl ExecutionPlan {
 							graph_node.queue().name(),
 							self.graph.node_families()[index],
 							node.indirect.is_some()
+						),
+					);
+				}
+				// Render-side nodes never enter captured plans; emit a
+				// compact descriptor so diagnostics stay well-formed if a
+				// scene-frame graph is ever dumped.
+				GraphNode::CustomCompute(_) | GraphNode::Scene(_) => {
+					output.push_str(
+						r#"], "kind": "render_node", "implementation_id": "0x0000000000000000", "operation_contract_hash": null, "problem_contract_hash": null, "kernel_content_hash": "0x0000000000000000", "kernel_selection": "none", "kernel": "scene_frame", "dtype_class": null, "dtype": "float32", "physical_write": null"#,
+					);
+					crate::core::push_format(
+						&mut output,
+						format_args!(
+							r#", "groups": [0, 0, 0], "queue": "{}", "family": {}, "indirect": false, "copy_bytes": 0"#,
+							graph_node.queue().name(),
+							self.graph.node_families()[index],
 						),
 					);
 				}

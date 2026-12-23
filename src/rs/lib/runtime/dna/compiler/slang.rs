@@ -25,9 +25,20 @@ struct Api {
 	add_unit: unsafe extern "C" fn(Handle, c_int, *const c_char) -> c_int,
 	add_source: unsafe extern "C" fn(Handle, c_int, *const c_char, *const c_char),
 	add_entry: unsafe extern "C" fn(Handle, c_int, *const c_char, c_int) -> c_int,
+	set_opt_level: unsafe extern "C" fn(Handle, c_int),
 	compile: unsafe extern "C" fn(Handle) -> c_int,
 	diagnostics: unsafe extern "C" fn(Handle) -> *const c_char,
 	code: unsafe extern "C" fn(Handle, c_int, *mut usize) -> *const c_void,
+}
+
+/// Slang entry-point stage constants matching `SlangStage` in `slang.h`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub(in crate::runtime) enum SlangStage {
+	#[allow(dead_code)]
+	Vertex = 1,
+	Fragment = 5,
+	Compute = 6,
 }
 
 pub(in crate::runtime) struct SlangCompiler {
@@ -190,6 +201,7 @@ impl SlangCompiler {
 			add_unit: symbol!("spAddTranslationUnit"),
 			add_source: symbol!("spAddTranslationUnitSourceString"),
 			add_entry: symbol!("spAddEntryPoint"),
+			set_opt_level: symbol!("spSetOptimizationLevel"),
 			compile: symbol!("spCompile"),
 			diagnostics: symbol!("spGetDiagnosticOutput"),
 			code: symbol!("spGetEntryPointCode"),
@@ -239,10 +251,23 @@ impl SlangCompiler {
 	}
 
 	pub(in crate::runtime) fn compile_source(&self, source: &str, bounded: bool) -> Result<Vec<u32>> {
+		self.compile_stage_source(source, "main", SlangStage::Compute, bounded)
+	}
+
+	/// Compile one self-contained Slang shader stage (`Vertex`, `Fragment`, or
+	/// `Compute`) directly into SPIR-V words in memory.
+	pub(in crate::runtime) fn compile_stage_source(
+		&self,
+		source: &str,
+		entry_name: &str,
+		stage: SlangStage,
+		bounded: bool,
+	) -> Result<Vec<u32>> {
 		if source.len() > 1024 * 1024 {
 			return Err(jit_error("source exceeds specialization limit"));
 		}
 		let source = CString::new(source).map_err(jit_error)?;
+		let entry_cstr = CString::new(entry_name).map_err(jit_error)?;
 		// SAFETY: the caller serializes session access; Request drops before self.
 		let handle = NonNull::new(unsafe { (self.api.create_request)(self.session.as_ptr()) })
 			.ok_or_else(|| jit_error("cannot create compile request"))?;
@@ -256,6 +281,7 @@ impl SlangCompiler {
 		let entry = unsafe {
 			(self.api.target)(raw, 6); // SLANG_SPIRV
 			(self.api.target_flags)(raw, 0, 1 << 10); // direct SPIR-V, no glslang
+			(self.api.set_opt_level)(raw, 2); // SLANG_OPTIMIZATION_LEVEL_HIGH (enables DCE)
 			let profile = (self.api.find_profile)(self.session.as_ptr(), c"glsl_460".as_ptr());
 			let capability = (self.api.find_capability)(
 				self.session.as_ptr(),
@@ -271,7 +297,7 @@ impl SlangCompiler {
 				return Err(jit_error("translation unit rejected"));
 			}
 			(self.api.add_source)(raw, unit, c"oa_jit_chain.slang".as_ptr(), source.as_ptr());
-			(self.api.add_entry)(raw, unit, c"main".as_ptr(), 6) // SLANG_STAGE_COMPUTE
+			(self.api.add_entry)(raw, unit, entry_cstr.as_ptr(), stage as c_int)
 		};
 		if entry < 0 {
 			return Err(jit_error("entry point rejected"));

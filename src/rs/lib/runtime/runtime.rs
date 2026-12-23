@@ -18,12 +18,15 @@ use super::QuantSemanticDispatch;
 #[cfg(feature = "crypto")]
 use super::SecretBinding;
 use super::{
-	Buffer, BufferBinding, ClockCalibration, ComputeDispatch, DeferredRetirement, Device,
-	DevicePhysical, Event, ExecutionPlan, GraphicsPipeline, Instance, MeshBuffer, NativeRgbaImage,
-	OptionalSemanticDispatch, PushConstant, RecordedCommandBuffer, RenderTarget, RetirementService,
-	RetirementTicket, SceneDrawCmd, SceneGridDraw, ScenePostDraw, SecretBuffer, SecretErasure,
-	SemanticDispatch, Storage, SurfaceDescriptorArena, SurfaceDescriptorLayouts, Timer,
-	UnlitDescriptorArena, UnlitDescriptorLayouts,
+	Buffer, BufferBinding, ClockCalibration, CommandPoolKind, ComputeDispatch, ComputePipeline,
+	DeferredRetirement, Device, DevicePhysical, Event, ExecutionPlan, GraphicsPipeline, Instance,
+	MeshBuffer, NativeRgbaImage, OptionalSemanticDispatch, PushConstant, RecordedCommandBuffer,
+	RenderAttachment, RenderTarget, RetirementService, RetirementTicket, SceneCullDescriptors,
+	SceneDrawCmd, SceneExposureDescriptors, SceneGridDraw, SceneHizDescriptors, ScenePostDraw,
+	SceneSkinningDescriptors, SceneSkinningDispatch, SceneTransformDescriptors,
+	SceneTransformDispatch, SecretBuffer, SecretErasure, SemanticDispatch, Storage,
+	SurfaceDescriptorArena, SurfaceDescriptorLayouts, TimelineWait, Timer, TransientAttachmentPool,
+	TransientImageSpec, UnlitDescriptorArena, UnlitDescriptorLayouts,
 	device::logical::command::RecordedBatch,
 	log::{LogSelection, Logger},
 	session::ExecutionSession,
@@ -1305,6 +1308,8 @@ struct RuntimeState {
 	session: ExecutionSession,
 	device: Arc<Device>,
 	next_epoch: u64,
+	last_pool_kind: Option<CommandPoolKind>,
+	last_compute_epoch: u64,
 	capture_active: bool,
 	capture_generation: u64,
 	/// Active deferred secret-lowering batch. While set, every recorded
@@ -1845,6 +1850,8 @@ impl Runtime {
 				session: ExecutionSession::new(),
 				device,
 				next_epoch: 0,
+				last_pool_kind: None,
+				last_compute_epoch: 0,
 				capture_active: false,
 				capture_generation: 0,
 				secret_scope: None,
@@ -2289,6 +2296,304 @@ impl RuntimeHandle {
 		event.comes_from(&self.state.borrow().device)
 	}
 
+	/// Upload host RGBA8 bytes directly into a `DEVICE_LOCAL` `NativeRgbaImage`
+	/// via a transient AVX-streamed staging buffer, avoiding any retained
+	/// duplicate `Matrix` SSBO copy.
+	pub(crate) fn upload_native_rgba_bytes(
+		&self,
+		rgba: &[u8],
+		width: u32,
+		height: u32,
+		srgb: bool,
+	) -> Result<Rc<NativeRgbaImage>> {
+		let format = if srgb {
+			vk::Format::R8G8B8A8_SRGB
+		} else {
+			vk::Format::R8G8B8A8_UNORM
+		};
+		let mut state = self.state.borrow_mut();
+		if format != vk::Format::R8G8B8A8_UNORM {
+			let physical = state.device.physical();
+			if physical.graphics_queue_family != Some(physical.compute_queue_family)
+				|| !state.device.has_graphics_queue()
+			{
+				return Err(Error::missing_capability(
+					"sampled color image requires one shared compute and graphics queue",
+				));
+			}
+		}
+		let staging = state
+			.device
+			.allocate_mesh_buffer(rgba.len(), vk::BufferUsageFlagBits::TRANSFER_SRC_BIT)?;
+		staging.write_and_flush(rgba)?;
+		let image = Rc::new(NativeRgbaImage::new(
+			&state.device,
+			width,
+			height,
+			format,
+			1,
+			false,
+		)?);
+		let command = image.record_upload(staging.raw())?;
+		let event = submit_recorded(&mut state, command)?;
+		drop(state);
+		event.wait()?;
+		drop(staging);
+		Ok(image)
+	}
+
+	/// Deep-copy an existing `NativeRgbaImage` entirely on the GPU without a
+	/// host readback or duplicate `Matrix` allocation.
+	pub(crate) fn copy_native_rgba_image(
+		&self,
+		src: &NativeRgbaImage,
+	) -> Result<Rc<NativeRgbaImage>> {
+		let mut state = self.state.borrow_mut();
+		let dst = Rc::new(NativeRgbaImage::new(
+			&state.device,
+			src.width,
+			src.height,
+			src.format(),
+			src.mip_levels,
+			false,
+		)?);
+		let command = src.record_copy_to(&dst)?;
+		let event = submit_recorded(&mut state, command)?;
+		drop(state);
+		event.wait()?;
+		Ok(dst)
+	}
+
+	/// Upload a pre-mipped block-compressed (BC1/BC3/BC4/BC5/BC7) or uncompressed
+	/// KTX2 image into a `DEVICE_LOCAL` Vulkan image in one batched submit.
+	pub(crate) fn upload_native_compressed_mips(
+		&self,
+		width: u32,
+		height: u32,
+		format: vk::Format,
+		mips: &[&[u8]],
+	) -> Result<Rc<NativeRgbaImage>> {
+		if mips.is_empty() {
+			return Err(Error::invalid_argument(
+				"compressed texture upload requires at least one mip level",
+			));
+		}
+		let mut regions = Vec::with_capacity(mips.len());
+		let mut total_bytes: usize = 0;
+		for (mip, data) in mips.iter().enumerate() {
+			let aligned = total_bytes
+				.checked_add(15)
+				.map(|v| v & !15)
+				.ok_or_else(|| Error::out_of_range("compressed texture staging size overflow"))?;
+			let w = (width >> mip).max(1);
+			let h = (height >> mip).max(1);
+			regions.push((mip as u32, aligned as u64, w, h));
+			total_bytes = aligned
+				.checked_add(data.len())
+				.ok_or_else(|| Error::out_of_range("compressed texture staging size overflow"))?;
+		}
+		let mut state = self.state.borrow_mut();
+		let staging = state.device.allocate_mesh_buffer(
+			total_bytes.max(16),
+			vk::BufferUsageFlagBits::TRANSFER_SRC_BIT,
+		)?;
+		for (&(_, offset, _, _), data) in regions.iter().zip(mips.iter()) {
+			staging.write_at_and_flush(offset as usize, data)?;
+		}
+		let image = Rc::new(NativeRgbaImage::new_with_base_mip(
+			&state.device,
+			width,
+			height,
+			format,
+			mips.len() as u32,
+			0,
+		)?);
+		let command = state.device.record_compute_commands(|cmd| {
+			image.record_upload_mip_regions_into(cmd, staging.raw(), &regions)
+		})?;
+		let event = submit_recorded(&mut state, command)?;
+		drop(state);
+		event.wait()?;
+		drop(staging);
+		Ok(image)
+	}
+
+	/// Allocate a full mip-chain `DEVICE_LOCAL` image and immediately upload only
+	/// the coarse placeholder tail (`initial_base_mip..total_mips`), returning a
+	/// render-ready image whose finer mips can be promoted progressively via
+	/// [`Self::stream_image_mips_async`].
+	pub(crate) fn allocate_streamed_image(
+		&self,
+		width: u32,
+		height: u32,
+		format: vk::Format,
+		total_mips: u32,
+		initial_base_mip: u32,
+		initial_mips: &[(u32, &[u8])],
+	) -> Result<Rc<NativeRgbaImage>> {
+		let mut regions = Vec::with_capacity(initial_mips.len());
+		let mut total_bytes: usize = 0;
+		for &(mip, data) in initial_mips {
+			let aligned = total_bytes
+				.checked_add(15)
+				.map(|v| v & !15)
+				.ok_or_else(|| Error::out_of_range("streamed placeholder staging size overflow"))?;
+			let w = (width >> mip).max(1);
+			let h = (height >> mip).max(1);
+			regions.push((mip, aligned as u64, w, h));
+			total_bytes = aligned
+				.checked_add(data.len())
+				.ok_or_else(|| Error::out_of_range("streamed placeholder staging size overflow"))?;
+		}
+		let mut state = self.state.borrow_mut();
+		let staging = state.device.allocate_mesh_buffer(
+			total_bytes.max(16),
+			vk::BufferUsageFlagBits::TRANSFER_SRC_BIT,
+		)?;
+		for (&(_, offset, _, _), &(_, data)) in regions.iter().zip(initial_mips.iter()) {
+			staging.write_at_and_flush(offset as usize, data)?;
+		}
+		let image = Rc::new(NativeRgbaImage::new_with_base_mip(
+			&state.device,
+			width,
+			height,
+			format,
+			total_mips,
+			initial_base_mip,
+		)?);
+		let command = state.device.record_compute_commands(|cmd| {
+			image.record_upload_mip_regions_into(cmd, staging.raw(), &regions)
+		})?;
+		let event = submit_recorded(&mut state, command)?;
+		drop(state);
+		event.wait()?;
+		drop(staging);
+		Ok(image)
+	}
+
+	/// Submit one budgeted asynchronous batch of finer mip-level uploads across
+	/// one or more streamed images in a single staging buffer and command buffer.
+	///
+	/// The caller must retain the returned `Arc<MeshBuffer>` until the returned
+	/// `Event` completes (`event.is_complete()?`), then promote each image via
+	/// [`Self::promote_streamed_image_base_mip`].
+	pub(crate) fn stream_image_mips_async(
+		&self,
+		batch: &[(&NativeRgbaImage, u32, &[u8])],
+	) -> Result<(Event, Arc<MeshBuffer>)> {
+		if batch.is_empty() {
+			return Err(Error::invalid_argument(
+				"async mip stream batch must not be empty",
+			));
+		}
+		let mut offsets = Vec::with_capacity(batch.len());
+		let mut total_bytes: usize = 0;
+		for &(_, _, data) in batch {
+			let aligned = total_bytes
+				.checked_add(15)
+				.map(|v| v & !15)
+				.ok_or_else(|| Error::out_of_range("async mip stream staging size overflow"))?;
+			offsets.push(aligned);
+			total_bytes = aligned
+				.checked_add(data.len())
+				.ok_or_else(|| Error::out_of_range("async mip stream staging size overflow"))?;
+		}
+		let mut state = self.state.borrow_mut();
+		let staging = Arc::new(state.device.allocate_mesh_buffer(
+			total_bytes.max(16),
+			vk::BufferUsageFlagBits::TRANSFER_SRC_BIT,
+		)?);
+		for (&offset, &(_, _, data)) in offsets.iter().zip(batch.iter()) {
+			staging.write_at_and_flush(offset, data)?;
+		}
+		let staging_raw = staging.raw();
+		let command = state.device.record_compute_commands(|cmd| {
+			for (&offset, &(image, mip, _)) in offsets.iter().zip(batch.iter()) {
+				let w = (image.width >> mip).max(1);
+				let h = (image.height >> mip).max(1);
+				image.record_upload_mip_regions_into(cmd, staging_raw, &[(mip, offset as u64, w, h)])?;
+			}
+			Ok(())
+		})?;
+		let event = submit_recorded_with_waits(&mut state, command, &[])?;
+		Ok((event, staging))
+	}
+
+	/// Request a background JIT-specialized `scene_post` graphics pipeline for
+	/// `post_flags`. Returns `None` while compiling (zero hitch; caller uses the
+	/// precompiled uber-shader) and `Some(Arc<GraphicsPipeline>)` once ready.
+	pub(crate) fn jit_admit_scene_post_pipeline(
+		&self,
+		post_flags: u32,
+		sampler_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Option<Arc<GraphicsPipeline>> {
+		let state = self.state.borrow();
+		state
+			.device
+			.jit_admit_scene_post_pipeline(post_flags, sampler_layout, scene_layout)
+	}
+
+	/// Number of specialized graphics pipelines published on this runtime's device.
+	#[allow(dead_code)]
+	pub(crate) fn jit_graphics_specialization_count(&self) -> usize {
+		let state = self.state.borrow();
+		state.device.jit_graphics_specialization_count()
+	}
+
+	/// Closed-loop autotuned OA DNA admission for halo-tiled `groupshared` fused
+	/// SSAO/SSGI + H/V bilateral blur.
+	pub(crate) fn jit_admit_fused_ss_post(
+		&self,
+		flags: u32,
+		ao_softness: f32,
+		half_width: u32,
+		half_height: u32,
+		fx_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Option<super::device::logical::specialization::RenderComputeAdmission> {
+		let state = self.state.borrow();
+		state.device.jit_admit_fused_ss_post(
+			flags,
+			ao_softness,
+			half_width,
+			half_height,
+			fx_layout,
+			scene_layout,
+		)
+	}
+
+	/// Inspect closed-loop GPU route observation summary for `signature`.
+	#[allow(dead_code)]
+	pub(crate) fn jit_route_observation(
+		&self,
+		signature: u64,
+	) -> Option<super::device::logical::specialization::RouteObservationSummary> {
+		let state = self.state.borrow();
+		state.device.jit_route_observation(signature)
+	}
+
+	/// Allocate a VMA-aliased pool of disjoint-lifetime transient render
+	/// attachments on this runtime's device.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn allocate_transient_attachments(
+		&self,
+		specs: &[TransientImageSpec],
+	) -> Result<TransientAttachmentPool> {
+		let state = self.state.borrow();
+		TransientAttachmentPool::new(&state.device, specs)
+	}
+
+	/// Create a promoted view of a streamed image with a finer `base_mip` once
+	/// its asynchronous upload `Event` has completed.
+	pub(crate) fn promote_streamed_image_base_mip(
+		&self,
+		image: &NativeRgbaImage,
+		new_base_mip: u32,
+	) -> Result<Rc<NativeRgbaImage>> {
+		Ok(Rc::new(image.with_base_mip_view(new_base_mip)?))
+	}
+
 	pub(crate) fn upload_native_rgba_image(
 		&self,
 		storage: &Storage,
@@ -2327,11 +2632,239 @@ impl RuntimeHandle {
 			width,
 			height,
 			vk::Format::R16G16B16A16_SFLOAT,
-			false,
+			true,
 		)
 	}
 
+	/// Bake a [`crate::render::EnvironmentLight`] dome into a mipmapped RGBA16F
+	/// equirectangular image via `env_bake.comp.slang`, synchronously.
+	///
+	/// Returns the dome with all levels in SHADER_READ_ONLY layout.
+	///
+	/// # Errors
+	/// Returns an error when the device lacks storage-image support for
+	/// R16G16B16A16, when pipeline/descriptor creation fails, or when the
+	/// bake submission fails.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn bake_environment_dome(
+		&self,
+		environment: &crate::render::EnvironmentLight,
+	) -> Result<Rc<NativeRgbaImage>> {
+		const ENV_BAKE_WIDTH: u32 = 1024;
+		const ENV_BAKE_HEIGHT: u32 = 512;
+		let mut state = self.state.borrow_mut();
+		let device = Arc::clone(&state.device);
+		let can_blit = device.has_graphics_queue()
+			&& device.physical().graphics_queue_family == Some(device.physical().compute_queue_family)
+			&& device.optimal_format_supports(
+				vk::Format::R16G16B16A16_SFLOAT,
+				vk::FormatFeatureFlagBits::BLIT_SRC_BIT
+					| vk::FormatFeatureFlagBits::BLIT_DST_BIT
+					| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+			);
+		let mip_levels = if can_blit {
+			ENV_BAKE_WIDTH.max(ENV_BAKE_HEIGHT).ilog2() + 1
+		} else {
+			1
+		};
+		let image = Rc::new(NativeRgbaImage::new(
+			&device,
+			ENV_BAKE_WIDTH,
+			ENV_BAKE_HEIGHT,
+			vk::Format::R16G16B16A16_SFLOAT,
+			mip_levels,
+			true,
+		)?);
+		let level_view = image.create_level_zero_view()?;
+		// Pack the EnvBakePush layout (four float4 slots, 64 bytes).
+		let mut push = [0u8; 64];
+		let mut put = |index: usize, values: &[f32]| {
+			for (slot, value) in values.iter().enumerate() {
+				push[index * 4 + slot * 4..index * 4 + slot * 4 + 4].copy_from_slice(&value.to_le_bytes());
+			}
+		};
+		let (mode, sun, params) = match environment.kind {
+			crate::render::EnvironmentLightType::Physical => {
+				let physical = &environment.physical;
+				(
+					0.0_f32,
+					physical.sun_direction(),
+					[
+						physical.turbidity,
+						physical.ground_albedo,
+						(physical.sun_angular_diameter_degrees * 0.5).to_radians(),
+						physical.sun_intensity,
+					],
+				)
+			}
+			_ => (1.0, [0.0, 1.0, 0.0], [0.0; 4]),
+		};
+		let studio = &environment.studio;
+		put(0, &[sun[0], sun[1], sun[2], mode]);
+		put(4, &params);
+		put(8, &studio.sky_color);
+		put(12, &studio.ground_color);
+		let (slot, command) = {
+			let mut guard = device.env_bake()?;
+			let (descriptors, pipeline) = guard
+				.as_mut()
+				.ok_or_else(|| Error::internal("env-bake pipeline disappeared"))?;
+			let (slot, set) = descriptors.write_target(level_view.view)?;
+			(slot, image.record_bake(pipeline, set, &push)?)
+		};
+		let event = submit_recorded_with_waits(&mut state, command, &[])?;
+		// Drop `level_view` before the image owner once the bake epoch retires.
+		event.retain_until_complete((level_view, image.retain_owner()));
+		if let Ok(mut guard) = device.env_bake()
+			&& let Some((descriptors, _)) = guard.as_mut()
+		{
+			descriptors.mark_in_flight(slot, event);
+		}
+		Ok(image)
+	}
+
+	/// Bake the 256x256 split-sum BRDF integration LUT
+	/// (`scene_env_brdf.comp.slang`): out.rg = (scale, bias) for
+	/// `specular = prefiltered * (f0 * scale + bias)`. Baked once per device;
+	/// the returned image lands in SHADER_READ_ONLY after one async submit.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn bake_env_brdf_lut(&self) -> Result<Rc<NativeRgbaImage>> {
+		const LUT_SIZE: u32 = 256;
+		const LUT_SAMPLES: u32 = 64;
+		let mut state = self.state.borrow_mut();
+		let device = Arc::clone(&state.device);
+		let image = Rc::new(NativeRgbaImage::new(
+			&device,
+			LUT_SIZE,
+			LUT_SIZE,
+			vk::Format::R16G16B16A16_SFLOAT,
+			1,
+			true,
+		)?);
+		let level_view = image.create_level_zero_view()?;
+		let command = {
+			let mut guard = device.env_ibl()?;
+			let (descriptors, pipeline, _, _) = guard
+				.as_mut()
+				.ok_or_else(|| Error::internal("env-ibl pipeline disappeared"))?;
+			let set = descriptors.write_target(level_view.view)?;
+			device.record_compute_commands(|command| {
+				let range = vk::ImageSubresourceRange::new()
+					.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+					.set_level_count(1)
+					.set_layer_count(1);
+				let to_general = vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::NONE)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_WRITE_BIT)
+					.set_old_layout(vk::ImageLayout::UNDEFINED)
+					.set_new_layout(vk::ImageLayout::GENERAL)
+					.set_image(image.handle)
+					.set_subresource_range(range);
+				unsafe {
+					device.pipeline_barrier(
+						command,
+						&vk::DependencyInfo::new()
+							.set_image_memory_barriers(&[to_general])
+							.map_err(Error::from)?,
+					)?;
+					device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline.raw())?;
+					device.cmd_bind_descriptor_sets(
+						command,
+						vk::PipelineBindPoint::COMPUTE,
+						pipeline.layout(),
+						0,
+						&[set],
+						&[],
+					)?;
+					let mut push = [0u8; 16];
+					push[..4].copy_from_slice(&LUT_SAMPLES.to_le_bytes());
+					device.cmd_push_constants(
+						command,
+						pipeline.layout(),
+						vk::ShaderStageFlagBits::COMPUTE_BIT,
+						0,
+						&push,
+					)?;
+					device.cmd_dispatch(command, LUT_SIZE / 8, LUT_SIZE / 8, 1)?;
+					device.pipeline_barrier(
+						command,
+						&vk::DependencyInfo::new()
+							.set_image_memory_barriers(&[vk::ImageMemoryBarrier2::new()
+								.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+								.set_src_access_mask(vk::AccessFlagBits2::SHADER_WRITE_BIT)
+								.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+								.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+								.set_old_layout(vk::ImageLayout::GENERAL)
+								.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+								.set_image(image.handle)
+								.set_subresource_range(range)])
+							.map_err(Error::from)?,
+					)?;
+				}
+				Ok(())
+			})?
+		};
+		let event = submit_recorded(&mut state, command)?;
+		event.retain_until_complete((level_view, image.retain_owner()));
+		Ok(image)
+	}
+
+	/// Convolve `dome` into the split-sum IBL resources
+	/// (`scene_env_convolve.comp.slang`): a GGX-prefiltered equirect mip chain
+	/// (mip 0 = exact copy) plus the cosine-convolved SH9 irradiance
+	/// coefficients at `sh_result_offset` inside `sh_buffer`.
+	#[cfg(feature = "viewer")]
+	pub(crate) fn convolve_environment_dome(
+		&self,
+		dome: &Rc<NativeRgbaImage>,
+	) -> Result<Rc<super::PrefilteredDome>> {
+		const CONVOLVE_SAMPLES: u32 = 64;
+		let mut state = self.state.borrow_mut();
+		let device = Arc::clone(&state.device);
+		let mip_levels = dome
+			.mip_levels
+			.min(super::device::logical::pipeline::render::MAX_ENV_MIPS as u32)
+			.max(1);
+		let prefiltered = Rc::new(super::PrefilteredDome::new(
+			&device,
+			dome.width,
+			dome.height,
+			mip_levels,
+		)?);
+		let (slot, _sets, command) = {
+			let mut guard = device.env_ibl()?;
+			let (_, _, descriptors, pipeline) = guard
+				.as_mut()
+				.ok_or_else(|| Error::internal("env-ibl pipeline disappeared"))?;
+			let slot = descriptors.acquire_slot()?;
+			let mut sets = Vec::with_capacity(mip_levels as usize);
+			for mip in 0..mip_levels as usize {
+				sets.push(descriptors.write_mip(
+					slot,
+					mip,
+					dome.view(),
+					prefiltered.mip_views[mip],
+					prefiltered.sh_buffer,
+				)?);
+			}
+			let command =
+				prefiltered.record_convolve(pipeline, dome.as_ref(), &sets, CONVOLVE_SAMPLES)?;
+			(slot, sets, command)
+		};
+		let waits = compute_stage_wait(state.last_compute_epoch);
+		let event = submit_recorded_with_waits(&mut state, command, &waits)?;
+		event.retain_until_complete((dome.retain_owner(), prefiltered.retain_owner()));
+		if let Ok(mut guard) = device.env_ibl()
+			&& let Some((_, _, descriptors, _)) = guard.as_mut()
+		{
+			descriptors.mark_in_flight(slot, event);
+		}
+		Ok(prefiltered)
+	}
+
 	/// Upload a 4-channel FP32 image (e.g. Tier 3 world-space GI probe atlas).
+	#[allow(dead_code)]
 	pub(crate) fn upload_native_rgba32f_image(
 		&self,
 		storage: &Storage,
@@ -2345,6 +2878,492 @@ impl RuntimeHandle {
 			vk::Format::R32G32B32A32_SFLOAT,
 			false,
 		)
+	}
+
+	/// Bake Tier 3 World-Space GI irradiance probes asynchronously on GPU compute
+	/// (`scene_gi_probes.comp.slang`) and return the `R32G32B32A32_SFLOAT` probe
+	/// atlas already transitioned to `SHADER_READ_ONLY_OPTIMAL`.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn bake_world_gi_gpu(
+		&self,
+		atlas_width: u32,
+		atlas_height: u32,
+		probe_count: u32,
+		rays_per_probe: u32,
+		bounces: u32,
+		sky_occlusion: f32,
+		params_bytes: &[u8],
+		bvh_nodes: &Arc<MeshBuffer>,
+		bvh_indices: &Arc<MeshBuffer>,
+		bvh_tris: &Arc<MeshBuffer>,
+		env_sh: (vk::Buffer, u64),
+		prev_atlas: Option<&Rc<NativeRgbaImage>>,
+	) -> Result<Rc<NativeRgbaImage>> {
+		let mut state = self.state.borrow_mut();
+		let device = Arc::clone(&state.device);
+		let reuse_prev = prev_atlas
+			.filter(|prev| prev.width == atlas_width && prev.height == atlas_height)
+			.cloned();
+		let atlas_out = match reuse_prev.as_ref() {
+			Some(existing) => existing.clone(),
+			None => Rc::new(NativeRgbaImage::new(
+				&device,
+				atlas_width,
+				atlas_height,
+				vk::Format::R32G32B32A32_SFLOAT,
+				1,
+				true,
+			)?),
+		};
+		let atlas_a = Rc::new(NativeRgbaImage::new(
+			&device,
+			atlas_width,
+			atlas_height,
+			vk::Format::R32G32B32A32_SFLOAT,
+			1,
+			true,
+		)?);
+		let atlas_b = Rc::new(NativeRgbaImage::new(
+			&device,
+			atlas_width,
+			atlas_height,
+			vk::Format::R32G32B32A32_SFLOAT,
+			1,
+			true,
+		)?);
+		let params_ubo = Arc::new(device.allocate_mesh_buffer(
+			params_bytes.len().max(16),
+			vk::BufferUsageFlagBits::UNIFORM_BUFFER_BIT,
+		)?);
+		params_ubo.write_and_flush(params_bytes)?;
+		let ray_hits_bytes = (probe_count as usize)
+			.saturating_mul(rays_per_probe as usize)
+			.saturating_mul(32)
+			.max(32);
+		let ray_hits = Arc::new(device.allocate_device_local_mesh_buffer(
+			ray_hits_bytes,
+			vk::BufferUsageFlagBits::STORAGE_BUFFER_BIT,
+		)?);
+		let face_weights_bytes = (probe_count as usize).saturating_mul(32).max(32);
+		let face_weights = Arc::new(device.allocate_device_local_mesh_buffer(
+			face_weights_bytes,
+			vk::BufferUsageFlagBits::STORAGE_BUFFER_BIT,
+		)?);
+
+		let old_out_layout = if reuse_prev.is_some() {
+			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+		} else {
+			vk::ImageLayout::UNDEFINED
+		};
+		let (slot, command) = {
+			let mut guard = device.gi_probes()?;
+			let (descriptors, pipeline) = guard
+				.as_mut()
+				.ok_or_else(|| Error::internal("gi-probes pipeline disappeared"))?;
+			let slot = descriptors.acquire_slot()?;
+			let sets = descriptors.write_pair(
+				slot,
+				params_ubo.raw(),
+				params_bytes.len() as u64,
+				bvh_nodes.raw(),
+				bvh_indices.raw(),
+				bvh_tris.raw(),
+				env_sh,
+				ray_hits.raw(),
+				face_weights.raw(),
+				atlas_out.view(),
+				atlas_a.view(),
+				atlas_b.view(),
+			)?;
+			let out_img = atlas_out.handle;
+			let a_img = atlas_a.handle;
+			let b_img = atlas_b.handle;
+			let rays_raw = ray_hits.raw();
+			let fw_raw = face_weights.raw();
+			let command = device.record_compute_commands(|cmd| {
+				let range = vk::ImageSubresourceRange::new()
+					.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+					.set_level_count(1)
+					.set_layer_count(1);
+				let to_general = [
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(if old_out_layout == vk::ImageLayout::UNDEFINED {
+							vk::PipelineStageFlagBits2::NONE
+						} else {
+							vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+						})
+						.set_src_access_mask(if old_out_layout == vk::ImageLayout::UNDEFINED {
+							vk::AccessFlagBits2::NONE
+						} else {
+							vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+						})
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_dst_access_mask(
+							vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+								| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+						)
+						.set_old_layout(old_out_layout)
+						.set_new_layout(vk::ImageLayout::GENERAL)
+						.set_image(out_img)
+						.set_subresource_range(range),
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::NONE)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_dst_access_mask(
+							vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+								| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+						)
+						.set_old_layout(vk::ImageLayout::UNDEFINED)
+						.set_new_layout(vk::ImageLayout::GENERAL)
+						.set_image(a_img)
+						.set_subresource_range(range),
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::NONE)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_dst_access_mask(
+							vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+								| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+						)
+						.set_old_layout(vk::ImageLayout::UNDEFINED)
+						.set_new_layout(vk::ImageLayout::GENERAL)
+						.set_image(b_img)
+						.set_subresource_range(range),
+				];
+				let emit_push = |mode: u32, pass_idx: u32| -> Result<()> {
+					let mut push = [0u8; 16];
+					push[0..4].copy_from_slice(&mode.to_le_bytes());
+					push[4..8].copy_from_slice(&pass_idx.to_le_bytes());
+					push[8..12].copy_from_slice(&bounces.to_le_bytes());
+					unsafe {
+						device.cmd_push_constants(
+							cmd,
+							pipeline.layout(),
+							vk::ShaderStageFlagBits::COMPUTE_BIT,
+							0,
+							&push,
+						)?;
+					}
+					Ok(())
+				};
+				let img_rw = |img| {
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_dst_access_mask(
+							vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+								| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+						)
+						.set_old_layout(vk::ImageLayout::GENERAL)
+						.set_new_layout(vk::ImageLayout::GENERAL)
+						.set_image(img)
+						.set_subresource_range(range)
+				};
+				unsafe {
+					device.pipeline_barrier(
+						cmd,
+						&vk::DependencyInfo::new()
+							.set_image_memory_barriers(&to_general)
+							.map_err(Error::from)?,
+					)?;
+					device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline.raw())?;
+					device.cmd_bind_descriptor_sets(
+						cmd,
+						vk::PipelineBindPoint::COMPUTE,
+						pipeline.layout(),
+						0,
+						&[sets[0]],
+						&[],
+					)?;
+					emit_push(0, 1)?;
+					device.cmd_dispatch(cmd, probe_count, 1, 1)?;
+				}
+				if bounces > 1 {
+					let buf_barriers = [
+						vk::BufferMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+							.set_buffer(rays_raw)
+							.set_size(vk::WHOLE_SIZE),
+						vk::BufferMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+							.set_buffer(fw_raw)
+							.set_size(vk::WHOLE_SIZE),
+					];
+					let pass1_imgs = [img_rw(out_img), img_rw(a_img), img_rw(b_img)];
+					unsafe {
+						device.pipeline_barrier(
+							cmd,
+							&vk::DependencyInfo::new()
+								.set_buffer_memory_barriers(&buf_barriers)
+								.map_err(Error::from)?
+								.set_image_memory_barriers(&pass1_imgs)
+								.map_err(Error::from)?,
+						)?;
+					}
+					for pass in 2..=bounces {
+						let set_idx = ((pass - 2) & 1) as usize;
+						unsafe {
+							device.cmd_bind_descriptor_sets(
+								cmd,
+								vk::PipelineBindPoint::COMPUTE,
+								pipeline.layout(),
+								0,
+								&[sets[set_idx]],
+								&[],
+							)?;
+							emit_push(1, pass)?;
+							device.cmd_dispatch(cmd, probe_count, 1, 1)?;
+						}
+						if pass < bounces || sky_occlusion < 1.0 {
+							let next_img = if set_idx == 0 { b_img } else { a_img };
+							let step_imgs = [img_rw(out_img), img_rw(next_img)];
+							unsafe {
+								device.pipeline_barrier(
+									cmd,
+									&vk::DependencyInfo::new()
+										.set_image_memory_barriers(&step_imgs)
+										.map_err(Error::from)?,
+								)?;
+							}
+						}
+					}
+				} else if sky_occlusion < 1.0 {
+					let step_imgs = [img_rw(out_img)];
+					unsafe {
+						device.pipeline_barrier(
+							cmd,
+							&vk::DependencyInfo::new()
+								.set_image_memory_barriers(&step_imgs)
+								.map_err(Error::from)?,
+						)?;
+					}
+				}
+				if sky_occlusion < 1.0 {
+					unsafe {
+						device.cmd_bind_descriptor_sets(
+							cmd,
+							vk::PipelineBindPoint::COMPUTE,
+							pipeline.layout(),
+							0,
+							&[sets[0]],
+							&[],
+						)?;
+						emit_push(2, bounces)?;
+						device.cmd_dispatch(cmd, probe_count, 1, 1)?;
+					}
+				}
+				let to_sampled = [vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+					.set_old_layout(vk::ImageLayout::GENERAL)
+					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+					.set_image(out_img)
+					.set_subresource_range(range)];
+				unsafe {
+					device.pipeline_barrier(
+						cmd,
+						&vk::DependencyInfo::new()
+							.set_image_memory_barriers(&to_sampled)
+							.map_err(Error::from)?,
+					)?;
+				}
+				Ok(())
+			})?;
+			(slot, command)
+		};
+		let waits = compute_stage_wait(state.last_compute_epoch);
+		let event = submit_recorded_with_waits(&mut state, command, &waits)?;
+		event.retain_until_complete((
+			atlas_out.retain_owner(),
+			atlas_a.retain_owner(),
+			atlas_b.retain_owner(),
+			params_ubo,
+			ray_hits,
+			face_weights,
+			Arc::clone(bvh_nodes),
+			Arc::clone(bvh_indices),
+			Arc::clone(bvh_tris),
+		));
+		if let Ok(mut guard) = device.gi_probes()
+			&& let Some((descriptors, _)) = guard.as_mut()
+		{
+			descriptors.mark_in_flight(slot, event);
+		}
+		Ok(atlas_out)
+	}
+
+	/// Upload a batch of RGBA8 textures (with optional GPU mip generation) in a
+	/// single command buffer submission and fence wait instead of draining the
+	/// GPU queue once per texture.
+	/// Upload a batch of RGBA8 textures in a single GPU command buffer.
+	///
+	/// Each entry specifies `(storage, width, height, needs_srgb, srgb_mips,
+	/// needs_linear, linear_mips)`. When an image requires both sRGB and linear
+	/// views, a single `MUTABLE_FORMAT` image is allocated and uploaded once
+	/// with two aliased views, halving VRAM and transfer bandwidth.
+	#[allow(clippy::type_complexity)]
+	pub(crate) fn upload_native_rgba_batch(
+		&self,
+		uploads: &[(&Storage, u32, u32, bool, bool, bool, bool)],
+	) -> Result<Vec<(Option<Rc<NativeRgbaImage>>, Option<Rc<NativeRgbaImage>>)>> {
+		if uploads.is_empty() {
+			return Ok(Vec::new());
+		}
+		for &(storage, _, _, _, _, _, _) in uploads {
+			if storage.needs_flush() {
+				self.flush()?;
+			}
+			storage.wait_ready()?;
+		}
+		let mut state = self.state.borrow_mut();
+		let has_graphics = state.device.has_graphics_queue();
+		let same_family = state.device.physical().graphics_queue_family
+			== Some(state.device.physical().compute_queue_family);
+		let mut results = Vec::with_capacity(uploads.len());
+		let mut upload_targets: Vec<(Rc<NativeRgbaImage>, vk::Buffer)> =
+			Vec::with_capacity(uploads.len());
+		let mip_count = |device: &Device, format: vk::Format, w: u32, h: u32, wanted: bool| -> u32 {
+			let can_blit = wanted
+				&& has_graphics
+				&& same_family
+				&& device.optimal_format_supports(
+					format,
+					vk::FormatFeatureFlagBits::BLIT_SRC_BIT
+						| vk::FormatFeatureFlagBits::BLIT_DST_BIT
+						| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+				);
+			if can_blit { w.max(h).ilog2() + 1 } else { 1 }
+		};
+		for &(storage, width, height, needs_srgb, srgb_mips, needs_linear, linear_mips) in uploads {
+			let buffer = storage
+				.buffer()
+				.ok_or_else(|| {
+					Error::failed_precondition("native Texture upload requires non-empty storage")
+				})?
+				.raw();
+			if needs_srgb && (!same_family || !has_graphics) {
+				return Err(Error::missing_capability(
+					"sampled color image requires one shared compute and graphics queue",
+				));
+			}
+			match (needs_srgb, needs_linear) {
+				(true, true) => {
+					let s_levels = mip_count(
+						&state.device,
+						vk::Format::R8G8B8A8_SRGB,
+						width,
+						height,
+						srgb_mips,
+					);
+					let l_levels = mip_count(
+						&state.device,
+						vk::Format::R8G8B8A8_UNORM,
+						width,
+						height,
+						linear_mips,
+					);
+					let (srgb_img, linear_img) = NativeRgbaImage::new_mutable_srgb_linear(
+						&state.device,
+						width,
+						height,
+						s_levels,
+						l_levels,
+					)?;
+					let srgb_rc = Rc::new(srgb_img);
+					let linear_rc = Rc::new(linear_img);
+					upload_targets.push((srgb_rc.clone(), buffer));
+					results.push((Some(srgb_rc), Some(linear_rc)));
+				}
+				(true, false) => {
+					let levels = mip_count(
+						&state.device,
+						vk::Format::R8G8B8A8_SRGB,
+						width,
+						height,
+						srgb_mips,
+					);
+					let srgb_rc = Rc::new(NativeRgbaImage::new(
+						&state.device,
+						width,
+						height,
+						vk::Format::R8G8B8A8_SRGB,
+						levels,
+						false,
+					)?);
+					upload_targets.push((srgb_rc.clone(), buffer));
+					results.push((Some(srgb_rc), None));
+				}
+				(false, true) => {
+					let levels = mip_count(
+						&state.device,
+						vk::Format::R8G8B8A8_UNORM,
+						width,
+						height,
+						linear_mips,
+					);
+					let linear_rc = Rc::new(NativeRgbaImage::new(
+						&state.device,
+						width,
+						height,
+						vk::Format::R8G8B8A8_UNORM,
+						levels,
+						false,
+					)?);
+					upload_targets.push((linear_rc.clone(), buffer));
+					results.push((None, Some(linear_rc)));
+				}
+				(false, false) => results.push((None, None)),
+			}
+		}
+		if !upload_targets.is_empty() {
+			let command = state.device.record_compute_commands(|cmd| {
+				for (image, buffer) in &upload_targets {
+					image.record_upload_into(cmd, *buffer)?;
+				}
+				Ok(())
+			})?;
+			let event = submit_recorded(&mut state, command)?;
+			drop(state);
+			event.wait()?;
+		}
+		Ok(results)
+	}
+
+	/// Read back mip level 0 of an uploaded RGBA8 `NativeRgbaImage` on demand
+	/// (used for `Texture::read_rgba8` and USD export without retaining
+	/// permanent duplicate CPU/SSBO texture copies).
+	pub(crate) fn readback_native_rgba_level_zero(&self, image: &NativeRgbaImage) -> Result<Vec<u8>> {
+		let byte_len = usize::try_from(image.width)
+			.ok()
+			.and_then(|w| {
+				usize::try_from(image.height)
+					.ok()
+					.and_then(|h| w.checked_mul(h))
+			})
+			.and_then(|px| px.checked_mul(4))
+			.ok_or_else(|| Error::out_of_range("texture readback size overflows usize"))?;
+		let mut state = self.state.borrow_mut();
+		let readback = Storage::new_from_bytes(&state.device, &vec![0_u8; byte_len])?;
+		let readback_buffer = readback
+			.buffer()
+			.ok_or_else(|| Error::internal("non-empty texture readback has no Vulkan buffer"))?
+			.raw();
+		let command = image.record_readback_level_zero(readback_buffer)?;
+		let event = submit_recorded(&mut state, command)?;
+		readback.mark_submitted(event.clone());
+		drop(state);
+		event.wait()?;
+		let mut out = vec![0_u8; byte_len];
+		readback.read_prefix(&mut out)?;
+		Ok(out)
 	}
 
 	fn upload_native_image(
@@ -2393,6 +3412,7 @@ impl RuntimeHandle {
 			height,
 			format,
 			mip_levels,
+			false,
 		)?);
 		let buffer = storage
 			.buffer()
@@ -2425,10 +3445,82 @@ impl RuntimeHandle {
 		self.state.borrow().device.allocate_mesh_buffer(size, usage)
 	}
 
-	/// Allocate one `RenderTarget` (color + depth + readback) for the 3D renderer.
-	pub(crate) fn allocate_render_target(&self, width: u32, height: u32) -> Result<RenderTarget> {
+	/// Upload one or more static geometry buffers into `DEVICE_LOCAL` memory in a
+	/// single batched staging allocation and command submission.
+	pub(crate) fn upload_static_mesh_buffers(
+		&self,
+		uploads: &[(&[u8], vk::BufferUsageFlags)],
+	) -> Result<Vec<Rc<MeshBuffer>>> {
+		if uploads.is_empty() {
+			return Ok(Vec::new());
+		}
+		let mut offsets = Vec::with_capacity(uploads.len());
+		let mut total_bytes: usize = 0;
+		for &(bytes, _) in uploads {
+			if bytes.is_empty() {
+				return Err(Error::invalid_argument(
+					"static mesh upload requires non-empty data",
+				));
+			}
+			let aligned = total_bytes
+				.checked_add(15)
+				.map(|v| v & !15)
+				.ok_or_else(|| Error::out_of_range("static mesh staging size overflow"))?;
+			offsets.push(aligned);
+			total_bytes = aligned
+				.checked_add(bytes.len())
+				.ok_or_else(|| Error::out_of_range("static mesh staging size overflow"))?;
+		}
+		let mut state = self.state.borrow_mut();
+		let staging = state
+			.device
+			.allocate_mesh_buffer(total_bytes, vk::BufferUsageFlagBits::TRANSFER_SRC_BIT)?;
+		let mut destinations = Vec::with_capacity(uploads.len());
+		for (&(bytes, usage), &offset) in uploads.iter().zip(&offsets) {
+			staging.write_at_offset(offset, bytes)?;
+			destinations.push(Rc::new(
+				state
+					.device
+					.allocate_device_local_mesh_buffer(bytes.len(), usage)?,
+			));
+		}
+		staging.flush_range(0, total_bytes)?;
+		let staging_raw = staging.raw();
+		let command = state.device.record_compute_commands(|cmd| {
+			for ((dst, &(bytes, _)), &offset) in destinations.iter().zip(uploads).zip(&offsets) {
+				let region = vk::BufferCopy::new()
+					.set_src_offset(offset as u64)
+					.set_dst_offset(0)
+					.set_size(bytes.len() as u64);
+				// SAFETY: staging and destination ranges are valid and non-overlapping;
+				// staging stays alive until `event.wait()` completes below.
+				unsafe {
+					state.device.cmd_copy_buffer(
+						cmd,
+						staging_raw,
+						dst.raw(),
+						std::slice::from_ref(&region),
+					)?;
+				}
+			}
+			Ok(())
+		})?;
+		let event = submit_recorded(&mut state, command)?;
+		drop(state);
+		event.wait()?;
+		drop(staging);
+		Ok(destinations)
+	}
+
+	/// Allocate one `RenderTarget` with optional full-resolution color readback.
+	pub(crate) fn allocate_render_target_with_readback(
+		&self,
+		width: u32,
+		height: u32,
+		color_readback: bool,
+	) -> Result<RenderTarget> {
 		let state = self.state.borrow();
-		RenderTarget::new(&state.device, width, height)
+		RenderTarget::new_with_readback(&state.device, width, height, color_readback)
 	}
 
 	/// Copy immutable command entry points before recording borrows RuntimeState.
@@ -2683,6 +3775,94 @@ impl RuntimeHandle {
 		Ok((event, readback))
 	}
 
+	/// On-demand one-shot GPU→host readback of a `RenderTarget`'s color image
+	/// for interactive targets allocated without persistent host readback.
+	pub(crate) fn readback_render_target_color(&self, target: &RenderTarget) -> Result<Vec<u8>> {
+		let byte_len = usize::try_from(target.width)
+			.ok()
+			.and_then(|w| {
+				usize::try_from(target.height)
+					.ok()
+					.and_then(|h| w.checked_mul(h))
+			})
+			.and_then(|pixels| pixels.checked_mul(4))
+			.ok_or_else(|| Error::out_of_range("render target readback size overflows usize"))?;
+		let mut state = self.state.borrow_mut();
+		let readback = Storage::new_from_bytes(&state.device, &vec![0_u8; byte_len])?;
+		let readback_buffer = readback
+			.buffer()
+			.ok_or_else(|| Error::internal("non-empty render target readback has no Vulkan buffer"))?
+			.raw();
+		let device = state.device.clone();
+		let image = target.color_image;
+		let old_layout = target.color_layout;
+		let width = target.width;
+		let height = target.height;
+		let command = device.record_presentation_commands(|command_buffer| {
+			let range = vk::ImageSubresourceRange::new()
+				.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+				.set_level_count(1)
+				.set_layer_count(1);
+			let to_copy = vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+				.set_old_layout(old_layout)
+				.set_new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+				.set_image(image)
+				.set_subresource_range(range);
+			let restore = vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+				.set_old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+				.set_new_layout(old_layout)
+				.set_image(image)
+				.set_subresource_range(range);
+			unsafe {
+				device.pipeline_barrier(
+					command_buffer,
+					&(vk::DependencyInfo::new()
+						.set_image_memory_barriers(std::slice::from_ref(&to_copy))
+						.map_err(Error::from)?),
+				)?;
+				device.cmd_copy_image_to_buffer(
+					command_buffer,
+					image,
+					vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+					readback_buffer,
+					&[vk::BufferImageCopy::new()
+						.set_image_subresource(
+							vk::ImageSubresourceLayers::new()
+								.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+								.set_layer_count(1),
+						)
+						.set_image_extent(vk::Extent3D {
+							width,
+							height,
+							depth: 1,
+						})],
+				)?;
+				device.pipeline_barrier(
+					command_buffer,
+					&(vk::DependencyInfo::new()
+						.set_image_memory_barriers(std::slice::from_ref(&restore))
+						.map_err(Error::from)?),
+				)?;
+			}
+			Ok(())
+		})?;
+		let event = submit_recorded(&mut state, command)?;
+		readback.mark_submitted(event.clone());
+		drop(state);
+		event.wait()?;
+		let mut out = vec![0_u8; byte_len];
+		readback.read_prefix(&mut out)?;
+		Ok(out)
+	}
+
 	/// Record one mesh draw into `target` and submit it on the graphics queue.
 	///
 	/// `push_data` is raw push-constant bytes; `push_stages` selects which
@@ -2759,30 +3939,40 @@ impl RuntimeHandle {
 		target: &mut RenderTarget,
 		vertex_buf: &MeshBuffer,
 		index_buf: &MeshBuffer,
+		instance_buf: &MeshBuffer,
+		uniform_buf: &MeshBuffer,
 		clear_color: [f32; 4],
 		push_stages: vk::ShaderStageFlags,
 		pipeline: vk::Pipeline,
 		blend_pipeline: vk::Pipeline,
+		cull_pipeline: vk::Pipeline,
 		pipeline_layout: vk::PipelineLayout,
 		scene_set: vk::DescriptorSet,
 		draws: &[SceneDrawCmd],
 		grid: Option<&SceneGridDraw>,
 		post: &ScenePostDraw,
+		transform: Option<&SceneTransformDispatch>,
+		skinning: Option<&SceneSkinningDispatch>,
 	) -> Result<Event> {
 		let mut state = self.state.borrow_mut();
 		let command = state.device.record_scene_frame(
 			target,
-			vertex_buf.raw(),
-			index_buf.raw(),
+			vertex_buf,
+			instance_buf,
+			index_buf,
+			uniform_buf,
 			clear_color,
 			push_stages,
 			pipeline,
 			blend_pipeline,
+			cull_pipeline,
 			pipeline_layout,
 			scene_set,
 			draws,
 			grid,
 			post,
+			transform,
+			skinning,
 		)?;
 		submit_recorded(&mut state, command)
 	}
@@ -2849,19 +4039,103 @@ impl RuntimeHandle {
 			.create_surface_descriptor_layouts()
 	}
 
+	/// Create the scene instance-propagation descriptor arena and compute
+	/// pipeline for the mixed compute+raster scene frame.
+	pub(crate) fn create_scene_transform(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneTransformDescriptors, ComputePipeline)> {
+		self.state.borrow().device.create_scene_transform(set_count)
+	}
+
+	/// Create the GPU skeletal-skinning descriptor arena and compute pipeline.
+	pub(crate) fn create_scene_skinning(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneSkinningDescriptors, ComputePipeline)> {
+		self.state.borrow().device.create_scene_skinning(set_count)
+	}
+
+	/// True when the logical device supports `vkCmdDrawIndexedIndirectCount`
+	/// with multi-draw indirect and non-zero `firstInstance`.
+	pub(crate) fn supports_indirect_cull(&self) -> bool {
+		self.state.borrow().device.supports_indirect_cull()
+	}
+
+	/// Create the conservative max-depth Hi-Z pyramid descriptor arena & pipeline.
+	pub(crate) fn create_scene_hiz(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneHizDescriptors, ComputePipeline)> {
+		self.state.borrow().device.create_scene_hiz(set_count)
+	}
+
+	/// Create the GPU frustum + two-phase Hi-Z culling descriptor arena & pipeline.
+	pub(crate) fn create_scene_cull(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneCullDescriptors, ComputePipeline)> {
+		self.state.borrow().device.create_scene_cull(set_count)
+	}
+
+	/// Create the 2-pass GPU compute auto-exposure descriptors and pipelines.
+	pub(crate) fn create_scene_exposure(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneExposureDescriptors, ComputePipeline, ComputePipeline)> {
+		self.state.borrow().device.create_scene_exposure(set_count)
+	}
+
+	/// Create the split compute post-processing descriptors and pipelines.
+	pub(crate) fn create_scene_post_compute(
+		&self,
+		scene_layout: vk::DescriptorSetLayout,
+		set_count: u32,
+	) -> Result<(
+		super::ScenePostComputeDescriptors,
+		super::ScenePostComputePipelines,
+	)> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_post_compute(scene_layout, set_count)
+	}
+
+	/// Allocate a `DEVICE_LOCAL` mesh buffer for GPU-produced geometry (such
+	/// as per-slot deformed skinned vertex streams).
+	pub(crate) fn allocate_device_local_mesh_buffer(
+		&self,
+		byte_size: usize,
+		usage: vk::BufferUsageFlags,
+	) -> Result<MeshBuffer> {
+		self
+			.state
+			.borrow()
+			.device
+			.allocate_device_local_mesh_buffer(byte_size, usage)
+	}
+
+	/// Create and clear a 1×1 `D32_SFLOAT` depth image in
+	/// `SHADER_READ_ONLY_OPTIMAL` layout for hardware shadow sampler fallback.
+	pub(crate) fn create_depth_fallback_attachment(&self) -> Result<RenderAttachment> {
+		let mut state = self.state.borrow_mut();
+		let attachment = RenderAttachment::new_depth_fallback(&state.device)?;
+		let command = state.device.record_depth_fallback_init(&attachment)?;
+		let _ = submit_recorded(&mut state, command)?;
+		Ok(attachment)
+	}
+
 	pub(crate) fn create_surface_descriptor_arena(
 		&self,
 		scene_layout: vk::DescriptorSetLayout,
-		material_layout: vk::DescriptorSetLayout,
 		set_count: u32,
-		max_materials_per_slot: u32,
 	) -> Result<SurfaceDescriptorArena> {
-		self.state.borrow().device.create_surface_descriptor_arena(
-			scene_layout,
-			material_layout,
-			set_count,
-			max_materials_per_slot,
-		)
+		self
+			.state
+			.borrow()
+			.device
+			.create_surface_descriptor_arena(scene_layout, set_count)
 	}
 
 	/// Create the unlit textured Vulkan pipeline, borrowing the device.
@@ -2880,13 +4154,12 @@ impl RuntimeHandle {
 	pub(crate) fn create_surface_pipeline(
 		&self,
 		scene_layout: vk::DescriptorSetLayout,
-		material_layout: vk::DescriptorSetLayout,
 	) -> Result<GraphicsPipeline> {
 		self
 			.state
 			.borrow()
 			.device
-			.create_surface_pipeline(scene_layout, material_layout)
+			.create_surface_pipeline(scene_layout)
 	}
 
 	pub(crate) fn create_surface_wire_pipeline(
@@ -2898,6 +4171,30 @@ impl RuntimeHandle {
 			.borrow()
 			.device
 			.create_surface_wire_pipeline(layout)
+	}
+
+	/// Create the Surface opaque pipeline with hardware back-face culling,
+	/// borrowing the device.
+	pub(crate) fn create_surface_cull_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_surface_cull_pipeline(layout)
+	}
+
+	pub(crate) fn create_surface_mrt_pipelines(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<[GraphicsPipeline; 2]> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_surface_mrt_pipelines(layout)
 	}
 
 	/// Create the Surface transparent-blend pipeline, borrowing the device.
@@ -2915,6 +4212,18 @@ impl RuntimeHandle {
 			.create_scene_shadow_pipeline(layout)
 	}
 
+	/// Create the vertex-only shadow pipeline for opaque casters.
+	pub(crate) fn create_scene_shadow_opaque_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_shadow_opaque_pipeline(layout)
+	}
+
 	pub(crate) fn create_selection_mask_pipeline(
 		&self,
 		layout: vk::PipelineLayout,
@@ -2925,6 +4234,26 @@ impl RuntimeHandle {
 			.borrow()
 			.device
 			.create_selection_mask_pipeline(layout, wireframe)
+	}
+
+	pub(crate) fn create_scene_pick_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+		wireframe: bool,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_pick_pipeline(layout, wireframe)
+	}
+
+	pub(crate) fn create_scene_overlay_pipeline(&self, line_list: bool) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_overlay_pipeline(line_list)
 	}
 
 	pub(crate) fn create_scene_gbuffer_pipeline(
@@ -2958,6 +4287,10 @@ impl RuntimeHandle {
 		super::SceneTransparency::new(&state.device, layouts, slots)
 	}
 
+	pub(crate) fn max_scene_shadow_extent(&self) -> Option<u32> {
+		self.state.borrow().device.max_scene_shadow_extent()
+	}
+
 	pub(crate) fn scene_multisample(
 		&self,
 		width: u32,
@@ -2969,14 +4302,13 @@ impl RuntimeHandle {
 	pub(crate) fn create_multisampled_surface_pipelines(
 		&self,
 		scene_layout: vk::DescriptorSetLayout,
-		material_layout: vk::DescriptorSetLayout,
 		samples: vk::SampleCountFlags,
-	) -> Result<[GraphicsPipeline; 3]> {
+	) -> Result<[GraphicsPipeline; 4]> {
 		self
 			.state
 			.borrow()
 			.device
-			.create_multisampled_surface_pipelines(scene_layout, material_layout, samples)
+			.create_multisampled_surface_pipelines(scene_layout, samples)
 	}
 
 	pub(crate) fn create_storage(&self, bytes: &[u8]) -> Result<Storage> {
@@ -4565,12 +5897,95 @@ fn submit_recorded(state: &mut RuntimeState, command: RecordedCommandBuffer) -> 
 		state.device.free(command);
 		return Err(error);
 	}
+	let pool_kind = command.pool_kind();
 	if let Err(error) = state.device.submit(&command, epoch) {
 		state.device.free(command);
 		return Err(error);
 	}
 	let timing = command.timing();
 	state.next_epoch = epoch;
+	state.last_pool_kind = Some(pool_kind);
+	if pool_kind == CommandPoolKind::Compute {
+		state.last_compute_epoch = epoch;
+	}
+	let retirement = state.retirement.retire(command, epoch)?;
+	Ok(Event::new(state.device.clone(), epoch, retirement, timing))
+}
+
+fn compute_stage_wait(epoch: u64) -> Vec<TimelineWait> {
+	if epoch == 0 {
+		Vec::new()
+	} else {
+		vec![TimelineWait {
+			epoch,
+			stage_mask: vk::PipelineStageFlags2::from_raw(
+				vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT.as_raw(),
+			),
+		}]
+	}
+}
+
+/// Submit `command` waiting only on exact `waits` timeline dependencies instead
+/// of serializing behind `epoch - 1` at `ALL_COMMANDS_BIT`.
+///
+/// When `command` targets a different Vulkan queue family than the previous
+/// submission, a monotonic guard edge is added so the shared timeline semaphore
+/// always advances in strict order.
+fn submit_recorded_with_waits(
+	state: &mut RuntimeState,
+	command: RecordedCommandBuffer,
+	waits: &[TimelineWait],
+) -> Result<Event> {
+	if state.secret_scope.is_some() {
+		return submit_recorded(state, command);
+	}
+	let Some(epoch) = state.next_epoch.checked_add(1) else {
+		state.device.free(command);
+		return Err(Error::resource_exhausted(
+			"Vulkan submission epoch exhausted",
+		));
+	};
+	if let Err(error) = state.retirement.prepare() {
+		state.device.free(command);
+		return Err(error);
+	}
+	let pool_kind = command.pool_kind();
+	let mut effective_waits: Vec<TimelineWait> = waits
+		.iter()
+		.copied()
+		.filter(|w| w.epoch > 0 && w.epoch <= state.next_epoch)
+		.collect();
+	if state.next_epoch > 0
+		&& let Some(prev_kind) = state.last_pool_kind
+	{
+		let same_family = state
+			.device
+			.family_for_pool_kind(prev_kind)
+			.ok()
+			.zip(state.device.family_for_pool_kind(pool_kind).ok())
+			.is_some_and(|(a, b)| a == b);
+		if !same_family && !effective_waits.iter().any(|w| w.epoch == state.next_epoch) {
+			effective_waits.push(TimelineWait {
+				epoch: state.next_epoch,
+				stage_mask: vk::PipelineStageFlags2::from_raw(
+					vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT.as_raw(),
+				),
+			});
+		}
+	}
+	if let Err(error) = state
+		.device
+		.submit_with_waits(&command, epoch, &effective_waits)
+	{
+		state.device.free(command);
+		return Err(error);
+	}
+	let timing = command.timing();
+	state.next_epoch = epoch;
+	state.last_pool_kind = Some(pool_kind);
+	if pool_kind == CommandPoolKind::Compute {
+		state.last_compute_epoch = epoch;
+	}
 	let retirement = state.retirement.retire(command, epoch)?;
 	Ok(Event::new(state.device.clone(), epoch, retirement, timing))
 }

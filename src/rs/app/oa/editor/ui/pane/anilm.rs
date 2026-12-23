@@ -493,7 +493,7 @@ impl ImguiAnilm {
 					)
 				} else {
 					(
-						"No model found (train demo-4m or set OA_ANILM_MODEL)".to_owned(),
+						"No model found (train cmp-4m or set OA_ANILM_MODEL)".to_owned(),
 						hex_rgba(0xE8B8_6BFF),
 					)
 				};

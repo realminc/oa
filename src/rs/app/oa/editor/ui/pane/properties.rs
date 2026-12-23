@@ -11,7 +11,8 @@ use std::{cell::Cell, path::Path};
 use oa::{
 	Error, InputEvent, InputEventKind, Key as InputKey, Result,
 	render::{
-		AlphaMode, CameraFilmback, DepthOfFieldFocusMode, Material, ScenePostConfig, SurfaceMaterial,
+		AlphaMode, CameraFilmback, DepthOfFieldFocusMode, EnvironmentLightType, Material,
+		ScenePostConfig, StudioSkyLight, SurfaceMaterial, ToneMappingMode,
 	},
 	ui::imgui::{
 		ColorEditFlags, Context, Display, Font, Key as WidgetKey, MouseCursor, Rect, RoundCorners,
@@ -21,15 +22,19 @@ use oa::{
 	vlm::{RotationOrder, Vec3},
 };
 
-use crate::editor::controller::{
-	EditorState, JournalKind, JournalValue, ModelSelection, VIEWPORT_ROWS, node_icon, node_label,
+use crate::editor::{
+	controller::{
+		EditorState, JournalKind, JournalValue, VIEWPORT_ROWS, ViewportEntry, node_icon, node_label,
+	},
+	tool::DofPickerTool,
+	ui::widget::tone_curve::ToneCurve,
 };
 use oa::{
 	ui::imgui::{BakedFont, WidgetTextInput, mouse_button},
 	viewer::viewport_mode::{
-		DEFAULT_JOINT_RADIUS, EXPOSURE_MAX, EXPOSURE_MIN, StudioLighting, VIEWPORT_BLOOM_STRENGTH,
-		VIEWPORT_INDIRECT_STRENGTH, VIEWPORT_SSR_STRENGTH, VIEWPORT_TONE_MAPPING_STRENGTH,
-		VIEWPORT_WORLD_GI_STRENGTH,
+		DEFAULT_JOINT_RADIUS, EXPOSURE_EV_MAX, EXPOSURE_EV_MIN, ShadowMapResolution, StudioLighting,
+		VIEWPORT_BLOOM_STRENGTH, VIEWPORT_INDIRECT_STRENGTH, VIEWPORT_SSR_STRENGTH,
+		VIEWPORT_TONE_MAPPING_STRENGTH, VIEWPORT_WORLD_GI_STRENGTH,
 	},
 };
 
@@ -40,6 +45,8 @@ pub(in crate::editor) struct ImguiProperties {
 	owns_press: bool,
 	pending_paste_id: u32,
 	text_input: WidgetTextInput,
+	tone_curve: ToneCurve,
+	stage_error: Option<String>,
 }
 
 impl ImguiProperties {
@@ -51,6 +58,8 @@ impl ImguiProperties {
 			owns_press: false,
 			pending_paste_id: 0,
 			text_input: WidgetTextInput::default(),
+			tone_curve: ToneCurve::default(),
+			stage_error: None,
 		}
 	}
 
@@ -226,20 +235,33 @@ impl ImguiProperties {
 		frame.with_child("##properties_scroll", [scroll_w, scroll_h], |frame| {
 			frame.set_layout(scroll_origin, [4.0 * scale, 3.0 * scale]);
 			let selection = shared.selected.clone();
-			match selection {
-				ModelSelection::Empty => {}
-				ModelSelection::Nodes(nodes) => {
-					if nodes.len() == 1 {
-						draw_node_inspector(frame, shared, nodes[0], merging, &ctx);
-					} else if nodes.len() > 1 {
-						draw_multi_node_inspector(frame, shared, &nodes, merging, &ctx);
+			self.stage_error = None;
+			// A heterogeneous sweep (persp + nodes, env + nodes, …) shows the
+			// Node section only — the common inspector for the covered kinds.
+			if !selection.nodes.is_empty() {
+				let nodes = &selection.nodes;
+				let drawn = if nodes.len() == 1 && selection.viewport.is_empty() {
+					draw_node_inspector(frame, shared, nodes[0], merging, &ctx)
+				} else {
+					draw_multi_node_inspector(frame, shared, nodes, merging, &ctx)
+				};
+				self.stage_error = drawn.err().map(|error| error.to_string());
+				if let Some(error) = &self.stage_error {
+					let width = frame.content_region_avail()[0].max(1.0);
+					frame.text_wrapped(error, ctx.font, ctx.font_size, width, ctx.text_col);
+				}
+			} else {
+				match selection.viewport.last() {
+					Some(ViewportEntry::Camera) => {
+						draw_camera_inspector(frame, shared, merging, &ctx);
 					}
-				}
-				ModelSelection::Camera => {
-					draw_camera_inspector(frame, shared, merging, &ctx);
-				}
-				ModelSelection::Studio => {
-					draw_ibl_inspector(frame, shared, ui, merging, &ctx);
+					Some(ViewportEntry::Studio) => {
+						draw_environment_inspector(frame, shared, ui, merging, &ctx);
+					}
+					Some(ViewportEntry::Renderer) => {
+						draw_renderer_inspector(frame, shared, &mut self.tone_curve, merging, &ctx);
+					}
+					None => {}
 				}
 			}
 		});
@@ -373,8 +395,18 @@ fn property_row(
 	ctx: &RowCtx<'_>,
 	draw_value: impl FnOnce(&mut oa::ui::imgui::Frame<'_>, Rect),
 ) -> Rect {
+	property_row_layout(frame, label, ctx, false, draw_value)
+}
+
+fn property_row_layout(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	label: &str,
+	ctx: &RowCtx<'_>,
+	stacked: bool,
+	draw_value: impl FnOnce(&mut oa::ui::imgui::Frame<'_>, Rect),
+) -> Rect {
 	let avail_w = frame.content_region_avail()[0].max(40.0);
-	let row_rect = frame.item_rect([avail_w, ctx.row_h]);
+	let row_rect = frame.item_rect([avail_w, if stacked { ctx.row_h * 2.0 } else { ctx.row_h }]);
 	if ctx.row_drawn.replace(true) {
 		let sep_y = row_rect.min()[1] - (2.0 * ctx.scale).round().max(1.0);
 		frame.filled_rect(
@@ -383,13 +415,17 @@ fn property_row(
 			ctx.sep_col,
 		);
 	}
-	let label_w = (avail_w / 3.0).trunc();
+	let label_w = if stacked {
+		avail_w - (ctx.row_h * 0.9).round()
+	} else {
+		(avail_w / 3.0).trunc()
+	};
 	let gap = (6.0 * ctx.scale).round();
 	let label_rect = Rect::new(
 		row_rect.min(),
 		[
 			(row_rect.min()[0] + label_w - gap).max(row_rect.min()[0]),
-			row_rect.max()[1],
+			row_rect.min()[1] + ctx.row_h,
 		],
 	);
 	if !label.is_empty() {
@@ -398,14 +434,16 @@ fn property_row(
 			ctx.font,
 			ctx.font_size,
 			label_rect,
-			[1.0, 0.5],
+			[if stacked { 0.0 } else { 1.0 }, 0.5],
 			ctx.text_col,
 		);
 	}
-	let value_rect = Rect::new(
-		[row_rect.min()[0] + label_w, row_rect.min()[1]],
-		row_rect.max(),
-	);
+	let value_min = if stacked {
+		[row_rect.min()[0], row_rect.min()[1] + ctx.row_h]
+	} else {
+		[row_rect.min()[0] + label_w, row_rect.min()[1]]
+	};
+	let value_rect = Rect::new(value_min, row_rect.max());
 	let saved_cursor = frame.cursor();
 	frame.set_cursor(value_rect.min());
 	draw_value(frame, value_rect);
@@ -544,6 +582,60 @@ fn scalar_row(
 	default: f32,
 	ctx: &RowCtx<'_>,
 ) -> bool {
+	scalar_row_flags(
+		frame,
+		id,
+		label,
+		value,
+		min,
+		max,
+		default,
+		ctx,
+		SliderFlags::NONE,
+		None,
+	)
+}
+
+/// [`scalar_row`] that prefixes the readout with an explicit `+`/`-` sign
+/// (camera-style EV compensation convention).
+#[allow(clippy::too_many_arguments)]
+fn scalar_row_signed(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	id: &str,
+	label: &str,
+	value: &mut f32,
+	min: f32,
+	max: f32,
+	default: f32,
+	ctx: &RowCtx<'_>,
+) -> bool {
+	scalar_row_flags(
+		frame,
+		id,
+		label,
+		value,
+		min,
+		max,
+		default,
+		ctx,
+		SliderFlags::SHOW_SIGN,
+		None,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_row_flags(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	id: &str,
+	label: &str,
+	value: &mut f32,
+	min: f32,
+	max: f32,
+	default: f32,
+	ctx: &RowCtx<'_>,
+	extra_flags: SliderFlags,
+	focus_picker: Option<&mut DofPickerTool>,
+) -> bool {
 	let mut edited = false;
 	let row_id = frame.id(id);
 	if ctx.pending_paste_id.get() == row_id {
@@ -553,13 +645,19 @@ fn scalar_row(
 			edited = true;
 		}
 	}
-	let row_rect = property_row(frame, label, ctx, |frame, vrect| {
-		let btn_w = (ctx.row_h * 0.9).round();
-		let gap = ctx.gap;
+	let btn_w = (ctx.row_h * 0.9).round();
+	let gap = ctx.gap;
+	let has_picker = focus_picker.is_some();
+	let avail = frame.content_region_avail()[0].max(40.0);
+	let stacked =
+		has_picker && avail - (avail / 3.0).trunc() < 4.0 * (btn_w + gap) + 56.0 * ctx.scale;
+	let row_rect = property_row_layout(frame, label, ctx, stacked, |frame, vrect| {
 		let reset_x = vrect.max()[0] - btn_w;
-		let plus_x = reset_x - gap - btn_w;
+		let pick_x = reset_x - gap - btn_w;
+		let plus_x = if has_picker { pick_x } else { reset_x } - gap - btn_w;
 		let minus_x = plus_x - gap - btn_w;
-		let field_max_x = (minus_x - gap).max(vrect.min()[0] + 24.0);
+		let min_field = if has_picker { 1.0 } else { 24.0 };
+		let field_max_x = (minus_x - gap).max(vrect.min()[0] + min_field);
 		let field_rect = Rect::new(vrect.min(), [field_max_x, vrect.max()[1]]);
 		let before_val = *value;
 		if frame.input_f32_ctrl_drag_in_rect(
@@ -570,7 +668,7 @@ fn scalar_row(
 			min,
 			max,
 			3,
-			SliderFlags::ALWAYS_CLAMP,
+			SliderFlags::ALWAYS_CLAMP.or(extra_flags),
 			ctx.font,
 			ctx.font_size,
 		) || *value != before_val
@@ -588,6 +686,19 @@ fn scalar_row(
 		if small_button(frame, &format!("{id}##plus"), "+", plus_rect, true, ctx) {
 			*value = (*value + step).clamp(min, max);
 			edited = true;
+		}
+		if let Some(picker) = focus_picker {
+			let rect = Rect::new([pick_x, vrect.min()[1]], [pick_x + btn_w, vrect.max()[1]]);
+			let colors = if picker.is_armed() {
+				[ctx.btn_colors[2]; 3]
+			} else {
+				ctx.btn_colors
+			};
+			if frame.button(&format!("{id}##pick"), rect, ctx.font.white_texel(), colors) {
+				picker.toggle();
+			}
+			frame.set_item_tooltip("Pick focus in the viewport", ctx.font, ctx.font_size);
+			frame.label("P", ctx.font, ctx.font_size, rect, [0.5; 2], ctx.text_col);
 		}
 		if small_button(frame, &format!("{id}##reset"), "R", reset_rect, false, ctx) {
 			*value = default;
@@ -702,12 +813,21 @@ fn vec_row_ex(
 			edit = VecEdit::Changed;
 		}
 	}
-	let row_rect = property_row(frame, label, ctx, |frame, vrect| {
-		let btn_w = (ctx.row_h * 0.9).round();
-		let gap = ctx.gap;
+	let btn_w = (ctx.row_h * 0.9).round();
+	let gap = ctx.gap;
+	let n = channels.len();
+	let avail = frame.content_region_avail()[0].max(40.0);
+	// Keep the breakpoint in logical pixels so font strike rounding at fractional DPI
+	// does not change the layout of an otherwise unchanged pane.
+	let min_field_w = 48.0 * ctx.scale;
+	let stacked = avail - (avail / 3.0).trunc() < n as f32 * (min_field_w + gap) + btn_w;
+	let row_rect = property_row_layout(frame, label, ctx, stacked, |frame, vrect| {
 		let reset_x = vrect.max()[0] - btn_w;
-		let field_w = (reset_x - gap - vrect.min()[0]).max(36.0);
-		let n = channels.len();
+		let field_w = if stacked {
+			vrect.width()
+		} else {
+			(reset_x - gap - vrect.min()[0]).max(0.0)
+		};
 		if n > 0 {
 			let usable = (field_w - gap * (n.saturating_sub(1)) as f32).max(n as f32);
 			let before_channels = channels.to_vec();
@@ -742,7 +862,12 @@ fn vec_row_ex(
 				edit = VecEdit::Changed;
 			}
 		}
-		let reset_rect = Rect::new([reset_x, vrect.min()[1]], vrect.max());
+		let reset_y = if stacked {
+			vrect.min()[1] - ctx.row_h
+		} else {
+			vrect.min()[1]
+		};
+		let reset_rect = Rect::new([reset_x, reset_y], [vrect.max()[0], reset_y + ctx.row_h]);
 		if small_button(frame, &format!("{id}##reset"), "R", reset_rect, false, ctx)
 			&& defaults.len() == channels.len()
 		{
@@ -860,9 +985,12 @@ fn draw_node_inspector(
 	index: usize,
 	merging: bool,
 	ctx: &RowCtx<'_>,
-) {
+) -> Result<()> {
 	let node = &shared.view.asset.scene().nodes[index];
 	let node_id = node.id;
+	let is_container = shared.is_stage_container(index);
+	let usd_path = shared.stage_path_for_node(index);
+	let writable_path = usd_path.clone().filter(|_| shared.level_stage.is_some());
 	let name = node_label(node, index);
 	let namespace_label = oa::render::display_namespace(oa::render::split_namespace(&node.name).0);
 	let joint_ref = shared.view.asset.animation().joint_for_node(node_id);
@@ -874,7 +1002,12 @@ fn draw_node_inspector(
 	let kind = if joint_ref.is_some() {
 		"joint"
 	} else {
-		node_icon(node, shared.rows[index].has_children).1
+		node_icon(
+			node,
+			shared.rows[index].has_children,
+			shared.view.asset.scene().stage_root == Some(node.id),
+		)
+		.1
 	};
 	let material_id = node.material;
 
@@ -882,6 +1015,9 @@ fn draw_node_inspector(
 		text_ro_row(frame, "Name", &name, ctx);
 		text_ro_row(frame, "Namespace", &namespace_label, ctx);
 		text_ro_row(frame, "Type", kind, ctx);
+		if let Some(path) = &usd_path {
+			text_ro_row(frame, "USD Path", path, ctx);
+		}
 	});
 
 	if let Some(skel_idx) = owning_skel {
@@ -1010,59 +1146,61 @@ fn draw_node_inspector(
 	let mut changed = false;
 
 	section_card(frame, "transform", "Transform", true, ctx, |frame| {
-		for (label, speed, which, defaults) in [
-			("Translate", 0.01f32, 0u8, [0.0f32; 3]),
-			("Rotate", 0.25, 1, [0.0; 3]),
-			("Scale", 0.005, 2, [1.0; 3]),
-			("Shear", 0.005, 3, [0.0; 3]),
-		] {
-			if let Some(before) = shared
-				.view
-				.asset
-				.scene()
-				.nodes
-				.get(index)
-				.map(|node| node.local_transform)
-			{
-				let mut channels = match which {
-					0 => {
-						let v = before.position();
-						[v.x, v.y, v.z]
-					}
-					1 => {
-						let v = before.rotation_degrees(RotationOrder::Xyz);
-						[v.x, v.y, v.z]
-					}
-					2 => {
-						let v = before.scale();
-						[v.x, v.y, v.z]
-					}
-					_ => {
-						let v = before.shear();
-						[v.x, v.y, v.z]
-					}
-				};
-				if vec_row(frame, label, label, &mut channels, speed, &defaults, ctx)
-					&& let Some(node) = shared.view.asset.node_mut(index)
+		frame.with_disabled(is_container, |frame| {
+			for (label, speed, which, defaults) in [
+				("Translate", 0.01f32, 0u8, [0.0f32; 3]),
+				("Rotate", 0.25, 1, [0.0; 3]),
+				("Scale", 0.005, 2, [1.0; 3]),
+				("Shear", 0.005, 3, [0.0; 3]),
+			] {
+				if let Some(before) = shared
+					.view
+					.asset
+					.scene()
+					.nodes
+					.get(index)
+					.map(|node| node.local_transform)
 				{
-					let v = Vec3 {
-						x: channels[0],
-						y: channels[1],
-						z: channels[2],
+					let mut channels = match which {
+						0 => {
+							let v = before.position();
+							[v.x, v.y, v.z]
+						}
+						1 => {
+							let v = before.rotation_degrees(RotationOrder::Xyz);
+							[v.x, v.y, v.z]
+						}
+						2 => {
+							let v = before.scale();
+							[v.x, v.y, v.z]
+						}
+						_ => {
+							let v = before.shear();
+							[v.x, v.y, v.z]
+						}
 					};
-					match which {
-						0 => node.local_transform.set_position(v),
-						1 => node
-							.local_transform
-							.set_rotation_degrees(v, RotationOrder::Xyz),
-						2 => node.local_transform.set_scale(v),
-						_ => node.local_transform.set_shear(v),
+					if vec_row(frame, label, label, &mut channels, speed, &defaults, ctx)
+						&& let Some(node) = shared.view.asset.node_mut(index)
+					{
+						let v = Vec3 {
+							x: channels[0],
+							y: channels[1],
+							z: channels[2],
+						};
+						match which {
+							0 => node.local_transform.set_position(v),
+							1 => node
+								.local_transform
+								.set_rotation_degrees(v, RotationOrder::Xyz),
+							2 => node.local_transform.set_scale(v),
+							_ => node.local_transform.set_shear(v),
+						}
+						node_edits.push((label.to_owned(), before, node.local_transform));
+						changed = true;
 					}
-					node_edits.push((label.to_owned(), before, node.local_transform));
-					changed = true;
 				}
 			}
-		}
+		});
 		let mut visible = shared.view.asset.scene().nodes[index].visible;
 		property_row(frame, "Visible", ctx, |frame, _| {
 			if frame.checkbox("##node-visible", &mut visible, ctx.font, ctx.font_size) {
@@ -1074,14 +1212,23 @@ fn draw_node_inspector(
 	});
 
 	let had_tr_edits = !node_edits.is_empty();
-	for (label, undo, redo) in node_edits {
-		shared.record_edit(
-			&label,
-			merging,
-			JournalKind::Transform(node_id),
-			JournalValue::Transform(Box::new(undo)),
-			JournalValue::Transform(Box::new(redo)),
-		);
+	// A staged prim takes its transform edit in the level layer; the scene
+	// node already carries the new local transform.
+	match (&writable_path, node_edits.last()) {
+		(Some(path), Some((_, _, redo))) => {
+			shared.write_stage_transforms(&[(path.clone(), *redo)])?;
+		}
+		_ => {
+			for (label, undo, redo) in node_edits {
+				shared.record_edit(
+					&label,
+					merging,
+					JournalKind::Transform(node_id),
+					JournalValue::Transform(Box::new(undo)),
+					JournalValue::Transform(Box::new(redo)),
+				);
+			}
+		}
 	}
 	if had_tr_edits {
 		shared.view.asset.sync_skeletons_from_scene();
@@ -1118,6 +1265,7 @@ fn draw_node_inspector(
 		}
 	}
 	shared.view.dirty |= changed;
+	Ok(())
 }
 
 /// Returns `(has_transform, has_material)` describing which inspector tabs are
@@ -1148,21 +1296,24 @@ fn draw_multi_node_inspector(
 	nodes: &[usize],
 	merging: bool,
 	ctx: &RowCtx<'_>,
-) {
+) -> Result<()> {
 	let (has_transform, has_material) = common_node_tabs(shared, nodes);
 	if !has_transform {
-		return;
+		return Ok(());
 	}
 	let primary = *nodes.last().expect("multi-selection is non-empty");
+	let scene = shared.view.asset.scene();
 	let first_kind = node_icon(
-		&shared.view.asset.scene().nodes[nodes[0]],
+		&scene.nodes[nodes[0]],
 		shared.rows[nodes[0]].has_children,
+		scene.stage_root == Some(scene.nodes[nodes[0]].id),
 	)
 	.1;
 	let common_kind = if nodes.iter().all(|&i| {
 		node_icon(
-			&shared.view.asset.scene().nodes[i],
+			&scene.nodes[i],
 			shared.rows[i].has_children,
+			scene.stage_root == Some(scene.nodes[i].id),
 		)
 		.1 == first_kind
 	}) {
@@ -1220,6 +1371,11 @@ fn draw_multi_node_inspector(
 				let mut undo_list = Vec::with_capacity(nodes.len());
 				let mut redo_list = Vec::with_capacity(nodes.len());
 				for &idx in nodes {
+					// The stage container is a display marker — transforms
+					// don't apply to it.
+					if shared.is_stage_container(idx) {
+						continue;
+					}
 					if let Some(node) = shared.view.asset.node_mut(idx) {
 						let id = node.id;
 						let before = node.local_transform;
@@ -1289,14 +1445,41 @@ fn draw_multi_node_inspector(
 	});
 
 	let had_multi_tr = !multi_tr_edits.is_empty();
+	let has_stage = shared.level_stage.is_some();
 	for (label, undo, redo) in multi_tr_edits {
-		shared.record_edit(
-			&label,
-			merging,
-			JournalKind::MultiTransform,
-			JournalValue::MultiTransform(undo),
-			JournalValue::MultiTransform(redo),
-		);
+		// Staged prims take the edit in the layer; the scene nodes already
+		// carry the new local transforms.
+		let mut staged = Vec::new();
+		let mut undo_plain = Vec::new();
+		let mut redo_plain = Vec::new();
+		for ((id, before), (_, after)) in undo.iter().zip(redo.iter()) {
+			let path = has_stage
+				.then(|| {
+					shared
+						.node_index(*id)
+						.and_then(|index| shared.stage_path_for_node(index))
+				})
+				.flatten();
+			match path {
+				Some(path) => staged.push((path, *after)),
+				None => {
+					undo_plain.push((*id, *before));
+					redo_plain.push((*id, *after));
+				}
+			}
+		}
+		if !staged.is_empty() {
+			shared.write_stage_transforms(&staged)?;
+		}
+		if !undo_plain.is_empty() {
+			shared.record_edit(
+				&label,
+				merging,
+				JournalKind::MultiTransform,
+				JournalValue::MultiTransform(undo_plain),
+				JournalValue::MultiTransform(redo_plain),
+			);
+		}
 	}
 	if had_multi_tr {
 		shared.refresh_row_bounds();
@@ -1395,6 +1578,7 @@ fn draw_multi_node_inspector(
 	}
 
 	shared.view.dirty |= changed;
+	Ok(())
 }
 
 /// Propagate only the fields that changed between `before` and `after` onto `target`.
@@ -1439,6 +1623,7 @@ fn apply_surface_diff(
 	sync!(alpha_mode);
 	sync!(alpha_cutoff);
 	sync!(unlit);
+	sync!(double_sided);
 	sync!(uv_scale);
 	sync!(uv_rotation);
 	sync!(uv_offset);
@@ -1947,6 +2132,22 @@ fn draw_surface_material_groups(
 					));
 				}
 			});
+			let before = surface.clone();
+			property_row(frame, "Two Sided", ctx, |frame, _| {
+				if frame.checkbox(
+					"##mat-two-sided",
+					&mut surface.double_sided,
+					ctx.font,
+					ctx.font_size,
+				) {
+					*changed = true;
+					edits.push((
+						"Two Sided".to_owned(),
+						Material::Surface(before),
+						Material::Surface(surface.clone()),
+					));
+				}
+			});
 		},
 	);
 	section_card_reset(
@@ -2080,6 +2281,53 @@ fn draw_camera_inspector(
 		text_ro_row(frame, "Type", kind, ctx);
 	});
 	section_card(frame, "cam-camera", "Camera", true, ctx, |frame| {
+		// Authored scene cameras (USD `Camera` / glTF `cameras`) jump the
+		// viewport to their placement, orientation, lens, and clip range —
+		// a view action, so it is not journaled (same as orbit navigation).
+		{
+			let view = &mut shared.view;
+			let scene = view.asset.scene();
+			if !scene.cameras.is_empty() {
+				let mut picked = None;
+				property_row(frame, "Scene Cameras", ctx, |frame, vrect| {
+					frame.set_next_item_width(vrect.width());
+					frame.with_combo(
+						"##scene-cams",
+						"Select…",
+						ctx.font,
+						ctx.font_size,
+						|frame| {
+							for (index, cam) in scene.cameras.iter().enumerate() {
+								let label = if cam.name.is_empty() {
+									format!("Camera {}##scam_{index}", index + 1)
+								} else {
+									format!("{}##scam_{index}", cam.name)
+								};
+								if frame.selectable(
+									&label,
+									false,
+									SelectableFlags::NONE,
+									[0.0; 2],
+									ctx.font,
+									ctx.font_size,
+								) {
+									picked = Some(index);
+								}
+							}
+						},
+					);
+				});
+				if let Some(index) = picked
+					&& view
+						.orbit
+						.apply_scene_camera(scene, &scene.cameras[index])
+						.is_ok()
+				{
+					view.dirty = true;
+				}
+			}
+		}
+
 		let cam_snapshot = |cam: &oa::render::Camera| {
 			[
 				cam.fov_y(),
@@ -2343,8 +2591,7 @@ fn draw_camera_inspector(
 			if mode == DepthOfFieldFocusMode::Manual
 				&& shared.view.post.dof_focus_mode != DepthOfFieldFocusMode::Manual
 			{
-				shared.view.post.dof_focus_distance =
-					shared.view.orbit.camera.aim_distance().clamp(0.05, 500.0);
+				shared.view.post.dof_focus_distance = shared.view.orbit.camera.aim_distance().max(1.0e-3);
 			}
 			shared.view.post.dof_focus_mode = mode;
 			shared.view.dirty = true;
@@ -2357,34 +2604,41 @@ fn draw_camera_inspector(
 			);
 		}
 
-		let aim_dist = shared.view.orbit.camera.aim_distance();
-		match shared.view.post.dof_focus_mode {
-			DepthOfFieldFocusMode::Aim => {
-				let readout = format!("{aim_dist:.2} m");
-				text_ro_row(frame, "Focus Distance", &readout, ctx);
-			}
-			DepthOfFieldFocusMode::Manual => {
-				let before = shared.view.post;
-				let max_dist = (aim_dist * 4.0).clamp(20.0, 500.0);
-				if scalar_row(
-					frame,
-					"dof-focus-dist",
+		let camera = &shared.view.orbit.camera;
+		let min_dist = 1.0e-3;
+		let aim_dist = camera.aim_distance().max(camera.near().max(min_dist));
+		let before = shared.view.post;
+		let mut distance = match before.dof_focus_mode {
+			DepthOfFieldFocusMode::Aim => aim_dist,
+			DepthOfFieldFocusMode::Manual => before.dof_focus_distance,
+		};
+		let max_dist = (aim_dist * 4.0)
+			.clamp(20.0, 500.0)
+			.max(aim_dist)
+			.max(distance);
+		if scalar_row_flags(
+			frame,
+			"dof-focus-dist",
+			"Focus Distance",
+			&mut distance,
+			min_dist,
+			max_dist,
+			aim_dist,
+			ctx,
+			SliderFlags::NONE,
+			Some(&mut shared.dof_picker),
+		) {
+			shared.view.post.dof_focus_mode = DepthOfFieldFocusMode::Manual;
+			shared.view.post.dof_focus_distance = distance;
+			if shared.view.post != before {
+				shared.view.dirty = true;
+				shared.record_edit(
 					"Focus Distance",
-					&mut shared.view.post.dof_focus_distance,
-					0.05,
-					max_dist,
-					aim_dist.clamp(0.05, max_dist),
-					ctx,
-				) {
-					shared.view.dirty = true;
-					shared.record_edit(
-						"Focus Distance",
-						merging,
-						JournalKind::Post,
-						JournalValue::Post(before),
-						JournalValue::Post(shared.view.post),
-					);
-				}
+					merging,
+					JournalKind::Post,
+					JournalValue::Post(before),
+					JournalValue::Post(shared.view.post),
+				);
 			}
 		}
 
@@ -2476,125 +2730,325 @@ fn draw_camera_inspector(
 			);
 		}
 	});
-	section_card(frame, "cam-post", "Post", true, ctx, |frame| {
-		let defs = ScenePostConfig::default();
-		for (label, lens, min, max, default) in [
-			(
-				"Exposure",
-				(|p: &mut ScenePostConfig| &mut p.exposure) as fn(&mut ScenePostConfig) -> &mut f32,
-				EXPOSURE_MIN,
-				EXPOSURE_MAX,
-				defs.exposure,
-			),
-			(
+}
+fn draw_renderer_inspector(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	shared: &mut EditorState,
+	tone_curve: &mut ToneCurve,
+	merging: bool,
+	ctx: &RowCtx<'_>,
+) {
+	let (_, name, kind, _) = VIEWPORT_ROWS[2];
+	let defaults = ScenePostConfig::default();
+	section_card(frame, "rdr-node", "Node", true, ctx, |frame| {
+		text_ro_row(frame, "Name", name, ctx);
+		text_ro_row(frame, "Type", kind, ctx);
+	});
+	section_card(
+		frame,
+		"rdr-ssao",
+		"Screen-Space Ambient Occlusion",
+		true,
+		ctx,
+		|frame| {
+			post_toggle(frame, shared, "Enabled", |p| &mut p.ambient_occlusion, ctx);
+			post_scalars(
+				frame,
+				shared,
+				merging,
+				ctx,
+				&[
+					(
+						"Strength",
+						|p| &mut p.ambient_occlusion_strength,
+						0.0,
+						2.0,
+						defaults.ambient_occlusion_strength,
+					),
+					(
+						"Radius",
+						|p| &mut p.ambient_occlusion_radius,
+						0.25,
+						4.0,
+						defaults.ambient_occlusion_radius,
+					),
+					(
+						"Softness",
+						|p| &mut p.ambient_occlusion_softness,
+						0.0,
+						4.0,
+						defaults.ambient_occlusion_softness,
+					),
+				],
+			);
+		},
+	);
+	section_card(
+		frame,
+		"rdr-ssr",
+		"Screen-Space Reflections",
+		true,
+		ctx,
+		|frame| {
+			post_toggle(frame, shared, "Enabled", |p| &mut p.ssr, ctx);
+			post_scalars(
+				frame,
+				shared,
+				merging,
+				ctx,
+				&[
+					(
+						"Strength",
+						|p| &mut p.ssr_strength,
+						0.0,
+						2.0,
+						VIEWPORT_SSR_STRENGTH,
+					),
+					(
+						"Max Roughness",
+						|p| &mut p.ssr_max_roughness,
+						0.05,
+						1.0,
+						defaults.ssr_max_roughness,
+					),
+				],
+			);
+		},
+	);
+	section_card(frame, "rdr-gi", "Global Illumination", true, ctx, |frame| {
+		post_toggle(frame, shared, "World GI", |p| &mut p.world_gi, ctx);
+		post_scalars(
+			frame,
+			shared,
+			merging,
+			ctx,
+			&[
+				(
+					"World Strength",
+					|p| &mut p.world_gi_strength,
+					0.0,
+					5.0,
+					VIEWPORT_WORLD_GI_STRENGTH,
+				),
+				(
+					"Diffuse Boost",
+					|p| &mut p.world_gi_diffuse_boost,
+					0.5,
+					4.0,
+					defaults.world_gi_diffuse_boost,
+				),
+				(
+					"Sky Occlusion",
+					|p| &mut p.world_gi_sky_occlusion,
+					0.0,
+					1.0,
+					defaults.world_gi_sky_occlusion,
+				),
+				(
+					"Probe Quality",
+					|p| &mut p.world_gi_quality,
+					0.5,
+					2.0,
+					defaults.world_gi_quality,
+				),
+			],
+		);
+		let bounces = shared.view.post.world_gi_bounces;
+		let bounces_preview = if bounces == 1 {
+			"1 Bounce".to_owned()
+		} else {
+			format!("{bounces} Bounces")
+		};
+		let mut picked_bounces: Option<u32> = None;
+		property_row(frame, "Bounces", ctx, |frame, vrect| {
+			frame.set_next_item_width(vrect.width());
+			frame.with_combo(
+				"##gi-bounces",
+				&bounces_preview,
+				ctx.font,
+				ctx.font_size,
+				|frame| {
+					for (count, label) in [
+						(1_u32, "1 Bounce"),
+						(2, "2 Bounces"),
+						(3, "3 Bounces"),
+						(4, "4 Bounces"),
+					] {
+						if frame.selectable(
+							label,
+							bounces == count,
+							SelectableFlags::NONE,
+							[0.0; 2],
+							ctx.font,
+							ctx.font_size,
+						) {
+							picked_bounces = Some(count);
+						}
+					}
+				},
+			);
+		});
+		if let Some(count) = picked_bounces {
+			let before = shared.view.post;
+			shared.view.post.world_gi_bounces = count;
+			record_post_change(shared, "GI Bounces", false, before);
+		}
+		post_toggle(
+			frame,
+			shared,
+			"Screen-Space GI",
+			|p| &mut p.indirect_lighting,
+			ctx,
+		);
+		post_scalars(
+			frame,
+			shared,
+			merging,
+			ctx,
+			&[
+				(
+					"Screen Strength",
+					|p| &mut p.indirect_strength,
+					0.0,
+					5.0,
+					VIEWPORT_INDIRECT_STRENGTH,
+				),
+				(
+					"Screen Radius",
+					|p| &mut p.indirect_radius,
+					0.25,
+					4.0,
+					defaults.indirect_radius,
+				),
+			],
+		);
+	});
+	section_card(frame, "rdr-tone", "Tone Mapping", true, ctx, |frame| {
+		post_toggle(frame, shared, "Enabled", |p| &mut p.tone_mapping, ctx);
+		// View-transform operator — mirrors the viewport toolbar's TM dropdown.
+		let operator_preview = match shared.view.post.tone_mapping_mode {
+			ToneMappingMode::Srgb => "sRGB",
+			ToneMappingMode::Aces => "ACES",
+			ToneMappingMode::KhronosNeutral => "Khronos Neutral",
+		};
+		let mut picked_operator = None;
+		property_row(frame, "Operator", ctx, |frame, vrect| {
+			frame.set_next_item_width(vrect.width());
+			frame.with_combo(
+				"##tm-mode",
+				operator_preview,
+				ctx.font,
+				ctx.font_size,
+				|frame| {
+					for (mode, label) in [
+						(ToneMappingMode::Srgb, "sRGB"),
+						(ToneMappingMode::Aces, "ACES"),
+						(ToneMappingMode::KhronosNeutral, "Khronos Neutral"),
+					] {
+						if frame.selectable(
+							label,
+							shared.view.post.tone_mapping_mode == mode,
+							SelectableFlags::NONE,
+							[0.0; 2],
+							ctx.font,
+							ctx.font_size,
+						) {
+							picked_operator = Some(mode);
+						}
+					}
+				},
+			);
+		});
+		if let Some(mode) = picked_operator {
+			let before = shared.view.post;
+			shared.view.post.tone_mapping_mode = mode;
+			shared.view.dirty = true;
+			shared.record_edit(
+				"Tone Mapping",
+				false,
+				JournalKind::Post,
+				JournalValue::Post(before),
+				JournalValue::Post(shared.view.post),
+			);
+		}
+		post_toggle(
+			frame,
+			shared,
+			"Auto Exposure",
+			|p| &mut p.exposure_auto,
+			ctx,
+		);
+		// The exposure row edits a fixed EV; writing it drops metering
+		// (`exposure_auto`), matching the viewport toolbar.
+		let before = shared.view.post;
+		if scalar_row_signed(
+			frame,
+			"Exposure",
+			"Exposure (EV)",
+			&mut shared.view.post.exposure,
+			EXPOSURE_EV_MIN,
+			EXPOSURE_EV_MAX,
+			defaults.exposure,
+			ctx,
+		) {
+			shared.view.post.exposure_auto = false;
+			record_post_change(shared, "Exposure", merging, before);
+		}
+		post_scalars(
+			frame,
+			shared,
+			merging,
+			ctx,
+			&[(
 				"Tone Strength",
 				|p| &mut p.tone_mapping_strength,
 				0.0,
 				1.0,
 				VIEWPORT_TONE_MAPPING_STRENGTH,
-			),
-			("Vignette", |p| &mut p.vignette, 0.0, 1.0, defs.vignette),
-			(
-				"Chroma",
-				|p| &mut p.chromatic_aberration,
-				0.0,
-				0.15,
-				defs.chromatic_aberration,
-			),
-			(
-				"SSAO Strength",
-				|p| &mut p.ambient_occlusion_strength,
-				0.0,
-				2.0,
-				defs.ambient_occlusion_strength,
-			),
-			(
-				"SSAO Radius",
-				|p| &mut p.ambient_occlusion_radius,
-				0.25,
-				4.0,
-				defs.ambient_occlusion_radius,
-			),
-			(
-				"SSAO Softness",
-				|p| &mut p.ambient_occlusion_softness,
-				0.0,
-				4.0,
-				defs.ambient_occlusion_softness,
-			),
-			("Bloom", |p| &mut p.bloom, 0.0, 1.5, VIEWPORT_BLOOM_STRENGTH),
-			(
-				"Bloom Threshold",
-				|p| &mut p.bloom_threshold,
-				0.1,
-				4.0,
-				defs.bloom_threshold,
-			),
-			(
-				"SR Strength",
-				|p| &mut p.ssr_strength,
-				0.0,
-				2.0,
-				VIEWPORT_SSR_STRENGTH,
-			),
-			(
-				"SR Max Roughness",
-				|p| &mut p.ssr_max_roughness,
-				0.05,
-				1.0,
-				defs.ssr_max_roughness,
-			),
-		] {
-			let before = shared.view.post;
-			if scalar_row(
-				frame,
-				label,
-				label,
-				lens(&mut shared.view.post),
-				min,
-				max,
-				default,
-				ctx,
-			) {
-				shared.view.dirty = true;
-				shared.record_edit(
-					label,
-					merging,
-					JournalKind::Post,
-					JournalValue::Post(before),
-					JournalValue::Post(shared.view.post),
-				);
-			}
-		}
-		for (label, lens) in [
-			(
-				"Post FX",
-				(|p: &mut ScenePostConfig| &mut p.enabled) as fn(&mut ScenePostConfig) -> &mut bool,
-			),
-			("Tone Mapping", |p| &mut p.tone_mapping),
-			("SSAO", |p| &mut p.ambient_occlusion),
-			("Screen Reflections", |p| &mut p.ssr),
-		] {
-			let before = shared.view.post;
-			property_row(frame, label, ctx, |frame, _| {
-				if frame.checkbox(
-					&format!("##{label}"),
-					lens(&mut shared.view.post),
-					ctx.font,
-					ctx.font_size,
-				) {
-					shared.view.dirty = true;
-					shared.record_edit(
-						label,
-						merging,
-						JournalKind::Post,
-						JournalValue::Post(before),
-						JournalValue::Post(shared.view.post),
-					);
-				}
-			});
-		}
-		if !shared.view.supported_msaa.is_empty() {
+			)],
+		);
+		let before = shared.view.post;
+		let resolved_exposure = shared.view.resolved_exposure;
+		tone_curve.draw(
+			frame,
+			&mut shared.view.post,
+			resolved_exposure,
+			ctx.font,
+			ctx.font_size,
+			ctx.scale,
+		);
+		record_post_change(shared, "Tone Curve", merging, before);
+	});
+	section_card(frame, "rdr-post", "Post Effects", true, ctx, |frame| {
+		post_toggle(frame, shared, "Enabled", |p| &mut p.enabled, ctx);
+		post_toggle(frame, shared, "Sun Flare", |p| &mut p.sun_flare, ctx);
+		post_scalars(
+			frame,
+			shared,
+			merging,
+			ctx,
+			&[
+				("Bloom", |p| &mut p.bloom, 0.0, 1.5, VIEWPORT_BLOOM_STRENGTH),
+				(
+					"Bloom Threshold",
+					|p| &mut p.bloom_threshold,
+					0.1,
+					4.0,
+					defaults.bloom_threshold,
+				),
+				("Vignette", |p| &mut p.vignette, 0.0, 1.0, defaults.vignette),
+				(
+					"Chroma",
+					|p| &mut p.chromatic_aberration,
+					0.0,
+					0.15,
+					defaults.chromatic_aberration,
+				),
+			],
+		);
+	});
+	if !shared.view.supported_msaa.is_empty() {
+		section_card(frame, "rdr-msaa", "Anti-Aliasing", true, ctx, |frame| {
 			let preview = if shared.view.post.msaa_samples > 1 {
 				format!("{}x", shared.view.post.msaa_samples)
 			} else {
@@ -2630,56 +3084,264 @@ fn draw_camera_inspector(
 					}
 				});
 			});
-			if let Some(samples) = picked {
+			if let Some(samples) = picked.filter(|&samples| samples != shared.view.post.msaa_samples) {
 				let before = shared.view.post;
 				shared.view.set_msaa_samples(samples);
-				shared.view.dirty = true;
-				shared.record_edit(
-					"MSAA",
-					false,
-					JournalKind::Post,
-					JournalValue::Post(before),
-					JournalValue::Post(shared.view.post),
-				);
+				record_post_change(shared, "MSAA", false, before);
 			}
+		});
+	}
+}
+
+type PostScalar = (
+	&'static str,
+	fn(&mut ScenePostConfig) -> &mut f32,
+	f32,
+	f32,
+	f32,
+);
+
+fn post_scalars(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	shared: &mut EditorState,
+	merging: bool,
+	ctx: &RowCtx<'_>,
+	rows: &[PostScalar],
+) {
+	for &(label, field, min, max, default) in rows {
+		let before = shared.view.post;
+		if scalar_row(
+			frame,
+			label,
+			label,
+			field(&mut shared.view.post),
+			min,
+			max,
+			default,
+			ctx,
+		) {
+			record_post_change(shared, label, merging, before);
+		}
+	}
+}
+
+fn post_toggle(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	shared: &mut EditorState,
+	label: &str,
+	field: fn(&mut ScenePostConfig) -> &mut bool,
+	ctx: &RowCtx<'_>,
+) {
+	let before = shared.view.post;
+	property_row(frame, label, ctx, |frame, _| {
+		if frame.checkbox(
+			&format!("##{label}"),
+			field(&mut shared.view.post),
+			ctx.font,
+			ctx.font_size,
+		) {
+			record_post_change(shared, label, false, before);
 		}
 	});
 }
 
-fn draw_ibl_inspector(
+fn record_post_change(
+	shared: &mut EditorState,
+	label: &str,
+	merging: bool,
+	before: ScenePostConfig,
+) {
+	if before != shared.view.post {
+		shared.view.dirty = true;
+		shared.record_edit(
+			label,
+			merging,
+			JournalKind::Post,
+			JournalValue::Post(before),
+			JournalValue::Post(shared.view.post),
+		);
+	}
+}
+
+fn draw_environment_inspector(
 	frame: &mut oa::ui::imgui::Frame<'_>,
 	shared: &mut EditorState,
-
 	ui: &mut Ui<'_>,
 	merging: bool,
 	ctx: &RowCtx<'_>,
 ) {
 	let (_, name, kind, _) = VIEWPORT_ROWS[1];
-	section_card(frame, "ibl-node", "Node", true, ctx, |frame| {
+	section_card(frame, "env-node", "Node", true, ctx, |frame| {
 		text_ro_row(frame, "Name", name, ctx);
 		text_ro_row(frame, "Type", kind, ctx);
 	});
-	section_card(frame, "ibl-light", "Light", true, ctx, |frame| {
-		let defs = StudioLighting::default();
-		for (label, lens, min, max, default) in [
-			(
-				"Key",
-				(|st: &mut StudioLighting| &mut st.key) as fn(&mut StudioLighting) -> &mut f32,
-				0.0,
-				8.0,
-				defs.key,
-			),
-			("Fill", |st| &mut st.fill, 0.0, 8.0, defs.fill),
-			("Rim", |st| &mut st.rim, 0.0, 8.0, defs.rim),
-			("Dome", |st| &mut st.dome, 0.0, 4.0, defs.dome),
-			(
-				"Ground Softness",
-				|st| &mut st.ground_shadow_softness,
-				0.0,
-				5.0,
-				defs.ground_shadow_softness,
-			),
-		] {
+	section_card(frame, "env-dome", "Environment", true, ctx, |frame| {
+		let kinds = [
+			(EnvironmentLightType::Physical, "Physical"),
+			(EnvironmentLightType::Studio, "Studio"),
+			(EnvironmentLightType::Image, "Image"),
+		];
+		let kind = shared.view.studio.env.kind;
+		let preview = match kind {
+			EnvironmentLightType::Physical => "Physical",
+			EnvironmentLightType::Studio => "Studio",
+			EnvironmentLightType::Image => "Image",
+		};
+		let mut picked: Option<EnvironmentLightType> = None;
+		property_row(frame, "Environment Type", ctx, |frame, vrect| {
+			frame.set_next_item_width(vrect.width());
+			frame.with_combo("##env-kind", preview, ctx.font, ctx.font_size, |frame| {
+				for (value, label) in kinds {
+					if frame.selectable(
+						label,
+						kind == value,
+						SelectableFlags::NONE,
+						[0.0; 2],
+						ctx.font,
+						ctx.font_size,
+					) && kind != value
+					{
+						picked = Some(value);
+					}
+				}
+			});
+		});
+		if let Some(kind) = picked {
+			let before = shared.view.studio.clone();
+			shared.view.studio.set_environment_kind(kind);
+			shared.record_studio_change("Environment Type", before, merging);
+		}
+
+		match shared.view.studio.env.kind {
+			EnvironmentLightType::Physical => {
+				let defs = StudioLighting::default().env.physical;
+				for (label, lens, min, max, default) in [
+					(
+						"Sun Elevation",
+						(|st: &mut StudioLighting| &mut st.env.physical.sun_elevation_degrees)
+							as fn(&mut StudioLighting) -> &mut f32,
+						-10.0,
+						90.0,
+						defs.sun_elevation_degrees,
+					),
+					(
+						"Sun Azimuth",
+						|st| &mut st.env.physical.sun_azimuth_degrees,
+						-180.0,
+						180.0,
+						defs.sun_azimuth_degrees,
+					),
+					(
+						"Sun Diameter",
+						|st| &mut st.env.physical.sun_angular_diameter_degrees,
+						0.1,
+						5.0,
+						defs.sun_angular_diameter_degrees,
+					),
+					(
+						"Sun Intensity",
+						|st| &mut st.env.physical.sun_intensity,
+						0.0,
+						150000.0,
+						defs.sun_intensity,
+					),
+					(
+						"Ground Albedo",
+						|st| &mut st.env.physical.ground_albedo,
+						0.0,
+						1.0,
+						defs.ground_albedo,
+					),
+				] {
+					let before = shared.view.studio.clone();
+					if scalar_row(
+						frame,
+						label,
+						label,
+						lens(&mut shared.view.studio),
+						min,
+						max,
+						default,
+						ctx,
+					) {
+						shared.record_studio_change(label, before, merging);
+					}
+				}
+			}
+			EnvironmentLightType::Studio => draw_studio_environment(frame, shared, merging, ctx),
+			EnvironmentLightType::Image => draw_environment_image(frame, shared, ui, ctx),
+		}
+
+		// Sample the active source with its own energy, yaw, and prefilter level.
+		// Physical orders Turbidity between Dome Intensity and Rotation:
+		// sun controls → dome energy → atmosphere → framing.
+		let mut defs = StudioLighting::default();
+		defs.set_environment_kind(kind);
+		#[allow(clippy::type_complexity)]
+		let env_rows: &[(&str, fn(&mut StudioLighting) -> &mut f32, f32, f32, f32)] =
+			if kind == EnvironmentLightType::Physical {
+				&[
+					(
+						"Dome Intensity",
+						|st| &mut st.env.intensity,
+						0.0,
+						4.0,
+						defs.env.intensity,
+					),
+					(
+						"Turbidity",
+						|st| &mut st.env.physical.turbidity,
+						1.7,
+						10.0,
+						defs.env.physical.turbidity,
+					),
+					(
+						"Rotation",
+						|st| &mut st.env.rotation_degrees,
+						-180.0,
+						180.0,
+						defs.env.rotation_degrees,
+					),
+					("Blur", |st| &mut st.env.blur, 0.0, 1.0, defs.env.blur),
+				]
+			} else if kind == EnvironmentLightType::Image {
+				&[
+					(
+						"Dome Luminance (cd/m^2)",
+						|st| &mut st.env.intensity,
+						0.0,
+						20000.0,
+						defs.env.intensity,
+					),
+					(
+						"Rotation",
+						|st| &mut st.env.rotation_degrees,
+						-180.0,
+						180.0,
+						defs.env.rotation_degrees,
+					),
+					("Blur", |st| &mut st.env.blur, 0.0, 1.0, defs.env.blur),
+				]
+			} else {
+				&[
+					(
+						"Dome Intensity",
+						|st| &mut st.env.intensity,
+						0.0,
+						4.0,
+						defs.env.intensity,
+					),
+					(
+						"Rotation",
+						|st| &mut st.env.rotation_degrees,
+						-180.0,
+						180.0,
+						defs.env.rotation_degrees,
+					),
+					("Blur", |st| &mut st.env.blur, 0.0, 1.0, defs.env.blur),
+				]
+			};
+		for &(label, lens, min, max, default) in env_rows {
 			let before = shared.view.studio.clone();
 			if scalar_row(
 				frame,
@@ -2691,218 +3353,330 @@ fn draw_ibl_inspector(
 				default,
 				ctx,
 			) {
-				shared.view.dirty = true;
-				shared.record_edit(
-					label,
-					merging,
-					JournalKind::Studio,
-					JournalValue::Studio(before),
-					JournalValue::Studio(shared.view.studio.clone()),
-				);
+				shared.record_studio_change(label, before, merging);
 			}
-		}
-		for (label, lens) in [
-			(
-				"Key Shadows",
-				(|st: &mut StudioLighting| &mut st.shadows) as fn(&mut StudioLighting) -> &mut bool,
-			),
-			("Ground Shadows", |st| &mut st.ground_shadows),
-			("Emissive Lights", |st| &mut st.emissive_lights),
-		] {
-			let before = shared.view.studio.clone();
-			property_row(frame, label, ctx, |frame, _| {
-				if frame.checkbox(
-					&format!("##{label}"),
-					lens(&mut shared.view.studio),
-					ctx.font,
-					ctx.font_size,
-				) {
-					shared.view.dirty = true;
-					shared.record_edit(
-						label,
-						merging,
-						JournalKind::Studio,
-						JournalValue::Studio(before),
-						JournalValue::Studio(shared.view.studio.clone()),
-					);
-				}
-			});
 		}
 
-		// Environment EXR path with horizontally clipped input_text + `[…][R]` browse/clear.
-		let mut commit_path = false;
-		let mut open_dialog = false;
-		let env_row_id = frame.id("env-path");
-		if ctx.pending_paste_id.get() == env_row_id {
-			ctx.pending_paste_id.set(0);
-			let pasted = frame.clipboard_text().trim();
-			if !pasted.is_empty() {
-				shared.environment_path = pasted.to_owned();
-				commit_path = true;
-			}
-		}
-		if let Some(path) = ui.take_file_dialog_result() {
-			shared.environment_path = path;
-			commit_path = true;
-		}
-		let env_row_rect = property_row(frame, "Environment", ctx, |frame, vrect| {
-			let btn_w = (ctx.row_h * 0.9).round();
-			let gap = ctx.gap;
-			let reset_x = vrect.max()[0] - btn_w;
-			let browse_x = reset_x - gap - btn_w;
-			let field_w = (browse_x - gap - vrect.min()[0]).max(36.0);
-			let style = frame.style().clone();
-			frame.input_text(
-				"##env-path",
-				"Path to .exr…",
-				&mut shared.environment_path,
-				field_w,
+		let kind = shared.view.studio.env.kind;
+		let before = shared.view.studio.clone();
+		property_row(frame, "Show Dome", ctx, |frame, _| {
+			if frame.checkbox(
+				"##show-dome",
+				&mut shared.view.studio.env.show_dome,
 				ctx.font,
-				&TextFieldStyle {
-					size: ctx.font_size,
-					padding: [
-						4.0 * ctx.scale,
-						((ctx.row_h - ctx.font_size) * 0.5).max(0.0),
-					],
-					background: style.colors.frame_bg,
-					text: style.colors.text,
-					hint: style.colors.text_disabled,
-					selection: style.colors.text_selected_bg,
-					auto_select_all: false,
-				},
-			);
-			if frame.is_item_deactivated_after_edit() {
-				commit_path = true;
-			}
-			let browse_rect = Rect::new(
-				[browse_x, vrect.min()[1]],
-				[browse_x + btn_w, vrect.max()[1]],
-			);
-			if small_button(frame, "##env-browse", "…", browse_rect, false, ctx) {
-				open_dialog = true;
-			}
-			let reset_rect = Rect::new([reset_x, vrect.min()[1]], vrect.max());
-			if small_button(frame, "##env-reset", "R", reset_rect, false, ctx) {
-				shared.environment_path.clear();
-				commit_path = true;
+				ctx.font_size,
+			) {
+				shared.record_studio_change("Show Dome", before, merging);
 			}
 		});
-		match property_context_menu(frame, "env-path", env_row_rect, true, true, ctx) {
-			PropCtxAction::Copy => frame.set_clipboard_text(shared.environment_path.clone()),
-			PropCtxAction::Paste => {
-				ctx.pending_paste_id.set(env_row_id);
-				frame.request_clipboard_read();
-			}
-			PropCtxAction::Reset => {
-				shared.environment_path.clear();
-				commit_path = true;
-			}
-			PropCtxAction::None => {}
-		}
-		if open_dialog {
-			ui.request_file_dialog();
-		}
-		if commit_path {
-			let path = shared.environment_path.trim();
-			let result = if path.is_empty() {
-				shared.view.studio.set_environment_file(ui.runtime(), None)
-			} else {
-				shared
-					.view
-					.studio
-					.set_environment_file(ui.runtime(), Some(Path::new(path)))
-			};
-			match result {
-				Ok(()) => {
-					shared.environment_error = None;
-					shared.view.dirty = true;
-				}
-				Err(err) => {
-					shared.environment_error = Some(err.to_string());
-				}
-			}
-		}
-		let status = if let Some(err) = &shared.environment_error {
-			err.as_str()
-		} else if shared.view.studio.has_environment() {
-			"EXR active"
-		} else {
-			"Procedural dome"
-		};
-		text_ro_row(frame, "Status", status, ctx);
-	});
-	section_card(frame, "ibl-gi", "Global Illumination", true, ctx, |frame| {
-		let defs = ScenePostConfig::default();
-		for (label, lens) in [
-			(
-				"World GI",
-				(|p: &mut ScenePostConfig| &mut p.world_gi) as fn(&mut ScenePostConfig) -> &mut bool,
-			),
-			("Screen-Space GI", |p| &mut p.indirect_lighting),
-		] {
-			let before = shared.view.post;
-			property_row(frame, label, ctx, |frame, _| {
+		if kind == EnvironmentLightType::Studio {
+			// Anchor the rig and its lobes to the camera (dynamic, like
+			// the shaded preview) or to the world (static, like the sun).
+			let before = shared.view.studio.clone();
+			property_row(frame, "Follow Camera", ctx, |frame, _| {
 				if frame.checkbox(
-					&format!("##{label}"),
-					lens(&mut shared.view.post),
+					"##follow-camera",
+					&mut shared.view.studio.env.studio.follow_camera,
 					ctx.font,
 					ctx.font_size,
 				) {
-					shared.view.dirty = true;
-					shared.record_edit(
-						label,
-						merging,
-						JournalKind::Post,
-						JournalValue::Post(before),
-						JournalValue::Post(shared.view.post),
-					);
+					shared.record_studio_change("Follow Camera", before, merging);
 				}
 			});
 		}
-		for (label, lens, min, max, default) in [
-			(
-				"World GI Strength",
-				(|p: &mut ScenePostConfig| &mut p.world_gi_strength)
-					as fn(&mut ScenePostConfig) -> &mut f32,
-				0.0,
-				2.5,
-				VIEWPORT_WORLD_GI_STRENGTH,
-			),
-			(
-				"SSGI Strength",
-				|p| &mut p.indirect_strength,
-				0.0,
-				2.0,
-				VIEWPORT_INDIRECT_STRENGTH,
-			),
-			(
-				"SSGI Radius",
-				|p| &mut p.indirect_radius,
-				0.25,
-				4.0,
-				defs.indirect_radius,
-			),
-		] {
-			let before = shared.view.post;
-			if scalar_row(
-				frame,
-				label,
-				label,
-				lens(&mut shared.view.post),
-				min,
-				max,
-				default,
-				ctx,
-			) {
-				shared.view.dirty = true;
-				shared.record_edit(
-					label,
-					merging,
-					JournalKind::Post,
-					JournalValue::Post(before),
-					JournalValue::Post(shared.view.post),
-				);
+		if kind == EnvironmentLightType::Image {
+			if let Some(error) = &shared.environment_error {
+				text_ro_row(frame, "Status", error, ctx);
+			} else if !shared.view.studio.has_environment() {
+				text_ro_row(frame, "Status", "No EXR loaded", ctx);
 			}
 		}
 	});
+	section_card(frame, "env-shadows", "Shadows", true, ctx, |frame| {
+		let before = shared.view.studio.clone();
+		property_row(frame, "Key Shadows", ctx, |frame, _| {
+			if frame.checkbox(
+				"##key-shadows",
+				&mut shared.view.studio.shadows,
+				ctx.font,
+				ctx.font_size,
+			) {
+				shared.record_studio_change("Key Shadows", before, merging);
+			}
+		});
+		if !shared.view.supported_shadow_map_resolutions.is_empty() {
+			let label = |resolution| match resolution {
+				ShadowMapResolution::K1 => "1K (1024)",
+				ShadowMapResolution::K2 => "2K (2048)",
+				ShadowMapResolution::K4 => "4K (4096)",
+			};
+			let current = shared.view.studio.shadow_map_resolution;
+			let mut picked = current;
+			property_row(frame, "Map Resolution", ctx, |frame, rect| {
+				frame.set_next_item_width(rect.width());
+				frame.with_combo(
+					"##shadow-resolution",
+					label(current),
+					ctx.font,
+					ctx.font_size,
+					|frame| {
+						for &resolution in &shared.view.supported_shadow_map_resolutions {
+							if frame.selectable(
+								label(resolution),
+								current == resolution,
+								SelectableFlags::NONE,
+								[0.0; 2],
+								ctx.font,
+								ctx.font_size,
+							) {
+								picked = resolution;
+							}
+						}
+					},
+				);
+			});
+			if current != picked {
+				let before = shared.view.studio.clone();
+				shared.view.studio.shadow_map_resolution = picked;
+				shared.record_studio_change("Shadow Map Resolution", before, false);
+			}
+		}
+		let before = shared.view.studio.clone();
+		property_row(frame, "Ground Shadows", ctx, |frame, _| {
+			if frame.checkbox(
+				"##ground-shadows",
+				&mut shared.view.studio.ground_shadows,
+				ctx.font,
+				ctx.font_size,
+			) {
+				shared.record_studio_change("Ground Shadows", before, merging);
+			}
+		});
+		let before = shared.view.studio.clone();
+		if scalar_row(
+			frame,
+			"Ground Softness",
+			"Ground Softness",
+			&mut shared.view.studio.ground_shadow_softness,
+			0.0,
+			5.0,
+			StudioLighting::default().ground_shadow_softness,
+			ctx,
+		) {
+			shared.record_studio_change("Ground Softness", before, merging);
+		}
+	});
+	section_card(frame, "env-light", "Light", true, ctx, |frame| {
+		let before = shared.view.studio.clone();
+		property_row(frame, "Emissive Lights", ctx, |frame, _| {
+			if frame.checkbox(
+				"##emissive-lights",
+				&mut shared.view.studio.emissive_lights,
+				ctx.font,
+				ctx.font_size,
+			) {
+				shared.record_studio_change("Emissive Lights", before, merging);
+			}
+		});
+	});
+}
+
+fn draw_studio_environment(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	shared: &mut EditorState,
+	merging: bool,
+	ctx: &RowCtx<'_>,
+) {
+	let mut defaults = StudioSkyLight::default();
+	for (light, color, intensity, lobe) in [
+		(
+			"Key",
+			(|sky: &mut StudioSkyLight| &mut sky.key_color) as fn(&mut StudioSkyLight) -> &mut [f32; 3],
+			(|sky: &mut StudioSkyLight| &mut sky.key) as fn(&mut StudioSkyLight) -> &mut f32,
+			(|sky: &mut StudioSkyLight| &mut sky.key_lobe_intensity)
+				as fn(&mut StudioSkyLight) -> &mut f32,
+		),
+		(
+			"Fill",
+			|sky| &mut sky.fill_color,
+			|sky| &mut sky.fill,
+			|sky| &mut sky.fill_lobe_intensity,
+		),
+		(
+			"Rim",
+			|sky| &mut sky.rim_color,
+			|sky| &mut sky.rim,
+			|sky| &mut sky.rim_lobe_intensity,
+		),
+	] {
+		studio_color_row(
+			frame,
+			shared,
+			&format!("{light} Color"),
+			color,
+			*color(&mut defaults),
+			merging,
+			ctx,
+		);
+		for (property, field, max) in [
+			("Intensity (lux)", intensity, 20000.0),
+			("Lobe (cd/m^2)", lobe, 16000.0),
+		] {
+			let label = format!("{light} {property}");
+			let before = shared.view.studio.clone();
+			if scalar_row(
+				frame,
+				&label,
+				&label,
+				field(&mut shared.view.studio.env.studio),
+				0.0,
+				max,
+				*field(&mut defaults),
+				ctx,
+			) {
+				shared.record_studio_change(&label, before, merging);
+			}
+		}
+	}
+	studio_color_row(
+		frame,
+		shared,
+		"Sky Color",
+		|sky| &mut sky.sky_color,
+		defaults.sky_color,
+		merging,
+		ctx,
+	);
+	studio_color_row(
+		frame,
+		shared,
+		"Ground Color",
+		|sky| &mut sky.ground_color,
+		defaults.ground_color,
+		merging,
+		ctx,
+	);
+}
+
+fn studio_color_row(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	shared: &mut EditorState,
+	label: &str,
+	field: fn(&mut StudioSkyLight) -> &mut [f32; 3],
+	default: [f32; 3],
+	merging: bool,
+	ctx: &RowCtx<'_>,
+) {
+	let before = shared.view.studio.clone();
+	if color_row(
+		frame,
+		label,
+		label,
+		field(&mut shared.view.studio.env.studio),
+		default,
+		ctx,
+	) {
+		shared.record_studio_change(label, before, merging);
+	}
+}
+
+fn draw_environment_image(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	shared: &mut EditorState,
+	ui: &mut Ui<'_>,
+	ctx: &RowCtx<'_>,
+) {
+	// Environment EXR path with horizontally clipped input_text + `[…][R]` browse/clear.
+	let mut commit_path = false;
+	let mut open_dialog = false;
+	let env_row_id = frame.id("env-path");
+	if ctx.pending_paste_id.get() == env_row_id {
+		ctx.pending_paste_id.set(0);
+		let pasted = frame.clipboard_text().trim();
+		if !pasted.is_empty() {
+			shared.environment_path = pasted.to_owned();
+			commit_path = true;
+		}
+	}
+	if let Some(path) = ui.take_file_dialog_result() {
+		shared.environment_path = path;
+		commit_path = true;
+	}
+	let env_row_rect = property_row(frame, "Environment", ctx, |frame, vrect| {
+		let btn_w = (ctx.row_h * 0.9).round();
+		let gap = ctx.gap;
+		let reset_x = vrect.max()[0] - btn_w;
+		let browse_x = reset_x - gap - btn_w;
+		let field_w = (browse_x - gap - vrect.min()[0]).max(36.0);
+		let style = frame.style().clone();
+		frame.input_text(
+			"##env-path",
+			"Path to .exr…",
+			&mut shared.environment_path,
+			field_w,
+			ctx.font,
+			&TextFieldStyle {
+				size: ctx.font_size,
+				padding: [
+					4.0 * ctx.scale,
+					((ctx.row_h - ctx.font_size) * 0.5).max(0.0),
+				],
+				background: style.colors.frame_bg,
+				text: style.colors.text,
+				hint: style.colors.text_disabled,
+				selection: style.colors.text_selected_bg,
+				auto_select_all: false,
+			},
+		);
+		if frame.is_item_deactivated_after_edit() {
+			commit_path = true;
+		}
+		let browse_rect = Rect::new(
+			[browse_x, vrect.min()[1]],
+			[browse_x + btn_w, vrect.max()[1]],
+		);
+		if small_button(frame, "##env-browse", "…", browse_rect, false, ctx) {
+			open_dialog = true;
+		}
+		let reset_rect = Rect::new([reset_x, vrect.min()[1]], vrect.max());
+		if small_button(frame, "##env-reset", "R", reset_rect, false, ctx) {
+			shared.environment_path.clear();
+			commit_path = true;
+		}
+	});
+	match property_context_menu(frame, "env-path", env_row_rect, true, true, ctx) {
+		PropCtxAction::Copy => frame.set_clipboard_text(shared.environment_path.clone()),
+		PropCtxAction::Paste => {
+			ctx.pending_paste_id.set(env_row_id);
+			frame.request_clipboard_read();
+		}
+		PropCtxAction::Reset => {
+			shared.environment_path.clear();
+			commit_path = true;
+		}
+		PropCtxAction::None => {}
+	}
+	if open_dialog {
+		ui.request_file_dialog();
+	}
+	if commit_path {
+		let path = shared.environment_path.trim();
+		let result = if path.is_empty() {
+			shared.view.studio.set_environment_file(ui.runtime(), None)
+		} else {
+			shared
+				.view
+				.studio
+				.set_environment_file(ui.runtime(), Some(Path::new(path)))
+		};
+		match result {
+			Ok(()) => {
+				shared.environment_error = None;
+				shared.view.dirty = true;
+			}
+			Err(err) => {
+				shared.environment_error = Some(err.to_string());
+			}
+		}
+	}
 }

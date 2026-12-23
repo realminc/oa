@@ -32,12 +32,15 @@ impl SliderFlags {
 	pub(crate) const NO_ROUND_TO_FORMAT: Self = Self(1 << 6);
 	pub const NO_INPUT: Self = Self(1 << 7);
 	pub(crate) const NO_SPEED_TWEAKS: Self = Self(1 << 9);
+	/// Prefix the readout with an explicit `+` for non-negative values
+	/// (camera-style EV compensation convention).
+	pub const SHOW_SIGN: Self = Self(1 << 10);
 
 	pub(crate) const fn contains(self, other: Self) -> bool {
 		(self.0 & other.0) == other.0
 	}
 
-	pub(crate) const fn or(self, other: Self) -> Self {
+	pub const fn or(self, other: Self) -> Self {
 		Self(self.0 | other.0)
 	}
 }
@@ -798,6 +801,11 @@ impl Frame<'_> {
 			}
 		}
 		let formatted = format_f32(*value, decimals);
+		let formatted = if flags.contains(SliderFlags::SHOW_SIGN) && !formatted.starts_with('-') {
+			format!("+{formatted}")
+		} else {
+			formatted
+		};
 		let inner = Rect::new(
 			[rect.min[0] + style.frame_padding[0], rect.min[1]],
 			[rect.max[0] - style.frame_padding[0], rect.max[1]],

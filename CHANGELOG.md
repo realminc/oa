@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.25.0
+
+- Advance the GPU raster pipeline: compute culling, two-phase Hi-Z
+  occlusion, indirect draw, GPU skeletal skinning, and O(1) transform
+  preparation.
+- Add bindless surface materials, GPU split-sum IBL, and histogram-based
+  auto-exposure with scene-content reset tracking.
+- Add a compute post chain (bloom, SSAO/SSGI, Hi-Z SSR, DoF, sun-flare
+  occlusion) and a merged ground-grid pass.
+- Add GPU World-GI probe baking on a cached BVH, an R32 node-ID pick
+  buffer, and instanced 3D skeleton overlays.
+- Add direct KTX2/BC7/BC5 upload, budgeted progressive mip streaming,
+  halved texture VRAM, in-process EXR/HDR decode, copy-on-write undo
+  snapshots, and incremental USD edits.
+- Add an image-subresource render graph with VMA attachment aliasing and
+  exact timeline waits.
+- Add zero-hitch OA DNA background uber-to-JIT graphics specialization
+  for `scene_post`, gated by `OA_JIT_GRAPHICS`.
+- Add halo-tiled fused SSAO/SSGI + bilateral blur compute with
+  closed-loop per-GPU route autotuning.
+- Add a viewport Backface Culling shading override and an editable Two
+  Sided material flag on `SurfaceMaterial`, mirrored through
+  `oa:doubleSided` USD export.
+- Reorganize the shader tree under `src/slang/graphics/` with `common`,
+  `material`, and `scene` subtrees.
+
+
 ## 0.24.0
 
 - Add the OA Editor: a native ImGui workspace with docked Viewport,

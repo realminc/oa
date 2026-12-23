@@ -997,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "oa-python"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "oarust",
  "pyo3",
@@ -1005,13 +1005,14 @@ dependencies = [
 
 [[package]]
 name = "oarust"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "ab_glyph_rasterizer",
  "anyhow",
  "bitflags",
  "chrono",
  "cpal",
+ "flate2",
  "getrandom",
  "image",
  "libc",
@@ -1019,6 +1020,7 @@ dependencies = [
  "memmap2",
  "ml-dsa",
  "pipewire",
+ "roxmltree",
  "rtrb",
  "rustybuzz",
  "sdl3",
@@ -1345,6 +1347,15 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "rpkg-config"

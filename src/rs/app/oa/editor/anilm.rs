@@ -25,9 +25,9 @@ use crate::anilm::{
 };
 
 const DEFAULT_MODEL_CANDIDATES: &[&str] = &[
-	"var/model/prod/anilm/Anilm.oam",
-	"var/model/dev/anilm/demo_4m/Anilm.oam",
-	"var/model/dev/anilm/medium_9m/Anilm.oam",
+	"var/model/prod/anilm/anilm_4m.oam",
+	"var/model/dev/anilm/cmp_anilm_4m/cmp_anilm_4m.oam",
+	"var/model/dev/anilm/medium_8m/medium_8m.oam",
 	"var/model/dev/anilm/Anilm.oam",
 ];
 
@@ -62,7 +62,7 @@ struct ResolvedAssets {
 impl ResolvedAssets {
 	fn discover() -> Result<Self, String> {
 		let model_path = resolve_model_path().ok_or_else(|| {
-			"No AniLM bundle found (set OA_ANILM_MODEL or train var/model/dev/anilm/demo_4m/Anilm.oam)"
+			"No AniLM bundle found (set OA_ANILM_MODEL or train var/model/dev/anilm/cmp_anilm_4m/cmp_anilm_4m.oam)"
 				.to_owned()
 		})?;
 		let stats_dir = resolve_stats_dir(&model_path).ok_or_else(|| {

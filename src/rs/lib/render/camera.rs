@@ -122,6 +122,13 @@ impl Default for Camera {
 }
 
 impl Camera {
+	/// Perspective camera at `(0, 0, 5)`, looking toward the origin.
+	#[inline]
+	#[must_use]
+	pub fn new() -> Self {
+		Self::default()
+	}
+
 	/// Create a perspective camera.
 	///
 	/// `fov_y` is in degrees. `near` and `far` must be finite, positive, and
@@ -134,7 +141,7 @@ impl Camera {
 		near: f32,
 		far: f32,
 	) -> Self {
-		let mut transform = Transform::default();
+		let mut transform = Transform::new();
 		transform.set_position(position);
 		transform.look_at(
 			target,
@@ -174,7 +181,7 @@ impl Camera {
 			y: 0.0,
 			z: 0.0,
 		};
-		let mut transform = Transform::default();
+		let mut transform = Transform::new();
 		transform.set_position(position);
 		transform.look_at(
 			target,

@@ -121,6 +121,7 @@ fn queue_families_resolve_roles_to_enabled_queues() {
 	let families = QueueFamilies {
 		compute: 0,
 		transfer: None,
+		graphics: None,
 		video_decode: Some(1),
 		video_encode: Some(1),
 	};
@@ -135,6 +136,7 @@ fn queue_families_resolve_roles_to_enabled_queues() {
 	let dedicated = QueueFamilies {
 		compute: 0,
 		transfer: Some(2),
+		graphics: None,
 		video_decode: None,
 		video_encode: None,
 	};
@@ -150,6 +152,7 @@ fn compute_copy_compute_resolves_to_one_run_on_the_compute_family() {
 	let families = QueueFamilies {
 		compute: 3,
 		transfer: None,
+		graphics: None,
 		video_decode: None,
 		video_encode: None,
 	};
@@ -192,6 +195,7 @@ fn a_run_resolving_to_an_unenabled_family_fails_at_recording() -> Result<()> {
 	let families = QueueFamilies {
 		compute: device.physical().compute_queue_family,
 		transfer: Some(u32::MAX),
+		graphics: None,
 		video_decode: None,
 		video_encode: None,
 	};

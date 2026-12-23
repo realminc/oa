@@ -28,7 +28,7 @@ pub(crate) use frame::{
 pub(crate) use input::{InputChange, InputQueue};
 pub use pointer::MouseButton;
 pub(crate) use pointer::MouseCapture;
-pub use style::{Style, hex_rgba, mul_alpha};
+pub use style::{Style, hex_rgba, mul_alpha, mul_rgb};
 #[allow(unused_imports)]
 pub(crate) use style::{StyleColors, col_from_f32, col_u32, hsv_to_rgb, rgb_to_hsv};
 

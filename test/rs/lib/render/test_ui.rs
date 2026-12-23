@@ -3704,6 +3704,48 @@ test_vk!(
 		assert_eq!(right_events.get(), 9);
 		assert_eq!(left_events.get(), 2);
 
+		// A dock menu opening during a drag must not swallow the release
+		// or pass it through to the destination pane.
+		workspace.set_detachable(true);
+		workspace.route_event(&pointer(InputEventKind::MouseDown, 300.0, 1))?;
+		for kind in [
+			InputEventKind::MouseMove,
+			InputEventKind::MouseDown,
+			InputEventKind::MouseUp,
+		] {
+			workspace.route_event(&InputEvent {
+				kind,
+				mouse_x: 20.0,
+				mouse_y: 14.0,
+				button: 3,
+				..Default::default()
+			})?;
+			ui.begin_frame(0.0);
+			workspace.render(&mut ui, PixelRect::new(0, 0, 400, 300))?;
+			ui.end_frame();
+		}
+		assert!(workspace.has_open_popup());
+		let right_before_release = right_events.get();
+		workspace.route_event(&pointer(InputEventKind::MouseUp, 50.0, 1))?;
+		assert_eq!(right_events.get(), right_before_release + 1);
+		assert_eq!(left_events.get(), 2);
+		workspace.route_event(&InputEvent {
+			kind: InputEventKind::KeyDown,
+			key: oa::input::Key::Escape,
+			..Default::default()
+		})?;
+		ui.begin_frame(0.0);
+		workspace.render(&mut ui, PixelRect::new(0, 0, 400, 300))?;
+		ui.end_frame();
+		assert!(!workspace.has_open_popup());
+		assert!(workspace.route_popup_keyboard(&InputEvent {
+			kind: InputEventKind::KeyUp,
+			key: oa::input::Key::Escape,
+			..Default::default()
+		}));
+		workspace.route_event(&pointer(InputEventKind::MouseMove, 50.0, 0))?;
+		assert_eq!(left_events.get(), 3);
+
 		ui.close()?;
 		Ok(())
 	}

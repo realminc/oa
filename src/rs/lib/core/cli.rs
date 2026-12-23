@@ -104,6 +104,18 @@ impl ParseCliValue for String {
 	}
 }
 
+impl<T: ParseCliValue + Default> ParseCliValue for Option<T> {
+	fn parse_cli(text: &str, out: &mut Self) -> bool {
+		let mut value = T::default();
+		if T::parse_cli(text, &mut value) {
+			*out = Some(value);
+			true
+		} else {
+			false
+		}
+	}
+}
+
 // ─── Opt ─────────────────────────────────────────────────────────────────────
 
 struct Alias {

@@ -4,10 +4,7 @@
 //! (`#usda 1.0`) layers directly into OA's validated [`GlbAsset`] / [`Scene`]
 //! representation without external C++ OpenUSD library dependencies.
 
-mod model;
-mod usda;
-mod usdc;
-mod usdz;
+mod subdivision;
 
 use std::{
 	collections::HashMap,
@@ -19,18 +16,20 @@ use std::{
 use image_codec::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
 use crate::{
-	Error, Result, Transform,
-	anim::{
-		AnimationClip, AnimationClipData, DenseSkeletalClip, Skeleton, SkinBinding, SkinInfluence,
+	Color, Error, Result, Transform,
+	core::{
+		AnimInterpolation, AnimationClip, AnimationClipData, DenseSkeletalClip, Skeleton, SkinBinding,
+		SkinInfluence, TrackSamples, TransformTrack,
 	},
 	runtime::MaterialMipFilter,
 	vlm::{INVERSE_TOLERANCE, Mat4, Quat, Vec2, Vec3, Vec4},
 };
 
 use super::{
-	AlphaMode, GlbAsset, Material, MaterialId, MeshData, MeshVertex, Scene, SceneAnimation,
-	SceneMaterial, SceneMesh, SceneMeshId, SceneNode, SceneNodeId, SceneSkeleton, SkinnedMeshBind,
-	SurfaceMaterial, TextureHandle, compute_bounds,
+	AlphaMode, FlatColorMaterial, GlbAsset, Material, MaterialId, MeshData, MeshVertex, Scene,
+	SceneAnimation, SceneCamera, SceneLight, SceneMaterial, SceneMesh, SceneMeshId, SceneNode,
+	SceneNodeId, SceneProjection, SceneSkeleton, SkinnedMeshBind, SurfaceMaterial, TextureHandle,
+	UnlitMaterial, compute_bounds,
 	glb::{
 		DecodedImage, GlbInspection, GlbMaterial, GlbMeshShading, ImageUsage, OA_MAX_IMAGE_BYTES,
 		OA_MAX_IMAGE_EDGE, OA_MAX_MATERIAL_IMAGE_BYTES, OA_MAX_SOURCE_IMAGE_EDGE, linear_to_srgb_u8,
@@ -39,16 +38,26 @@ use super::{
 	validate_scene,
 };
 
-use model::{UsdLayer, UsdValue};
-use usda::parse_usda;
-use usdc::parse_usdc;
-use usdz::{UsdzPackage, normalize_entry_path};
+use crate::usd::{
+	UsdLayer, UsdValue, UsdzPackage, compose::rebase_disk_layer_assets, compose_layer,
+	normalize_entry_path, parse_usda, parse_usdc,
+};
 
-const OA_USD_MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
-const OA_USD_MAX_NODES: usize = 4096;
-const OA_USD_MAX_PRIMITIVES: usize = 4096;
-const OA_USD_MAX_VERTICES: usize = 2_500_000;
-const OA_USD_MAX_INDICES: usize = 12_000_000;
+use subdivision::Subdivision;
+
+const OA_USD_MAX_FILE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+const OA_USD_MAX_NODES: usize = 65_536;
+const OA_USD_MAX_PRIMITIVES: usize = 65_536;
+const OA_USD_MAX_VERTICES: usize = 16_000_000;
+const OA_USD_MAX_INDICES: usize = 64_000_000;
+const OA_USD_MAX_SUBDIV_CORNERS_PER_MESH: usize = 400_000;
+const OA_USD_MAX_SUBDIV_PREVIEW_VERTICES: usize = 4_000_000;
+
+#[derive(Clone, Copy)]
+enum Evaluation {
+	Cage,
+	Preview,
+}
 
 /// Load a static USD scene (`.usdz`, `.usdc`, `.usda`, or `.usd`) from disk.
 ///
@@ -61,17 +70,105 @@ const OA_USD_MAX_INDICES: usize = 12_000_000;
 ///
 /// Returns an I/O, format, validation, or budget error.
 pub fn load_usd(path: impl AsRef<Path>) -> Result<GlbAsset> {
-	let path = path.as_ref();
+	load_disk_usd(path.as_ref(), Evaluation::Cage, None)
+}
+
+/// Load a disk-backed USD preview, including valid empty stages and one
+/// bounded Catmull-Clark step for supported subdivision meshes.
+///
+/// # Errors
+/// Returns the same decoding and evaluation errors as [`load_usd`].
+#[doc(hidden)]
+pub fn load_usd_preview(path: &Path) -> Result<GlbAsset> {
+	load_disk_usd(path, Evaluation::Preview, None)
+}
+
+/// Stage-open preview: like [`load_usd_preview`] but keeps the synthesized
+/// stage container node (`Scene::stage_root`) that level-stage path
+/// resolution maps against.
+///
+/// # Errors
+/// Returns an error for the same conditions as [`load_usd_preview`].
+#[doc(hidden)]
+pub fn load_usd_preview_stage(path: &Path) -> Result<GlbAsset> {
+	load_disk_usd(
+		path,
+		Evaluation::Preview,
+		path.file_stem().and_then(|stem| stem.to_str()),
+	)
+}
+
+fn load_disk_usd(path: &Path, mode: Evaluation, stage_label: Option<&str>) -> Result<GlbAsset> {
 	let bytes = read_bounded(path)?;
 	if bytes.starts_with(b"PK\x03\x04") {
-		return decode_usdz(&bytes);
+		return decode_usdz_inner(&bytes, mode, stage_label);
 	}
 	let layer = parse_layer_auto(&bytes)?;
-	let base = path.parent().unwrap_or_else(|| Path::new("."));
-	let root = base
+	evaluate_disk_layer(&layer, path, mode, stage_label)
+}
+
+/// Compose and evaluate an in-memory USD root authored at `path`.
+/// This uses the same mesh preview policy as [`load_usd_preview`].
+///
+/// # Errors
+/// Returns an error if the directory, composition, asset decoding, or scene
+/// evaluation fails. External assets use the same path policy as [`load_usd`].
+#[doc(hidden)]
+pub fn evaluate_usd_layer(layer: &UsdLayer, path: &Path) -> Result<GlbAsset> {
+	evaluate_disk_layer(
+		layer,
+		path,
+		Evaluation::Preview,
+		path.file_stem().and_then(|stem| stem.to_str()),
+	)
+}
+
+fn evaluate_disk_layer(
+	layer: &UsdLayer,
+	path: &Path,
+	mode: Evaluation,
+	stage_label: Option<&str>,
+) -> Result<GlbAsset> {
+	let filename = path
+		.file_name()
+		.ok_or_else(|| invalid("missing USD root filename"))?;
+	let root = path
+		.parent()
+		.filter(|base| !base.as_os_str().is_empty())
+		.unwrap_or_else(|| Path::new("."))
 		.canonicalize()
 		.map_err(|error| Error::io("USD directory resolve", error))?;
-	evaluate_layer(&layer, |asset_path| resolve_disk_asset(&root, asset_path))
+	let root_path = path.canonicalize().unwrap_or_else(|_| root.join(filename));
+	let composed = compose_layer(layer, &mut |asset_path| {
+		resolve_disk_asset_path(&root, asset_path)?
+			.map(|resolved| {
+				if resolved == root_path {
+					return Err(invalid("USD composition arc returns to the root layer"));
+				}
+				let layer = parse_layer_auto(&read_bounded(&resolved)?)?;
+				Ok(rebase_disk_layer_assets(layer, asset_path))
+			})
+			.transpose()
+	})?;
+	let mut asset = evaluate_layer(&composed, mode, stage_label, |asset_path| {
+		resolve_disk_asset(&root, asset_path)
+	})?;
+	// Dome light textures are consumed through a filesystem path by the
+	// viewer environment loader — resolve them under the layer directory
+	// with the same plain-relative-path policy as `resolve_disk_asset`.
+	resolve_dome_textures(asset.scene_mut(), |texture| {
+		let rel = PathBuf::from(normalize_entry_path(texture));
+		if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+			return None;
+		}
+		root.join(rel).canonicalize().ok().and_then(|canonical| {
+			canonical
+				.starts_with(&root)
+				.then(|| canonical.to_str().map(str::to_owned))
+				.flatten()
+		})
+	});
+	Ok(asset)
 }
 
 /// Decode a self-contained `.usdz` package from bytes.
@@ -81,14 +178,35 @@ pub fn load_usd(path: impl AsRef<Path>) -> Result<GlbAsset> {
 /// Rejects malformed ZIP/USDZ packages, unsupported compression, invalid USD
 /// layers, or assets exceeding OA geometry/image budgets.
 pub fn decode_usdz(bytes: &[u8]) -> Result<GlbAsset> {
+	decode_usdz_inner(bytes, Evaluation::Cage, None)
+}
+
+fn decode_usdz_inner(
+	bytes: &[u8],
+	mode: Evaluation,
+	stage_label: Option<&str>,
+) -> Result<GlbAsset> {
 	if bytes.len() > OA_USD_MAX_FILE_BYTES {
 		return Err(exhausted("USDZ file exceeds size budget"));
 	}
 	let pkg = UsdzPackage::parse(bytes)?;
 	let layer = parse_layer_auto(pkg.root_bytes())?;
-	evaluate_layer(&layer, |asset_path| {
+	let composed = compose_layer(&layer, &mut |asset_path| {
+		pkg
+			.get(asset_path)
+			.map_or(Ok(None), |bytes| parse_layer_auto(bytes).map(Some))
+	})?;
+	let mut asset = evaluate_layer(&composed, mode, stage_label, |asset_path| {
 		Ok(pkg.get(asset_path).map(|b| b.to_vec()))
-	})
+	})?;
+	// Package-embedded dome textures extract to a stable cache path for the
+	// viewer environment loader.
+	resolve_dome_textures(asset.scene_mut(), |texture| {
+		pkg
+			.get(texture)
+			.and_then(|bytes| extract_dome_texture(texture, bytes))
+	});
+	Ok(asset)
 }
 
 /// Decode a standalone binary `.usdc` (`PXR-USDC`) layer from bytes (no external textures).
@@ -101,7 +219,9 @@ pub fn decode_usdc(bytes: &[u8]) -> Result<GlbAsset> {
 		return Err(exhausted("USDC file exceeds size budget"));
 	}
 	let layer = parse_usdc(bytes)?;
-	evaluate_layer(&layer, |_| Ok(None))
+	// Local arcs (internal references, variant selection) still compose.
+	let composed = compose_layer(&layer, &mut |_| Ok(None))?;
+	evaluate_layer(&composed, Evaluation::Cage, None, |_| Ok(None))
 }
 
 /// Decode a standalone ASCII `.usda` (`#usda 1.0`) layer from bytes (no external textures).
@@ -114,7 +234,9 @@ pub fn decode_usda(bytes: &[u8]) -> Result<GlbAsset> {
 		return Err(exhausted("USDA file exceeds size budget"));
 	}
 	let layer = parse_usda(bytes)?;
-	evaluate_layer(&layer, |_| Ok(None))
+	// Local arcs (internal references, variant selection) still compose.
+	let composed = compose_layer(&layer, &mut |_| Ok(None))?;
+	evaluate_layer(&composed, Evaluation::Cage, None, |_| Ok(None))
 }
 
 fn parse_layer_auto(bytes: &[u8]) -> Result<UsdLayer> {
@@ -139,6 +261,30 @@ struct TexRef {
 	uv_rotation: f32,
 }
 
+impl TexRef {
+	fn scalar(&self) -> ScalarSample {
+		let index = self.channel.index();
+		ScalarSample {
+			channel: self.channel,
+			scale: self.scale[index],
+			bias: self.bias[index],
+		}
+	}
+}
+
+#[derive(Clone, Copy)]
+struct ScalarSample {
+	channel: Channel,
+	scale: f32,
+	bias: f32,
+}
+
+impl ScalarSample {
+	fn sample(self, rgba: &[u8], offset: usize) -> f32 {
+		self.channel.sample_linear_u8(rgba, offset) * self.scale + self.bias
+	}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
 	Rgb,
@@ -159,14 +305,17 @@ impl Channel {
 		}
 	}
 
+	fn index(self) -> usize {
+		match self {
+			Self::R | Self::Rgb => 0,
+			Self::G => 1,
+			Self::B => 2,
+			Self::A => 3,
+		}
+	}
+
 	fn sample_linear_u8(self, rgba: &[u8], off: usize) -> f32 {
-		let byte = match self {
-			Self::R | Self::Rgb => rgba[off],
-			Self::G => rgba[off + 1],
-			Self::B => rgba[off + 2],
-			Self::A => rgba[off + 3],
-		};
-		f32::from(byte) / 255.0
+		f32::from(rgba[off + self.index()]) / 255.0
 	}
 }
 
@@ -193,16 +342,16 @@ enum SynthJob {
 	/// Pack metallic and/or roughness scalar textures into linear ORM (R=255, G=roughness, B=metalness).
 	Orm {
 		dst_index: usize,
-		rough_img: Option<(usize, Channel, f32, f32)>,
+		rough_img: Option<(usize, ScalarSample)>,
 		rough_factor: f32,
-		metal_img: Option<(usize, Channel, f32, f32)>,
+		metal_img: Option<(usize, ScalarSample)>,
 		metal_factor: f32,
 	},
-	/// Swizzle a non-R occlusion channel into R.
-	OcclusionSwizzle {
+	/// Remap a USD scalar occlusion output into the renderer’s red channel.
+	Occlusion {
 		dst_index: usize,
 		src_img: usize,
-		channel: Channel,
+		sample: ScalarSample,
 	},
 	/// Convert Specular-Glossiness (`useSpecularWorkflow = 1`) into sRGB base color + linear ORM.
 	SpecGloss {
@@ -280,19 +429,25 @@ impl UsdImagePool {
 			while extent.into_iter().any(|edge| edge > OA_MAX_IMAGE_EDGE) {
 				extent = [extent[0].div_ceil(2).max(1), extent[1].div_ceil(2).max(1)];
 			}
-			sources.push(Some((decoder, usage, extent)));
+			sources.push(Some((
+				bytes.as_slice(),
+				format,
+				usage,
+				[width, height],
+				extent,
+			)));
 		}
 		let cost = |usage: ImageUsage, [w, h]: [u32; 2]| usage.resident_bytes(w, h);
 		let mut remaining: usize = sources
 			.iter()
 			.flatten()
-			.map(|(_, usage, extent)| cost(*usage, *extent))
+			.map(|(_, _, usage, _, extent)| cost(*usage, *extent))
 			.sum();
 		while remaining > OA_MAX_MATERIAL_IMAGE_BYTES {
-			let (_, usage, extent) = sources
+			let (_, _, usage, _, extent) = sources
 				.iter_mut()
 				.flatten()
-				.max_by_key(|(_, usage, extent)| cost(*usage, *extent))
+				.max_by_key(|(_, _, usage, _, extent)| cost(*usage, *extent))
 				.ok_or_else(|| exhausted("USD decoded image budget exceeded"))?;
 			let smaller = [(extent[0] / 2).max(1), (extent[1] / 2).max(1)];
 			if smaller == *extent {
@@ -301,29 +456,87 @@ impl UsdImagePool {
 			remaining -= cost(*usage, *extent) - cost(*usage, smaller);
 			*extent = smaller;
 		}
-		let mut images: Vec<Option<DecodedImage>> = sources
-			.into_iter()
-			.map(|source| {
-				source
-					.map(|(decoder, usage, [width, height])| {
-						let reduce = decoder.dimensions() != (width, height);
-						let image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
-						let image = if reduce {
-							inspection.reduced_images += 1;
-							image.resize_exact(width, height, image_codec::imageops::FilterType::Triangle)
-						} else {
-							image
-						};
-						Ok(DecodedImage {
-							usage,
-							rgba: image.into_rgba8().into_raw(),
-							width,
-							height,
-						})
-					})
-					.transpose()
-			})
-			.collect::<Result<Vec<_>>>()?;
+		type DecodeTask<'a> = (
+			&'a [u8],
+			image_codec::ImageFormat,
+			ImageUsage,
+			[u32; 2],
+			[u32; 2],
+		);
+		type DecodeSlot = std::sync::Mutex<Option<Result<(Option<DecodedImage>, usize)>>>;
+		let decode_one = |source: Option<DecodeTask<'_>>| -> Result<(Option<DecodedImage>, usize)> {
+			let Some((bytes, format, usage, src_dims, [width, height])) = source else {
+				return Ok((None, 0));
+			};
+			let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+			let mut limits = Limits::default();
+			limits.max_image_width = Some(OA_MAX_SOURCE_IMAGE_EDGE);
+			limits.max_image_height = Some(OA_MAX_SOURCE_IMAGE_EDGE);
+			limits.max_alloc = Some(OA_MAX_IMAGE_BYTES as u64);
+			reader.limits(limits);
+			let decoder = reader.into_decoder().map_err(image_error)?;
+			let reduce = src_dims != [width, height];
+			let image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
+			let image = if reduce {
+				image.resize_exact(width, height, image_codec::imageops::FilterType::Triangle)
+			} else {
+				image
+			};
+			Ok((
+				Some(DecodedImage {
+					usage,
+					rgba: image.into_rgba8().into_raw(),
+					width,
+					height,
+				}),
+				usize::from(reduce),
+			))
+		};
+		let active_count = sources.iter().filter(|s| s.is_some()).count();
+		let worker_count = std::thread::available_parallelism()
+			.map_or(1, usize::from)
+			.min(8)
+			.min(active_count);
+		let mut images: Vec<Option<DecodedImage>> = if worker_count <= 1 {
+			let mut decoded = Vec::with_capacity(sources.len());
+			for source in sources {
+				let (img, reduced) = decode_one(source)?;
+				inspection.reduced_images += reduced;
+				decoded.push(img);
+			}
+			decoded
+		} else {
+			let next_idx = std::sync::atomic::AtomicUsize::new(0);
+			let results: Vec<DecodeSlot> = (0..sources.len())
+				.map(|_| std::sync::Mutex::new(None))
+				.collect();
+			std::thread::scope(|scope| {
+				for _ in 0..worker_count {
+					scope.spawn(|| {
+						loop {
+							let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+							if i >= sources.len() {
+								break;
+							}
+							let res = decode_one(sources[i]);
+							if let Ok(mut slot) = results[i].lock() {
+								*slot = Some(res);
+							}
+						}
+					});
+				}
+			});
+			let mut decoded = Vec::with_capacity(sources.len());
+			for slot in results {
+				let res = slot
+					.into_inner()
+					.map_err(|_| Error::internal("USD parallel image decode slot poisoned"))?
+					.ok_or_else(|| Error::internal("USD parallel image decode slot missing"))??;
+				inspection.reduced_images += res.1;
+				decoded.push(res.0);
+			}
+			decoded
+		};
 
 		if !self.synth_jobs.is_empty() {
 			images.resize_with(self.next_image_index, || None);
@@ -353,18 +566,18 @@ impl UsdImagePool {
 						metal_factor,
 					} => {
 						let rough =
-							rough_img.and_then(|(i, ch, s, b)| images[i].as_ref().map(|img| (img, ch, s, b)));
+							rough_img.and_then(|(i, sample)| images[i].as_ref().map(|img| (img, sample)));
 						let metal =
-							metal_img.and_then(|(i, ch, s, b)| images[i].as_ref().map(|img| (img, ch, s, b)));
+							metal_img.and_then(|(i, sample)| images[i].as_ref().map(|img| (img, sample)));
 						images[*dst_index] = Some(synth_orm(rough, *rough_factor, metal, *metal_factor));
 					}
-					SynthJob::OcclusionSwizzle {
+					SynthJob::Occlusion {
 						dst_index,
 						src_img,
-						channel,
+						sample,
 					} => {
 						if let Some(src) = images[*src_img].as_ref() {
-							images[*dst_index] = Some(synth_occlusion_swizzle(src, *channel));
+							images[*dst_index] = Some(synth_occlusion(src, *sample));
 						}
 					}
 					SynthJob::SpecGloss {
@@ -415,6 +628,70 @@ struct ParsedMaterial {
 	uv_names: Vec<String>,
 }
 
+/// `oa:` extension attributes on a Material prim — the authoritative,
+/// lossless record written by OA's exporter. When present these fields
+/// override the `UsdPreviewSurface` translation.
+#[derive(Default)]
+struct OaMaterialAttrs {
+	kind: Option<String>,
+	name: Option<String>,
+	tint: Option<[f32; 4]>,
+	color: Option<[f32; 4]>,
+	alpha_mode: Option<i32>,
+	unlit: Option<bool>,
+	uv_scale: Option<[f32; 2]>,
+	uv_offset: Option<[f32; 2]>,
+	uv_rotation: Option<f32>,
+	// SurfaceMaterial scalars/vectors (Option = attribute authored).
+	base_color: Option<[f32; 3]>,
+	metalness: Option<f32>,
+	roughness: Option<f32>,
+	diffuse_roughness: Option<f32>,
+	normal_scale: Option<f32>,
+	specular_ior: Option<f32>,
+	specular_anisotropy: Option<f32>,
+	specular_anisotropy_rotation: Option<f32>,
+	specular_tint: Option<[f32; 3]>,
+	transmission_weight: Option<f32>,
+	transmission_thickness: Option<f32>,
+	transmission_depth: Option<f32>,
+	transmission_color: Option<[f32; 3]>,
+	emission_color: Option<[f32; 3]>,
+	emission_scale: Option<f32>,
+	coat_weight: Option<f32>,
+	coat_roughness: Option<f32>,
+	coat_ior: Option<f32>,
+	coat_color: Option<[f32; 3]>,
+	sheen_weight: Option<f32>,
+	sheen_roughness: Option<f32>,
+	sheen_color: Option<[f32; 3]>,
+	subsurface_weight: Option<f32>,
+	subsurface_color: Option<[f32; 3]>,
+	subsurface_radius: Option<[f32; 3]>,
+	opacity: Option<f32>,
+	alpha_cutoff: Option<f32>,
+	// GlbMaterial extras.
+	flip_normal_y: Option<bool>,
+	double_sided: Option<bool>,
+	occlusion_strength: Option<f32>,
+	authored_volume: Option<bool>,
+	coat_normal_scale: Option<f32>,
+	uv1_mask: Option<i32>,
+	mip_filters: Option<Vec<i32>>,
+	/// `oa:map*` texture file paths in GlbMaterial order:
+	/// orm, normal, occlusion, emissive, transmission, coat,
+	/// coat_roughness, coat_normal, thickness.
+	maps: [Option<String>; 9],
+	/// `SurfaceMaterial.opacity_texture` file path (`oa:mapOpacity`).
+	map_opacity: Option<String>,
+}
+
+impl OaMaterialAttrs {
+	fn map_paths(&self) -> impl Iterator<Item = &String> {
+		self.maps.iter().flatten().chain(self.map_opacity.iter())
+	}
+}
+
 struct MaterialBuildInput {
 	mat_path: String,
 	name: String,
@@ -441,10 +718,13 @@ struct MaterialBuildInput {
 	ior: f32,
 	clearcoat: f32,
 	clearcoat_roughness: f32,
+	oa: OaMaterialAttrs,
 }
 
 fn evaluate_layer(
 	layer: &UsdLayer,
+	mode: Evaluation,
+	stage_label: Option<&str>,
 	mut resolve_asset: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
 ) -> Result<GlbAsset> {
 	// 1. Stage-level upAxis and metersPerUnit.
@@ -491,6 +771,9 @@ fn evaluate_layer(
 		{
 			let _ = pool.register_raw(&tex.asset_path, &mut resolve_asset)?;
 		}
+		for path in input.oa.map_paths() {
+			let _ = pool.register_raw(path, &mut resolve_asset)?;
+		}
 		mat_inputs.push(input);
 	}
 	pool.finalize_raw_count();
@@ -502,27 +785,30 @@ fn evaluate_layer(
 	let mut mat_index_by_path: HashMap<String, usize> = HashMap::with_capacity(mat_inputs.len());
 	let mut inspection = GlbInspection::default();
 
-	for (index, input) in mat_inputs.into_iter().enumerate() {
+	for (index, mut input) in mat_inputs.into_iter().enumerate() {
 		let mat_path = input.mat_path.clone();
-		let parsed = build_oa_material(input, &mut pool, &mut inspection);
+		let oa = std::mem::take(&mut input.oa);
+		let mut parsed = build_oa_material(input, &mut pool, &mut inspection);
+		let data = apply_oa_material(&oa, &mut parsed, &pool);
 		let id = MaterialId(index as u64 + 1);
 		scene.materials.push(SceneMaterial {
 			id,
 			name: parsed.name,
-			data: Material::Surface(parsed.surface),
+			data,
 		});
 		glb_materials.push(parsed.glb);
 		mat_uv_names.push(parsed.uv_names);
 		mat_index_by_path.insert(mat_path, index);
 	}
 
-	// 4. Determine root prims (defaultPrim if valid, otherwise all pseudo-root primChildren).
+	// 4. A stage preview shows all roots. defaultPrim selects a reference
+	// target, not visibility; keep the single-model import policy for Cage.
 	let default_prim = pseudo
 		.and_then(|r| r.field("defaultPrim"))
 		.and_then(UsdValue::as_str)
 		.map(|name| format!("/{name}"));
-	let root_prims: Vec<String> = match default_prim {
-		Some(path) if layer.spec(&path).is_some() => vec![path],
+	let root_prims: Vec<String> = match (mode, default_prim) {
+		(Evaluation::Cage, Some(path)) if layer.spec(&path).is_some() => vec![path],
 		_ => layer
 			.prim_children("/")
 			.iter()
@@ -549,26 +835,31 @@ fn evaluate_layer(
 	};
 	let needs_stage_root =
 		up_axis.eq_ignore_ascii_case("Z") || (meters_per_unit - 1.0).abs() > 1.0e-6;
-	let stage_root_id = if needs_stage_root {
+	// Stage opens keep a synthesized container node so the level can be
+	// addressed as one object in the outliner; plain open/import bakes the
+	// correction into the authored roots instead of inventing a prim.
+	let stage_correction = Transform::new_trs_shear(
+		Vec3::default(),
+		stage_rot,
+		Vec3 {
+			x: meters_per_unit,
+			y: meters_per_unit,
+			z: meters_per_unit,
+		},
+		Vec3::default(),
+	);
+	let stage_root_id = if let Some(stage_label) = stage_label {
 		let id = SceneNodeId(1);
 		scene.nodes.push(SceneNode {
 			id,
-			name: "StageRoot".to_owned(),
+			name: stage_label.to_owned(),
 			parent: SceneNodeId(0),
 			mesh: SceneMeshId(0),
 			material: None,
-			local_transform: Transform::new(
-				Vec3::default(),
-				stage_rot,
-				Vec3 {
-					x: meters_per_unit,
-					y: meters_per_unit,
-					z: meters_per_unit,
-				},
-				Vec3::default(),
-			),
+			local_transform: stage_correction,
 			visible: true,
 		});
+		scene.stage_root = Some(id);
 		id
 	} else {
 		SceneNodeId(0)
@@ -578,6 +869,10 @@ fn evaluate_layer(
 	let mut total_verts = 0_usize;
 	let mut total_indices = 0_usize;
 	let mut animation = SceneAnimation::default();
+	// Prim paths parallel to `scene.cameras`; resolved against
+	// `RenderSettings.camera` targets after the traversal completes.
+	let mut camera_paths: Vec<String> = Vec::new();
+	let mut render_camera_targets: Vec<String> = Vec::new();
 
 	// Stage timing metadata for SkelAnimation clips.
 	let stage_fps = pseudo
@@ -608,6 +903,12 @@ fn evaluate_layer(
 		influences: Vec<SkinInfluence>,
 	}
 	let mut pending_usd_skins: Vec<PendingUsdSkin> = Vec::new();
+	// `xformOp:transform.timeSamples` collected per created node; folded into
+	// a NodeTracks clip after traversal.
+	let mut pending_node_tracks: Vec<TransformTrack> = Vec::new();
+	// `oa:meshKey` -> (mesh index, mesh id) lets instanced Mesh prims re-share
+	// one parsed mesh instead of duplicating geometry on every save → open.
+	let mut mesh_by_key: HashMap<String, (usize, SceneMeshId)> = HashMap::new();
 
 	// Depth-first traversal of the prim hierarchy.
 	struct Visit {
@@ -616,23 +917,60 @@ fn evaluate_layer(
 		inherited_mat: Option<usize>,
 		inherited_skel: Option<usize>,
 		parent_world: Mat4,
+		/// Prototype roots under a `PointInstancer` drop their own local
+		/// xform — the instance transform replaces it (pxr semantics).
+		suppress_local_xform: bool,
+		/// pxr visibility inherits and can only go invisible.
+		parent_visible: bool,
+		/// Resolved `purpose` (`default`/`render`/`proxy`/`guide`) inherited
+		/// down the namespace; non-render purposes skip their own draws.
+		inherited_purpose: Option<String>,
 	}
-	let stage_world = if needs_stage_root {
-		scene.nodes[0].local_transform.get_matrix()
-	} else {
-		Mat4::identity()
-	};
-	let mut stack: Vec<Visit> = root_prims
-		.into_iter()
-		.rev()
-		.map(|path| Visit {
+	// Identity when the file needs no correction.
+	let stage_world = stage_correction.get_matrix();
+	let mut stack: Vec<Visit> = Vec::new();
+	for path in root_prims.into_iter().rev() {
+		// `oa:sceneRoot` marks the exporter's /World wrapper: the prim is a
+		// transparent container whose children attach to the stage directly,
+		// so save → open does not compound a wrapper node.
+		if layer
+			.attr_value(&path, "oa:sceneRoot")
+			.and_then(UsdValue::as_bool)
+			.unwrap_or(false)
+		{
+			let (root_xform, _) = evaluate_xform(layer, &path)?;
+			let root_world = root_xform.get_matrix() * stage_world;
+			for child in layer.prim_children(&path).iter().rev() {
+				stack.push(Visit {
+					path: format!("{path}/{child}"),
+					parent_id: stage_root_id,
+					inherited_mat: resolve_material_binding(layer, &path, &mat_index_by_path),
+					inherited_skel: None,
+					parent_world: root_world,
+					suppress_local_xform: false,
+					parent_visible: true,
+					inherited_purpose: None,
+				});
+			}
+			continue;
+		}
+		stack.push(Visit {
 			path,
 			parent_id: stage_root_id,
 			inherited_mat: None,
 			inherited_skel: None,
 			parent_world: stage_world,
-		})
-		.collect();
+			suppress_local_xform: false,
+			parent_visible: true,
+			inherited_purpose: None,
+		});
+	}
+
+	let mut collect_node_track = |prim_path: &str, target_index: usize| {
+		if let Some(track) = node_track_from_time_samples(layer, prim_path, target_index, stage_fps) {
+			pending_node_tracks.push(track);
+		}
+	};
 
 	while let Some(visit) = stack.pop() {
 		let Some(spec) = layer.spec(&visit.path) else {
@@ -642,8 +980,24 @@ fn evaluate_layer(
 			.field("typeName")
 			.and_then(UsdValue::as_str)
 			.unwrap_or("");
-		// Skip non-renderable definition containers (Materials, Shaders, Cameras).
-		if matches!(type_name, "Material" | "Shader" | "GeomSubset" | "Camera") {
+		// `class` prims are abstract definitions — never instantiated as scene
+		// nodes (prototype expansion pushes already-resolved concrete paths).
+		if spec.field("specifier").and_then(UsdValue::as_str) == Some("class")
+			&& !visit.suppress_local_xform
+		{
+			continue;
+		}
+		// Skip non-renderable definition containers (Materials, Shaders).
+		if matches!(type_name, "Material" | "Shader" | "GeomSubset") {
+			continue;
+		}
+		// UsdRender settings/product/var prims carry metadata, not draws —
+		// never nodes. `RenderSettings.camera` is collected in a post-pass
+		// (settings can live outside the defaultPrim subtree).
+		if matches!(
+			type_name,
+			"RenderSettings" | "RenderProduct" | "RenderVar" | "RenderPass" | "RenderFilter"
+		) {
 			continue;
 		}
 		if type_name == "SkelAnimation" {
@@ -654,18 +1008,39 @@ fn evaluate_layer(
 			return Err(exhausted("USD node count exceeds budget"));
 		}
 
-		let (local_transform, xform_visible) = evaluate_xform(layer, &visit.path)?;
+		let (local_transform, xform_visible) = if visit.suppress_local_xform {
+			(Transform::new(), true)
+		} else {
+			evaluate_xform(layer, &visit.path)?
+		};
 		let attr_visible = layer
 			.attr_value(&visit.path, "visibility")
 			.and_then(UsdValue::as_str)
 			!= Some("invisible");
-		let visible = xform_visible && attr_visible;
+		let visible = visit.parent_visible && xform_visible && attr_visible;
+		// `purpose` inherits down the namespace; `guide`/`proxy` prims keep
+		// their transform container but never draw geometry.
+		let purpose = layer
+			.attr_value(&visit.path, "purpose")
+			.and_then(UsdValue::as_str)
+			.map(str::to_owned)
+			.or_else(|| visit.inherited_purpose.clone());
+		let render_purpose = !matches!(purpose.as_deref(), Some("guide" | "proxy"));
 		let bound_mat =
 			resolve_material_binding(layer, &visit.path, &mat_index_by_path).or(visit.inherited_mat);
 		let world = local_transform.get_matrix() * visit.parent_world;
 		if !world.is_finite() {
 			return Err(invalid("USD world transform is nonfinite"));
 		}
+		// No synthesized stage root (open/import): scene-root nodes carry the
+		// stage correction baked into their local transform.
+		let local_transform = if needs_stage_root && visit.parent_id == SceneNodeId(0) {
+			let mut baked = local_transform;
+			baked.set_matrix(world)?;
+			baked
+		} else {
+			local_transform
+		};
 
 		let node_name = layer
 			.attr_value(&visit.path, "oa:nodeName")
@@ -756,6 +1131,7 @@ fn evaluate_layer(
 				local_transform,
 				visible,
 			});
+			collect_node_track(&visit.path, skel_container_idx);
 
 			// Emit each skeleton joint as a real SceneNode in topological order.
 			let mut joint_nodes = Vec::with_capacity(skeleton.joint_count());
@@ -810,9 +1186,12 @@ fn evaluate_layer(
 					inherited_mat: bound_mat,
 					inherited_skel: Some(skel_idx),
 					parent_world: world,
+					suppress_local_xform: false,
+					parent_visible: visible,
+					inherited_purpose: purpose.clone(),
 				});
 			}
-		} else if type_name == "Mesh" {
+		} else if type_name == "Mesh" && render_purpose {
 			let mesh_double_sided = layer
 				.attr_value(&visit.path, "doubleSided")
 				.and_then(UsdValue::as_bool)
@@ -825,12 +1204,7 @@ fn evaluate_layer(
 				.and_then(|p| p.first().cloned());
 			let geom_bind = layer
 				.attr_value(&visit.path, "primvars:skel:geomBindTransform")
-				.and_then(|v| match v {
-					UsdValue::Matrix4d(rows) => Some(Mat4 {
-						m: rows.map(|r| r.map(|x| x as f32)),
-					}),
-					_ => None,
-				})
+				.and_then(UsdValue::as_mat4)
 				.unwrap_or_else(Mat4::identity);
 			let prims = build_usd_mesh(
 				layer,
@@ -838,8 +1212,8 @@ fn evaluate_layer(
 				bound_mat,
 				&subsets,
 				&mat_uv_names,
-				&mut total_verts,
-				&mut total_indices,
+				(&mut total_verts, &mut total_indices),
+				mode,
 			)?;
 			if prims.is_empty() {
 				continue;
@@ -849,22 +1223,38 @@ fn evaluate_layer(
 				for (_, _, mat_idx, _) in &prims {
 					if let Some(idx) = *mat_idx {
 						glb_materials[idx].double_sided = true;
+						if let Material::Surface(surface) = &mut scene.materials[idx].data {
+							surface.double_sided = true;
+						}
 					}
 				}
 			}
 			if prims.len() == 1 {
 				let (mesh_data, shading, mat_idx, skin_inf) = prims.into_iter().next().unwrap();
-				if scene.meshes.len() >= OA_USD_MAX_PRIMITIVES {
-					return Err(exhausted("USD primitive count exceeds budget"));
-				}
-				let mesh_idx = scene.meshes.len();
-				let mesh_id = SceneMeshId(mesh_idx as u64 + 1);
-				scene.meshes.push(SceneMesh {
-					id: mesh_id,
-					name: node_name.clone(),
-					data: mesh_data,
-				});
-				mesh_shading.push(shading);
+				let mesh_key = layer
+					.attr_value(&visit.path, "oa:meshKey")
+					.and_then(UsdValue::as_str)
+					.map(str::to_owned);
+				let (mesh_idx, mesh_id) = match mesh_key.as_deref().and_then(|key| mesh_by_key.get(key)) {
+					Some(&(idx, id)) => (idx, id),
+					_ => {
+						if scene.meshes.len() >= OA_USD_MAX_PRIMITIVES {
+							return Err(exhausted("USD primitive count exceeds budget"));
+						}
+						let mesh_idx = scene.meshes.len();
+						let mesh_id = SceneMeshId(mesh_idx as u64 + 1);
+						scene.meshes.push(SceneMesh {
+							id: mesh_id,
+							name: node_name.clone(),
+							data: mesh_data,
+						});
+						mesh_shading.push(shading);
+						if let Some(key) = mesh_key {
+							mesh_by_key.insert(key, (mesh_idx, mesh_id));
+						}
+						(mesh_idx, mesh_id)
+					}
+				};
 				let draw_node_idx = scene.nodes.len();
 				scene.nodes.push(SceneNode {
 					id: node_id,
@@ -875,6 +1265,7 @@ fn evaluate_layer(
 					local_transform,
 					visible,
 				});
+				collect_node_track(&visit.path, draw_node_idx);
 				if let Some(influences) = skin_inf {
 					pending_usd_skins.push(PendingUsdSkin {
 						mesh_index: mesh_idx,
@@ -886,6 +1277,7 @@ fn evaluate_layer(
 				}
 			} else {
 				// Multi-subset mesh: create a parent group node plus one child draw per subset.
+				let group_node_idx = scene.nodes.len();
 				scene.nodes.push(SceneNode {
 					id: node_id,
 					name: node_name.clone(),
@@ -895,6 +1287,7 @@ fn evaluate_layer(
 					local_transform,
 					visible,
 				});
+				collect_node_track(&visit.path, group_node_idx);
 				for (sub_i, (mesh_data, shading, mat_idx, skin_inf)) in prims.into_iter().enumerate() {
 					if scene.meshes.len() >= OA_USD_MAX_PRIMITIVES || scene.nodes.len() >= OA_USD_MAX_NODES {
 						return Err(exhausted("USD subset budget exceeded"));
@@ -916,7 +1309,7 @@ fn evaluate_layer(
 						parent: node_id,
 						mesh: mesh_id,
 						material: mat_idx.map(|i| scene.materials[i].id),
-						local_transform: Transform::default(),
+						local_transform: Transform::new(),
 						visible: true,
 					});
 					if let Some(influences) = skin_inf {
@@ -930,30 +1323,317 @@ fn evaluate_layer(
 					}
 				}
 			}
-		} else {
-			// Skip pure-Scope containers that hold only Material prims.
-			let children = layer.prim_children(&visit.path);
-			let only_materials = !children.is_empty()
-				&& children.iter().all(|c| {
-					let child_path = format!("{}/{c}", visit.path);
-					layer
-						.spec(&child_path)
-						.and_then(|s| s.field("typeName"))
-						.and_then(UsdValue::as_str)
-						== Some("Material")
-				});
-			if only_materials {
+		} else if type_name == "PointInstancer" {
+			// pxr: a PointInstancer's children are prototypes, not scene
+			// children — they are drawn once per instance transform.
+			let proto_paths: Vec<String> = layer
+				.property(&visit.path, "prototypes")
+				.and_then(|s| s.field("targetPaths"))
+				.and_then(UsdValue::as_path_list)
+				.unwrap_or_default();
+			let proto_indices = layer
+				.attr_value(&visit.path, "protoIndices")
+				.and_then(UsdValue::as_int_array);
+			let positions = layer
+				.attr_value(&visit.path, "positions")
+				.and_then(UsdValue::as_vec3_array);
+			if proto_paths.is_empty() || proto_indices.is_none() || positions.is_none() {
 				continue;
 			}
+			let proto_indices = proto_indices.unwrap_or_default();
+			let positions = positions.unwrap_or_default();
+			if proto_indices.len() != positions.len() {
+				return Err(invalid(
+					"USD PointInstancer protoIndices/positions length mismatch",
+				));
+			}
+			let orientations = layer
+				.attr_value(&visit.path, "orientations")
+				.and_then(UsdValue::as_quat_array)
+				.unwrap_or_default();
+			let scales = layer
+				.attr_value(&visit.path, "scales")
+				.and_then(UsdValue::as_vec3_array)
+				.unwrap_or_default();
+			let invisible: Vec<i64> = layer
+				.attr_value(&visit.path, "invisibleIds")
+				.and_then(UsdValue::as_int_array)
+				.map(|ids| ids.iter().map(|&i| i as i64).collect())
+				.unwrap_or_default();
+
+			let inst_node_idx = scene.nodes.len();
 			scene.nodes.push(SceneNode {
 				id: node_id,
-				name: node_name,
+				name: node_name.clone(),
 				parent: visit.parent_id,
 				mesh: SceneMeshId(0),
 				material: None,
 				local_transform,
 				visible,
 			});
+			collect_node_track(&visit.path, inst_node_idx);
+
+			for (i, &proto_idx) in proto_indices.iter().enumerate() {
+				if invisible.contains(&(i as i64)) {
+					continue;
+				}
+				let proto_idx = usize::try_from(proto_idx)
+					.map_err(|_| invalid("USD PointInstancer protoIndices out of range"))?;
+				let Some(proto_path) = proto_paths.get(proto_idx) else {
+					return Err(invalid("USD PointInstancer protoIndices out of range"));
+				};
+				if scene.nodes.len() >= OA_USD_MAX_NODES {
+					return Err(exhausted("USD instance count exceeds node budget"));
+				}
+				let inst_transform = Transform::new_trs_shear(
+					Vec3 {
+						x: positions[i][0],
+						y: positions[i][1],
+						z: positions[i][2],
+					},
+					orientations
+						.get(i)
+						.map(|&[x, y, z, w]| Quat { x, y, z, w })
+						.unwrap_or_else(Quat::identity),
+					scales.get(i).map_or(
+						Vec3 {
+							x: 1.0,
+							y: 1.0,
+							z: 1.0,
+						},
+						|&s| Vec3 {
+							x: s[0],
+							y: s[1],
+							z: s[2],
+						},
+					),
+					Vec3::default(),
+				);
+				let inst_id = SceneNodeId(scene.nodes.len() as u64 + 1);
+				scene.nodes.push(SceneNode {
+					id: inst_id,
+					name: format!("{node_name} / {i}"),
+					parent: node_id,
+					mesh: SceneMeshId(0),
+					material: None,
+					local_transform: inst_transform,
+					visible: true,
+				});
+				stack.push(Visit {
+					path: proto_path.clone(),
+					parent_id: inst_id,
+					inherited_mat: bound_mat,
+					inherited_skel: visit.inherited_skel,
+					parent_world: world * inst_transform.get_matrix(),
+					suppress_local_xform: true,
+					parent_visible: visible,
+					inherited_purpose: purpose.clone(),
+				});
+			}
+		} else if (type_name == "Points" || type_name == "BasisCurves") && render_purpose {
+			// Triangle-only renderer: CPU-expand `Points` markers and
+			// `BasisCurves` ribbons into mesh data at evaluation time.
+			// Non-render purposes fall through to a bare container node.
+			let display_color = layer
+				.attr_value(&visit.path, "primvars:displayColor")
+				.and_then(UsdValue::as_vec3_array)
+				.unwrap_or(&[]);
+			let built = if type_name == "Points" {
+				usd_points_to_mesh(
+					layer,
+					&visit.path,
+					display_color,
+					&mut total_verts,
+					&mut total_indices,
+				)?
+			} else {
+				usd_basis_curves_to_mesh(
+					layer,
+					&visit.path,
+					display_color,
+					&mut total_verts,
+					&mut total_indices,
+				)?
+			};
+			let Some(mesh_data) = built else {
+				continue;
+			};
+			if scene.meshes.len() >= OA_USD_MAX_PRIMITIVES {
+				return Err(exhausted("USD primitive count exceeds budget"));
+			}
+			if layer
+				.attr_value(&visit.path, "doubleSided")
+				.and_then(UsdValue::as_bool)
+				.unwrap_or(false)
+				&& let Some(idx) = bound_mat
+			{
+				glb_materials[idx].double_sided = true;
+				if let Material::Surface(surface) = &mut scene.materials[idx].data {
+					surface.double_sided = true;
+				}
+			}
+			let mesh_id = SceneMeshId(scene.meshes.len() as u64 + 1);
+			scene.meshes.push(SceneMesh {
+				id: mesh_id,
+				name: node_name.clone(),
+				data: mesh_data,
+			});
+			mesh_shading.push(GlbMeshShading {
+				has_normals: true,
+				tangents: None,
+				uv1: None,
+			});
+			let draw_node_idx = scene.nodes.len();
+			scene.nodes.push(SceneNode {
+				id: node_id,
+				name: node_name,
+				parent: visit.parent_id,
+				mesh: mesh_id,
+				material: bound_mat.map(|i| scene.materials[i].id),
+				local_transform,
+				visible,
+			});
+			collect_node_track(&visit.path, draw_node_idx);
+		} else {
+			// Skip pure-Scope containers holding only non-draw prims
+			// (Materials, Shaders, render-metadata).
+			let children = layer.prim_children(&visit.path);
+			let only_metadata = !children.is_empty()
+				&& children.iter().all(|c| {
+					let child_path = format!("{}/{c}", visit.path);
+					matches!(
+						layer
+							.spec(&child_path)
+							.and_then(|s| s.field("typeName"))
+							.and_then(UsdValue::as_str),
+						Some(
+							"Material"
+								| "Shader"
+								| "GeomSubset"
+								| "RenderSettings"
+								| "RenderProduct"
+								| "RenderVar"
+								| "RenderPass"
+								| "RenderFilter"
+						)
+					)
+				});
+			if only_metadata {
+				continue;
+			}
+			let plain_node_idx = scene.nodes.len();
+			scene.nodes.push(SceneNode {
+				id: node_id,
+				name: node_name.clone(),
+				parent: visit.parent_id,
+				mesh: SceneMeshId(0),
+				material: None,
+				local_transform,
+				visible,
+			});
+			collect_node_track(&visit.path, plain_node_idx);
+			match type_name {
+				"Camera" => {
+					let attr_f32 = |name: &str| {
+						layer
+							.attr_value(&visit.path, name)
+							.and_then(UsdValue::as_f32)
+					};
+					let projection = layer
+						.attr_value(&visit.path, "projection")
+						.and_then(UsdValue::as_str)
+						.unwrap_or("perspective");
+					let clip = layer
+						.attr_value(&visit.path, "clippingRange")
+						.and_then(UsdValue::as_vec2)
+						.unwrap_or([0.01, 1.0e6]);
+					scene.cameras.push(SceneCamera {
+						node: node_id,
+						name: node_name.clone(),
+						projection: if projection == "orthographic" {
+							SceneProjection::Orthographic
+						} else {
+							SceneProjection::Perspective
+						},
+						focal_length_mm: attr_f32("focalLength").unwrap_or(50.0),
+						sensor_width_mm: attr_f32("horizontalAperture").unwrap_or(20.955),
+						sensor_height_mm: attr_f32("verticalAperture").unwrap_or(15.2908),
+						clip_near: clip[0],
+						clip_far: clip[1],
+					});
+					camera_paths.push(visit.path.clone());
+				}
+				"DistantLight" | "DomeLight" | "SphereLight" | "CylinderLight" | "DiskLight"
+				| "RectLight" | "SpotLight" => {
+					// pxr authors `inputs:`-prefixed attrs; accept the bare
+					// names too for hand-written files.
+					let light_attr = |base: &str| {
+						layer
+							.attr_value(&visit.path, &format!("inputs:{base}"))
+							.or_else(|| layer.attr_value(&visit.path, base))
+					};
+					let color = light_attr("color")
+						.and_then(UsdValue::as_vec3)
+						.unwrap_or([1.0; 3]);
+					let intensity = light_attr("intensity")
+						.and_then(UsdValue::as_f32)
+						.unwrap_or(1.0);
+					match type_name {
+						"DistantLight" => scene.lights.push(SceneLight::Distant {
+							node: node_id,
+							name: node_name.clone(),
+							color,
+							intensity: intensity * USD_DIR_LUX_SCALE,
+						}),
+						"DomeLight" => scene.lights.push(SceneLight::Dome {
+							node: node_id,
+							name: node_name.clone(),
+							color,
+							intensity,
+							texture: light_attr("texture:file")
+								.and_then(UsdValue::as_str)
+								.map(str::to_owned),
+						}),
+						"SpotLight" => {
+							// pxr `shaping:cone:angle` is the outer
+							// half-angle in degrees (default 90);
+							// `shaping:cone:softness` 0..1 narrows the
+							// full-intensity inner cone: inner =
+							// outer × (1 − softness).
+							let outer = light_attr("shaping:cone:angle")
+								.and_then(UsdValue::as_f32)
+								.unwrap_or(90.0)
+								.clamp(0.0, 180.0)
+								.to_radians();
+							let softness = light_attr("shaping:cone:softness")
+								.and_then(UsdValue::as_f32)
+								.unwrap_or(0.0)
+								.clamp(0.0, 1.0);
+							scene.lights.push(SceneLight::Spot {
+								node: node_id,
+								name: node_name.clone(),
+								color,
+								intensity,
+								radius: 0.0,
+								cone_inner_rad: outer * (1.0 - softness),
+								cone_outer_rad: outer,
+							});
+						}
+						// Sphere/Cylinder/Disk/Rect emitters degrade to a
+						// punctual point at the anchor (no renderer area-
+						// light surface): position and spectral output are
+						// honored, shape extent is not.
+						_ => scene.lights.push(SceneLight::Point {
+							node: node_id,
+							name: node_name.clone(),
+							color,
+							intensity,
+							radius: 0.0,
+						}),
+					}
+				}
+				_ => {}
+			}
 			for child in children.iter().rev() {
 				let child_path = format!("{}/{child}", visit.path);
 				stack.push(Visit {
@@ -962,6 +1642,9 @@ fn evaluate_layer(
 					inherited_mat: bound_mat,
 					inherited_skel: visit.inherited_skel,
 					parent_world: world,
+					suppress_local_xform: false,
+					parent_visible: visible,
+					inherited_purpose: purpose.clone(),
 				});
 			}
 		}
@@ -1059,12 +1742,70 @@ fn evaluate_layer(
 		}
 	}
 
+	// Fold collected xformOp timeSamples into one NodeTracks clip.
+	if !pending_node_tracks.is_empty() {
+		let mut end_time: f32 = 0.0;
+		for track in &pending_node_tracks {
+			for samples in [
+				track.translation.as_ref().map(|s| &s.times),
+				track.rotation.as_ref().map(|s| &s.times),
+				track.scale.as_ref().map(|s| &s.times),
+			]
+			.into_iter()
+			.flatten()
+			{
+				if let Some(&last) = samples.last() {
+					end_time = end_time.max(last);
+				}
+			}
+		}
+		let end_frame = (end_time * stage_fps).ceil().max(1.0) as i32;
+		animation.clips.push(AnimationClip {
+			name: "NodeTracks".to_owned(),
+			frames_per_second: stage_fps,
+			start_frame: 0,
+			end_frame,
+			duration_seconds: end_time,
+			data: AnimationClipData::NodeTracks(pending_node_tracks),
+		});
+	}
+
 	animation.bind_default_skeleton_clips();
 	animation.finalize(&scene);
 
-	if scene.meshes.is_empty() && !animation.has_skeletons() {
+	// A `RenderSettings.camera` relationship names the authored default
+	// view. Settings can live outside the defaultPrim subtree, so scan the
+	// layer rather than visited nodes; sorted paths keep the pick
+	// deterministic (pxr defines no ordering between settings prims).
+	let mut settings_paths: Vec<&String> = layer
+		.specs
+		.iter()
+		.filter(|(_, s)| s.field("typeName").and_then(UsdValue::as_str) == Some("RenderSettings"))
+		.map(|(p, _)| p)
+		.collect();
+	settings_paths.sort();
+	for path in settings_paths {
+		if let Some(target) = layer
+			.property(path, "camera")
+			.and_then(|s| s.field("targetPaths"))
+			.and_then(UsdValue::as_path_list)
+			.and_then(|p| p.into_iter().next())
+		{
+			render_camera_targets.push(target);
+		}
+	}
+	scene.default_camera = render_camera_targets
+		.first()
+		.and_then(|target| camera_paths.iter().position(|p| p == target));
+
+	if matches!(mode, Evaluation::Cage)
+		&& scene.meshes.is_empty()
+		&& scene.cameras.is_empty()
+		&& scene.lights.is_empty()
+		&& !animation.has_skeletons()
+	{
 		return Err(invalid(
-			"USD stage contains no indexed mesh geometry or skeleton",
+			"USD stage contains no indexed mesh geometry, cameras, lights, or skeleton",
 		));
 	}
 	validate_scene(&scene)?;
@@ -1081,12 +1822,72 @@ fn evaluate_layer(
 
 // ── Transform evaluation ─────────────────────────────────────────────────────
 
-fn evaluate_xform(layer: &UsdLayer, prim_path: &str) -> Result<(Transform, bool)> {
+/// Rebuild a [`TransformTrack`] from a prim's `xformOp:transform.timeSamples`
+/// (OA `NodeTracks` export or authored USD xform animation). `target_index`
+/// is the scene node index the track drives. Returns `None` when the prim
+/// has no transform time samples or a sample fails TRS decomposition.
+fn node_track_from_time_samples(
+	layer: &UsdLayer,
+	prim_path: &str,
+	target_index: usize,
+	stage_fps: f32,
+) -> Option<TransformTrack> {
+	let samples = layer
+		.property(prim_path, "xformOp:transform")?
+		.time_samples()?;
+	if samples.is_empty() {
+		return None;
+	}
+	let fps = if stage_fps.is_finite() && stage_fps > 0.0 {
+		stage_fps
+	} else {
+		30.0
+	};
+	let mut times = Vec::with_capacity(samples.len());
+	let mut translations = Vec::with_capacity(samples.len());
+	let mut rotations = Vec::with_capacity(samples.len());
+	let mut scales = Vec::with_capacity(samples.len());
+	for (time_code, value) in samples {
+		let Some(m) = value.as_mat4() else {
+			continue;
+		};
+		let mut tr = Transform::new();
+		tr.set_matrix(m).ok()?;
+		times.push((*time_code / f64::from(fps)) as f32);
+		translations.push(tr.position());
+		rotations.push(tr.rotation());
+		scales.push(tr.scale());
+	}
+	if times.is_empty() {
+		return None;
+	}
+	Some(TransformTrack {
+		target_index,
+		translation: Some(TrackSamples {
+			times: times.clone(),
+			values: translations,
+			interpolation: AnimInterpolation::Linear,
+		}),
+		rotation: Some(TrackSamples {
+			times: times.clone(),
+			values: rotations,
+			interpolation: AnimInterpolation::Linear,
+		}),
+		scale: Some(TrackSamples {
+			times,
+			values: scales,
+			interpolation: AnimInterpolation::Linear,
+		}),
+	})
+}
+
+#[doc(hidden)]
+pub fn evaluate_xform(layer: &UsdLayer, prim_path: &str) -> Result<(Transform, bool)> {
 	let Some(order) = layer
 		.attr_value(prim_path, "xformOpOrder")
 		.and_then(UsdValue::as_tokens)
 	else {
-		return Ok((Transform::default(), true));
+		return Ok((Transform::new(), true));
 	};
 	let mut mat = Mat4::identity();
 	let mut visible = true;
@@ -1109,11 +1910,8 @@ fn evaluate_xform(layer: &UsdLayer, prim_path: &str) -> Result<(Transform, bool)
 			.next()
 			.unwrap_or("");
 		let op_mat = match kind {
-			"transform" => match val {
-				UsdValue::Matrix4d(rows) => {
-					let m = Mat4 {
-						m: rows.map(|r| r.map(|v| v as f32)),
-					};
+			"transform" => match val.as_mat4() {
+				Some(m) => {
 					if !m.is_finite() {
 						return Err(invalid("USD xformOp:transform is nonfinite"));
 					}
@@ -1124,7 +1922,7 @@ fn evaluate_xform(layer: &UsdLayer, prim_path: &str) -> Result<(Transform, bool)
 						m
 					}
 				}
-				_ => Mat4::identity(),
+				None => Mat4::identity(),
 			},
 			"translate" => {
 				let t = val.as_vec3().unwrap_or([0.0; 3]);
@@ -1183,25 +1981,10 @@ fn evaluate_xform(layer: &UsdLayer, prim_path: &str) -> Result<(Transform, bool)
 				let r = val.as_vec3().unwrap_or([0.0; 3]);
 				rot_z_mat(r[2].to_radians()) * rot_y_mat(r[1].to_radians()) * rot_x_mat(r[0].to_radians())
 			}
-			"orient" => match *val {
-				UsdValue::Quatf([x, y, z, w]) => {
-					let len = (x * x + y * y + z * z + w * w).sqrt();
-					let q = if len > 1e-6 {
-						Quat {
-							x: x / len,
-							y: y / len,
-							z: z / len,
-							w: w / len,
-						}
-					} else {
-						Quat {
-							x: 0.0,
-							y: 0.0,
-							z: 0.0,
-							w: 1.0,
-						}
-					};
-					Transform::new(
+			"orient" => match val.as_quat() {
+				Some(quat) => {
+					let q = quat.try_normalized().unwrap_or_else(Quat::identity);
+					Transform::new_trs_shear(
 						Vec3::default(),
 						q,
 						Vec3 {
@@ -1213,7 +1996,7 @@ fn evaluate_xform(layer: &UsdLayer, prim_path: &str) -> Result<(Transform, bool)
 					)
 					.get_matrix()
 				}
-				_ => Mat4::identity(),
+				None => Mat4::identity(),
 			},
 			_ => Mat4::identity(),
 		};
@@ -1225,11 +2008,11 @@ fn evaluate_xform(layer: &UsdLayer, prim_path: &str) -> Result<(Transform, bool)
 		mat *= op_mat;
 	}
 	if !mat.is_finite() || mat.try_normal_matrix(INVERSE_TOLERANCE).is_none() {
-		return Ok((Transform::default(), false));
+		return Ok((Transform::new(), false));
 	}
-	let mut transform = Transform::default();
+	let mut transform = Transform::new();
 	if transform.set_matrix(mat).is_err() {
-		return Ok((Transform::default(), false));
+		return Ok((Transform::new(), false));
 	}
 	Ok((transform, visible))
 }
@@ -1291,6 +2074,233 @@ fn resolve_material_binding(
 	None
 }
 
+/// `oa:map*` attribute names in `GlbMaterial.maps` order:
+/// orm, normal, occlusion, emissive, transmission, coat, coat_roughness,
+/// coat_normal, thickness.
+const OA_MAP_ATTRS: [&str; 9] = [
+	"oa:mapOrm",
+	"oa:mapNormal",
+	"oa:mapOcclusion",
+	"oa:mapEmissive",
+	"oa:mapTransmission",
+	"oa:mapCoatColor",
+	"oa:mapCoatRoughness",
+	"oa:mapCoatNormal",
+	"oa:mapThickness",
+];
+
+fn extract_oa_material_attrs(layer: &UsdLayer, mat_path: &str) -> OaMaterialAttrs {
+	let a = |name: &str| layer.attr_value(mat_path, name);
+	let f = |name: &str| a(name).and_then(UsdValue::as_f32);
+	let b = |name: &str| a(name).and_then(UsdValue::as_bool);
+	OaMaterialAttrs {
+		kind: a("oa:materialKind")
+			.and_then(UsdValue::as_str)
+			.map(str::to_owned),
+		name: a("oa:nodeName")
+			.and_then(UsdValue::as_str)
+			.map(str::to_owned),
+		tint: a("oa:tint").and_then(UsdValue::as_vec4),
+		color: a("oa:color").and_then(UsdValue::as_vec4),
+		alpha_mode: a("oa:alphaMode").and_then(UsdValue::as_i32),
+		unlit: b("oa:unlit"),
+		uv_scale: a("oa:uvScale").and_then(UsdValue::as_vec2),
+		uv_offset: a("oa:uvOffset").and_then(UsdValue::as_vec2),
+		uv_rotation: f("oa:uvRotation"),
+		base_color: a("oa:baseColor").and_then(UsdValue::as_vec3),
+		metalness: f("oa:metalness"),
+		roughness: f("oa:roughness"),
+		diffuse_roughness: f("oa:diffuseRoughness"),
+		normal_scale: f("oa:normalScale"),
+		specular_ior: f("oa:specularIor"),
+		specular_anisotropy: f("oa:specularAnisotropy"),
+		specular_anisotropy_rotation: f("oa:specularAnisotropyRotation"),
+		specular_tint: a("oa:specularTint").and_then(UsdValue::as_vec3),
+		transmission_weight: f("oa:transmissionWeight"),
+		transmission_thickness: f("oa:transmissionThickness"),
+		transmission_depth: f("oa:transmissionDepth"),
+		transmission_color: a("oa:transmissionColor").and_then(UsdValue::as_vec3),
+		emission_color: a("oa:emissionColor").and_then(UsdValue::as_vec3),
+		emission_scale: f("oa:emissionScale"),
+		coat_weight: f("oa:coatWeight"),
+		coat_roughness: f("oa:coatRoughness"),
+		coat_ior: f("oa:coatIor"),
+		coat_color: a("oa:coatColor").and_then(UsdValue::as_vec3),
+		sheen_weight: f("oa:sheenWeight"),
+		sheen_roughness: f("oa:sheenRoughness"),
+		sheen_color: a("oa:sheenColor").and_then(UsdValue::as_vec3),
+		subsurface_weight: f("oa:subsurfaceWeight"),
+		subsurface_color: a("oa:subsurfaceColor").and_then(UsdValue::as_vec3),
+		subsurface_radius: a("oa:subsurfaceRadius").and_then(UsdValue::as_vec3),
+		opacity: f("oa:opacity"),
+		alpha_cutoff: f("oa:alphaCutoff"),
+		flip_normal_y: b("oa:flipNormalY"),
+		double_sided: b("oa:doubleSided"),
+		occlusion_strength: f("oa:occlusionStrength"),
+		authored_volume: b("oa:authoredVolume"),
+		coat_normal_scale: f("oa:coatNormalScale"),
+		uv1_mask: a("oa:uv1Mask").and_then(UsdValue::as_i32),
+		mip_filters: a("oa:mipFilters")
+			.and_then(UsdValue::as_int_array)
+			.map(<[i32]>::to_vec),
+		maps: OA_MAP_ATTRS.map(|name| a(name).and_then(UsdValue::as_str).map(str::to_owned)),
+		map_opacity: a("oa:mapOpacity")
+			.and_then(UsdValue::as_str)
+			.map(str::to_owned),
+	}
+}
+
+/// Applies authored `oa:` material attributes over the preview-surface
+/// translation. All fields are optional: files without `oa:` attributes
+/// (foreign USD) return the preview translation untouched.
+fn apply_oa_material(
+	oa: &OaMaterialAttrs,
+	parsed: &mut ParsedMaterial,
+	pool: &UsdImagePool,
+) -> Material {
+	if let Some(name) = &oa.name {
+		parsed.name = name.clone();
+	}
+	{
+		let s = &mut parsed.surface;
+		macro_rules! restore {
+			($($field:ident),+) => {
+				$(if let Some(v) = oa.$field { s.$field = v; })+
+			};
+		}
+		restore!(
+			base_color,
+			metalness,
+			roughness,
+			diffuse_roughness,
+			normal_scale,
+			specular_ior,
+			specular_anisotropy,
+			specular_anisotropy_rotation,
+			specular_tint,
+			transmission_weight,
+			transmission_thickness,
+			transmission_depth,
+			transmission_color,
+			emission_color,
+			emission_scale,
+			coat_weight,
+			coat_roughness,
+			coat_ior,
+			coat_color,
+			sheen_weight,
+			sheen_roughness,
+			sheen_color,
+			subsurface_weight,
+			subsurface_color,
+			subsurface_radius,
+			opacity,
+			alpha_cutoff
+		);
+		if let Some(v) = oa.alpha_mode {
+			s.alpha_mode = match v {
+				1 => AlphaMode::AlphaTest,
+				2 => AlphaMode::Blend,
+				_ => AlphaMode::Opaque,
+			};
+		}
+		if let Some(v) = oa.unlit {
+			s.unlit = v;
+		}
+		if let Some(v) = oa.uv_scale {
+			s.uv_scale = v;
+		}
+		if let Some(v) = oa.uv_offset {
+			s.uv_offset = v;
+		}
+		if let Some(v) = oa.uv_rotation {
+			s.uv_rotation = v;
+		}
+	}
+	// When the `oa:` block is present it is authoritative for the renderer
+	// map table — absent `oa:map*` attributes clear preview-derived slots,
+	// so a synthesized `occlusion.connect` does not invent a map slot the
+	// original material never had.
+	let authoritative = oa.kind.is_some();
+	let idx_of = |path: &str| pool.by_path.get(&normalize_entry_path(path)).copied();
+	let map_idx = |path: &Option<String>| path.as_ref().and_then(|p| idx_of(p));
+	if authoritative {
+		for (slot, path) in oa.maps.iter().enumerate() {
+			parsed.glb.maps[slot] = map_idx(path);
+		}
+		parsed.surface.coat_normal_texture = parsed.glb.maps[7].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.opacity_texture = map_idx(&oa.map_opacity).map(|i| TextureHandle(i as u64 + 1));
+	} else {
+		for (slot, path) in oa.maps.iter().enumerate() {
+			if let Some(path) = path {
+				parsed.glb.maps[slot] = idx_of(path);
+				if slot == 7 {
+					parsed.surface.coat_normal_texture =
+						parsed.glb.maps[7].map(|i| TextureHandle(i as u64 + 1));
+				}
+			}
+		}
+		if let Some(path) = &oa.map_opacity {
+			parsed.surface.opacity_texture = idx_of(path).map(|i| TextureHandle(i as u64 + 1));
+		}
+	}
+	{
+		let g = &mut parsed.glb;
+		if let Some(v) = oa.flip_normal_y {
+			g.flip_normal_y = v;
+		}
+		if let Some(v) = oa.double_sided {
+			g.double_sided = v;
+			parsed.surface.double_sided = v;
+		}
+		if let Some(v) = oa.occlusion_strength {
+			g.occlusion_strength = v;
+		}
+		if let Some(v) = oa.authored_volume {
+			g.authored_volume = v;
+		}
+		if let Some(v) = oa.coat_normal_scale {
+			g.coat_normal_scale = v;
+		}
+		if let Some(v) = oa.uv1_mask {
+			g.uv1_mask = v as u32;
+		}
+		if let Some(filters) = &oa.mip_filters {
+			for (i, v) in filters.iter().enumerate().take(10) {
+				g.mip_filters[i] = match v {
+					1 => MaterialMipFilter::Nearest,
+					2 => MaterialMipFilter::Linear,
+					_ => MaterialMipFilter::Base,
+				};
+			}
+		}
+	}
+	match oa.kind.as_deref() {
+		Some("unlit") => Material::Unlit(UnlitMaterial {
+			base_color_texture: parsed.surface.base_color_texture,
+			tint: oa
+				.tint
+				.map(|[r, g, b, a]| Color { r, g, b, a })
+				.unwrap_or_default(),
+			uv_scale: oa.uv_scale.unwrap_or([1.0, 1.0]),
+			uv_offset: oa.uv_offset.unwrap_or([0.0, 0.0]),
+			alpha_mode: match oa.alpha_mode {
+				Some(1) => AlphaMode::AlphaTest,
+				Some(2) => AlphaMode::Blend,
+				_ => AlphaMode::Opaque,
+			},
+		}),
+		Some("flat") => Material::FlatColor(FlatColorMaterial {
+			color: oa
+				.color
+				.map(|[r, g, b, a]| Color { r, g, b, a })
+				.unwrap_or_default(),
+			opacity: oa.opacity.unwrap_or(1.0),
+		}),
+		_ => Material::Surface(std::mem::take(&mut parsed.surface)),
+	}
+}
+
 fn extract_material_input(layer: &UsdLayer, mat_path: &str) -> MaterialBuildInput {
 	let name = mat_path
 		.rsplit_once('/')
@@ -1322,6 +2332,7 @@ fn extract_material_input(layer: &UsdLayer, mat_path: &str) -> MaterialBuildInpu
 		ior: 1.5,
 		clearcoat: 0.0,
 		clearcoat_roughness: 0.01,
+		oa: extract_oa_material_attrs(layer, mat_path),
 	};
 
 	let shader_path = find_preview_surface_shader(layer, mat_path);
@@ -1371,9 +2382,6 @@ fn extract_material_input(layer: &UsdLayer, mat_path: &str) -> MaterialBuildInpu
 		out.metallic_factor = v.clamp(0.0, 1.0);
 	}
 	out.metallic_tex = resolve_uv_texture(layer, &shader_path, "inputs:metallic");
-	if out.metallic_tex.is_some() && layer.attr_value(&shader_path, "inputs:metallic").is_none() {
-		out.metallic_factor = 1.0;
-	}
 
 	if let Some(v) = layer
 		.attr_value(&shader_path, "inputs:roughness")
@@ -1382,9 +2390,6 @@ fn extract_material_input(layer: &UsdLayer, mat_path: &str) -> MaterialBuildInpu
 		out.roughness_factor = v.clamp(0.0, 1.0);
 	}
 	out.roughness_tex = resolve_uv_texture(layer, &shader_path, "inputs:roughness");
-	if out.roughness_tex.is_some() && layer.attr_value(&shader_path, "inputs:roughness").is_none() {
-		out.roughness_factor = 1.0;
-	}
 
 	if let Some(v) = layer
 		.attr_value(&shader_path, "inputs:specularColor")
@@ -1771,12 +2776,12 @@ fn build_oa_material(
 					dst_index: dst,
 					rough_img: rough_raw.map(|i| {
 						let t = input.roughness_tex.as_ref().unwrap();
-						(i, t.channel, t.scale[0], t.bias[0])
+						(i, t.scalar())
 					}),
 					rough_factor: input.roughness_factor,
 					metal_img: metal_raw.map(|i| {
 						let t = input.metallic_tex.as_ref().unwrap();
-						(i, t.channel, t.scale[0], t.bias[0])
+						(i, t.scalar())
 					}),
 					metal_factor: input.metallic_factor,
 				});
@@ -1792,21 +2797,18 @@ fn build_oa_material(
 		pool.raw_usage[i].linear_mips = true;
 	});
 	let occlusion_tex = occl_raw.map(|i| {
-		let ch = input
-			.occlusion_tex
-			.as_ref()
-			.map_or(Channel::R, |t| t.channel);
-		if matches!(ch, Channel::R | Channel::Rgb) {
+		let sample = input.occlusion_tex.as_ref().unwrap().scalar();
+		if sample.channel.index() == 0 && sample.scale == 1.0 && sample.bias == 0.0 {
 			pool.raw_usage[i].linear = true;
 			pool.raw_usage[i].linear_mips = true;
 			i
 		} else {
 			pool.raw_usage[i].host_decode = true;
 			let dst = pool.alloc_synth();
-			pool.synth_jobs.push(SynthJob::OcclusionSwizzle {
+			pool.synth_jobs.push(SynthJob::Occlusion {
 				dst_index: dst,
 				src_img: i,
-				channel: ch,
+				sample,
 			});
 			dst
 		}
@@ -1865,6 +2867,9 @@ fn build_oa_material(
 		surface: SurfaceMaterial {
 			base_color,
 			base_color_texture: base_color_tex.map(|i| TextureHandle(i as u64 + 1)),
+			orm_texture: orm_tex.map(|i| TextureHandle(i as u64 + 1)),
+			normal_texture: normal_tex.map(|i| TextureHandle(i as u64 + 1)),
+			emission_texture: emissive_tex.map(|i| TextureHandle(i as u64 + 1)),
 			metalness,
 			roughness,
 			specular_ior: input.ior,
@@ -1879,12 +2884,14 @@ fn build_oa_material(
 			} else {
 				0.5
 			},
+			double_sided: input.double_sided,
 			uv_scale,
 			uv_offset,
 			uv_rotation,
 			..SurfaceMaterial::default()
 		},
 		glb: GlbMaterial {
+			flip_normal_y: true,
 			double_sided: input.double_sided,
 			maps,
 			mip_filters,
@@ -1945,6 +2952,7 @@ fn collect_geom_subsets(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Interp {
 	Vertex,
+	Varying,
 	FaceVarying,
 	Uniform,
 	Constant,
@@ -1954,6 +2962,7 @@ impl Interp {
 	fn parse(s: Option<&str>) -> Self {
 		match s {
 			Some("faceVarying") => Self::FaceVarying,
+			Some("varying") => Self::Varying,
 			Some("uniform") => Self::Uniform,
 			Some("constant") => Self::Constant,
 			_ => Self::Vertex,
@@ -1968,9 +2977,9 @@ struct Primvar2<'a> {
 }
 
 impl<'a> Primvar2<'a> {
-	fn sample(&self, vertex_idx: usize, corner_idx: usize, face_idx: usize) -> [f32; 2] {
+	fn raw_sample(&self, vertex_idx: usize, corner_idx: usize, face_idx: usize) -> [f32; 2] {
 		let raw_idx = match self.interp {
-			Interp::Vertex => vertex_idx,
+			Interp::Vertex | Interp::Varying => vertex_idx,
 			Interp::FaceVarying => corner_idx,
 			Interp::Uniform => face_idx,
 			Interp::Constant => 0,
@@ -1982,7 +2991,11 @@ impl<'a> Primvar2<'a> {
 				.unwrap_or(0),
 			None => raw_idx,
 		};
-		let [u, v] = self.values.get(val_idx).copied().unwrap_or([0.0, 0.0]);
+		self.values.get(val_idx).copied().unwrap_or([0.0, 0.0])
+	}
+
+	fn sample(&self, vertex_idx: usize, corner_idx: usize, face_idx: usize) -> [f32; 2] {
+		let [u, v] = self.raw_sample(vertex_idx, corner_idx, face_idx);
 		// USD uses bottom-left texture origin; flip V to OA's top-left origin.
 		[u, 1.0 - v]
 	}
@@ -1997,7 +3010,7 @@ struct Primvar3<'a> {
 impl<'a> Primvar3<'a> {
 	fn sample(&self, vertex_idx: usize, corner_idx: usize, face_idx: usize) -> Vec3 {
 		let raw_idx = match self.interp {
-			Interp::Vertex => vertex_idx,
+			Interp::Vertex | Interp::Varying => vertex_idx,
 			Interp::FaceVarying => corner_idx,
 			Interp::Uniform => face_idx,
 			Interp::Constant => 0,
@@ -2416,9 +3429,10 @@ fn build_usd_mesh(
 	default_mat: Option<usize>,
 	subsets: &[GeomSubsetInfo],
 	mat_uv_names: &[Vec<String>],
-	total_verts: &mut usize,
-	total_indices: &mut usize,
+	totals: (&mut usize, &mut usize),
+	mode: Evaluation,
 ) -> Result<Vec<UsdMeshPrim>> {
+	let (total_verts, total_indices) = totals;
 	let Some(UsdValue::Vec3fArray(points)) = layer.attr_value(mesh_path, "points") else {
 		return Ok(Vec::new());
 	};
@@ -2456,6 +3470,26 @@ fn build_usd_mesh(
 			"USD faceVertexIndices shorter than sum of faceVertexCounts",
 		));
 	}
+	let refinement = (matches!(mode, Evaluation::Preview)
+		&& point_influences.is_none()
+		&& cursor <= OA_USD_MAX_SUBDIV_CORNERS_PER_MESH
+		&& points.len() <= OA_USD_MAX_SUBDIV_CORNERS_PER_MESH
+		&& face_counts.len() <= OA_USD_MAX_SUBDIV_CORNERS_PER_MESH
+		&& total_verts.saturating_add((cursor * 4).max(points.len() + cursor + face_counts.len()))
+			<= OA_USD_MAX_SUBDIV_PREVIEW_VERTICES
+		&& total_indices.saturating_add(cursor * 6) <= OA_USD_MAX_INDICES)
+		.then(|| Subdivision::build(layer, mesh_path, points.len(), face_counts, face_indices))
+		.flatten();
+	if refinement.as_ref().is_some_and(|sub| sub.counts.is_empty()) {
+		return Ok(Vec::new());
+	}
+	let refined_points = refinement
+		.as_ref()
+		.map(|sub| sub.interpolate(|i| points[i], false));
+	let refined_normals = refinement
+		.as_ref()
+		.zip(refined_points.as_ref())
+		.map(|(sub, points)| sub.normals(points, left_handed));
 
 	// Partition faces into `(face_list, material_index)` groups.
 	let mut groups: Vec<(Vec<usize>, Option<usize>)> = Vec::new();
@@ -2481,6 +3515,36 @@ fn build_usd_mesh(
 		}
 	}
 
+	let (points, face_counts, face_indices) =
+		if let Some((sub, points)) = refinement.as_ref().zip(refined_points.as_ref()) {
+			face_starts = (0..sub.counts.len()).map(|face| face * 4).collect();
+			for (faces, _) in &mut groups {
+				*faces = faces
+					.iter()
+					.flat_map(|&face| sub.children[face].clone())
+					.collect();
+			}
+			(
+				points.as_slice(),
+				sub.counts.as_slice(),
+				sub.indices.as_slice(),
+			)
+		} else {
+			(
+				points.as_slice(),
+				face_counts.as_slice(),
+				face_indices.as_slice(),
+			)
+		};
+	let normals = if let Some((values, interp)) = &refined_normals {
+		Some(Primvar3 {
+			values,
+			interp: *interp,
+			indices: None,
+		})
+	} else {
+		normals
+	};
 	let mut results = Vec::with_capacity(groups.len());
 	for (faces, mat_idx) in groups {
 		let uv_names = mat_idx.map_or(&[][..], |i| mat_uv_names[i].as_slice());
@@ -2492,17 +3556,26 @@ fn build_usd_mesh(
 		let uv1_pv = uv_names
 			.get(1)
 			.and_then(|name| find_uv_primvar(layer, mesh_path, name));
+		let refined_uv0 = refinement
+			.as_ref()
+			.zip(uv0.as_ref())
+			.map(|(sub, pv)| sub.uv(pv));
+		let refined_uv1 = refinement
+			.as_ref()
+			.zip(uv1_pv.as_ref())
+			.map(|(sub, pv)| sub.uv(pv));
+		let uv0 = preview_uv(uv0, refined_uv0.as_ref());
+		let uv1_pv = preview_uv(uv1_pv, refined_uv1.as_ref());
 
 		let can_share_vertices = subsets.is_empty()
-			&& normals
-				.as_ref()
-				.is_none_or(|n| n.interp == Interp::Vertex && n.indices.is_none())
-			&& uv0
-				.as_ref()
-				.is_none_or(|u| u.interp == Interp::Vertex && u.indices.is_none())
-			&& uv1_pv
-				.as_ref()
-				.is_none_or(|u| u.interp == Interp::Vertex && u.indices.is_none());
+			&& normals.as_ref().is_none_or(|n| {
+				matches!(n.interp, Interp::Vertex | Interp::Varying) && n.indices.is_none()
+			}) && uv0
+			.as_ref()
+			.is_none_or(|u| matches!(u.interp, Interp::Vertex | Interp::Varying) && u.indices.is_none())
+			&& uv1_pv.as_ref().is_none_or(|u| {
+				matches!(u.interp, Interp::Vertex | Interp::Varying) && u.indices.is_none()
+			});
 
 		let mut vertices = Vec::new();
 		let mut indices = Vec::new();
@@ -2664,6 +3737,508 @@ fn build_usd_mesh(
 	Ok(results)
 }
 
+fn preview_uv<'a>(
+	cage: Option<Primvar2<'a>>,
+	preview: Option<&'a (Vec<[f32; 2]>, Interp)>,
+) -> Option<Primvar2<'a>> {
+	if let Some((values, interp)) = preview {
+		Some(Primvar2 {
+			values,
+			interp: *interp,
+			indices: None,
+		})
+	} else {
+		cage
+	}
+}
+
+// ── UsdGeom Points / BasisCurves triangle expansion ──────────────────────────
+//
+// The renderer is triangle-only: `Points` markers and `BasisCurves` ribbons
+// are CPU-expanded into `MeshData` at evaluation time. Expansion preserves
+// authored positions, widths, and (for curves) authored normals.
+
+/// Octahedron marker for `Points` — six shared vertices, eight triangles,
+/// smooth radial normals read as spheres in any lit mode.
+const POINT_MARKER_DIRS: [[f32; 3]; 6] = [
+	[1.0, 0.0, 0.0],
+	[-1.0, 0.0, 0.0],
+	[0.0, 1.0, 0.0],
+	[0.0, -1.0, 0.0],
+	[0.0, 0.0, 1.0],
+	[0.0, 0.0, -1.0],
+];
+const POINT_MARKER_TRIS: [[u32; 3]; 8] = [
+	[0, 2, 4],
+	[4, 2, 1],
+	[1, 2, 3],
+	[3, 2, 0],
+	[0, 4, 5],
+	[5, 4, 1],
+	[1, 5, 3],
+	[3, 5, 0],
+];
+/// Uniform subdivision count per cubic span (and per curve in `constant`
+/// width mode) — 8 keeps silhouette error small without exploding counts.
+const CURVE_SUBDIV: usize = 8;
+
+/// Expand a UsdGeom `Points` prim into a triangle mesh of octahedron
+/// markers. `display_color` is the `primvars:displayColor` array (empty,
+/// constant, or one entry per point). Returns `Ok(None)` when the prim
+/// has no `points` array.
+fn usd_points_to_mesh(
+	layer: &UsdLayer,
+	path: &str,
+	display_color: &[[f32; 3]],
+	total_verts: &mut usize,
+	total_indices: &mut usize,
+) -> Result<Option<MeshData>> {
+	let Some(points) = layer
+		.attr_value(path, "points")
+		.and_then(UsdValue::as_vec3_array)
+	else {
+		return Ok(None);
+	};
+	if points.is_empty() {
+		return Ok(None);
+	}
+	let widths = layer
+		.attr_value(path, "widths")
+		.and_then(UsdValue::as_f32_array)
+		.unwrap_or(&[]);
+	if !(widths.is_empty() || widths.len() == 1 || widths.len() == points.len()) {
+		return Err(invalid("USD Points widths length does not match points"));
+	}
+	if !(display_color.is_empty() || display_color.len() == 1 || display_color.len() == points.len())
+	{
+		return Err(invalid(
+			"USD Points displayColor length does not match points",
+		));
+	}
+	*total_verts = total_verts
+		.checked_add(points.len() * 6)
+		.filter(|&v| v <= OA_USD_MAX_VERTICES)
+		.ok_or_else(|| exhausted("USD vertex count exceeds budget"))?;
+	*total_indices = total_indices
+		.checked_add(points.len() * 24)
+		.filter(|&v| v <= OA_USD_MAX_INDICES)
+		.ok_or_else(|| exhausted("USD index count exceeds budget"))?;
+
+	let mut mesh = MeshData::default();
+	for (i, point) in points.iter().enumerate() {
+		let radius = (widths
+			.get(i)
+			.or_else(|| widths.first())
+			.copied()
+			.unwrap_or(1.0)
+			* 0.5)
+			.max(1.0e-4);
+		let base = mesh.vertices.len() as u32;
+		let color = display_color
+			.get(i)
+			.or_else(|| display_color.first())
+			.copied()
+			.unwrap_or([1.0; 3]);
+		for dir in POINT_MARKER_DIRS {
+			let offset = Vec3 {
+				x: dir[0] * radius,
+				y: dir[1] * radius,
+				z: dir[2] * radius,
+			};
+			mesh.vertices.push(MeshVertex {
+				position: Vec3 {
+					x: point[0] + offset.x,
+					y: point[1] + offset.y,
+					z: point[2] + offset.z,
+				},
+				normal: Vec3 {
+					x: dir[0],
+					y: dir[1],
+					z: dir[2],
+				},
+				uv: Vec2::default(),
+				color: Vec4 {
+					x: color[0],
+					y: color[1],
+					z: color[2],
+					w: 1.0,
+				},
+			});
+		}
+		for tri in POINT_MARKER_TRIS {
+			mesh.indices.extend(tri.iter().map(|i| base + i));
+		}
+	}
+	compute_bounds(&mut mesh);
+	Ok(Some(mesh))
+}
+
+/// Per-station record for one tessellated curve.
+#[derive(Clone)]
+struct CurveStation {
+	position: [f32; 3],
+	half_width: f32,
+	normal: Option<[f32; 3]>,
+	color: [f32; 3],
+}
+
+/// Uniform cubic basis weights for one span (control points `P0..P3`).
+fn usd_cubic_weights(basis: &str, t: f32) -> Option<[f32; 4]> {
+	let t2 = t * t;
+	let t3 = t2 * t;
+	Some(match basis {
+		"bezier" => {
+			let u = 1.0 - t;
+			[u * u * u, 3.0 * u * u * t, 3.0 * u * t2, t3]
+		}
+		"bspline" => [
+			(1.0 - t) * (1.0 - t) * (1.0 - t) / 6.0,
+			(3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+			(-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+			t3 / 6.0,
+		],
+		"catmullRom" => [
+			(-t3 + 2.0 * t2 - t) * 0.5,
+			(3.0 * t3 - 5.0 * t2 + 2.0) * 0.5,
+			(-3.0 * t3 + 4.0 * t2 + t) * 0.5,
+			(t3 - t2) * 0.5,
+		],
+		// `hermite`/`power` bases have no shared weight table (parameterized
+		// tangents / power form); unsupported bases error out earlier.
+		_ => return None,
+	})
+}
+
+/// Sample one curve's control points through its type/basis/wrap into
+/// stations. `widths`/`normals`/`display_color` index the curve's
+/// control-point range (each may be empty or hold a single constant entry).
+fn usd_curve_stations(
+	kind: &str,
+	basis: &str,
+	wrap: &str,
+	points: &[[f32; 3]],
+	widths: &[f32],
+	normals: Option<&[[f32; 3]]>,
+	display_color: &[[f32; 3]],
+) -> Result<Vec<CurveStation>> {
+	let vertex_width = |i: usize| {
+		widths
+			.get(i)
+			.or_else(|| widths.first())
+			.copied()
+			.unwrap_or(1.0)
+	};
+	let vertex_color = |i: usize| {
+		display_color
+			.get(i)
+			.or_else(|| display_color.first())
+			.copied()
+			.unwrap_or([1.0; 3])
+	};
+	let mut stations: Vec<CurveStation> = Vec::new();
+	let mut push = |position: [f32; 3], i: usize, n: Option<[f32; 3]>| {
+		stations.push(CurveStation {
+			position,
+			half_width: (vertex_width(i) * 0.5).max(1.0e-4),
+			normal: n,
+			color: vertex_color(i),
+		});
+	};
+	match kind {
+		"linear" => {
+			for (i, p) in points.iter().enumerate() {
+				push(*p, i, normals.map(|ns| ns[i]));
+			}
+			if wrap == "periodic" && stations.len() > 1 {
+				let first = stations[0].clone();
+				stations.push(first);
+			}
+		}
+		"cubic" => {
+			// pxr span rules: bezier consumes 4 points per span
+			// ((n−1) % 3 == 0); bspline/catmullRom slide a 4-point
+			// window (n ≥ 4). `periodic`/`pinned` wrap states degrade
+			// to the nonperiodic span set.
+			let span_count = match basis {
+				"bezier" => {
+					if points.len() < 4 || !(points.len() - 1).is_multiple_of(3) {
+						return Err(invalid(
+							"USD BasisCurves bezier vertex count must satisfy (n-1) % 3 == 0",
+						));
+					}
+					(points.len() - 1) / 3
+				}
+				"bspline" | "catmullRom" => {
+					if points.len() < 4 {
+						return Err(invalid("USD BasisCurves cubic needs >= 4 points"));
+					}
+					points.len() - 3
+				}
+				_ => return Err(invalid("USD BasisCurves basis is unsupported")),
+			};
+			for span in 0..span_count {
+				let ctrl = match basis {
+					"bezier" => span * 3,
+					_ => span,
+				};
+				for step in 0..=CURVE_SUBDIV {
+					// Share the span-end station between adjacent spans.
+					if span > 0 && step == 0 {
+						continue;
+					}
+					let t = step as f32 / CURVE_SUBDIV as f32;
+					let w = usd_cubic_weights(basis, t)
+						.ok_or_else(|| invalid("USD BasisCurves basis is unsupported"))?;
+					let mut pos = [0.0_f32; 3];
+					let mut wid = 0.0_f32;
+					let mut nrm = [0.0_f32; 3];
+					let mut col = [0.0_f32; 3];
+					for (k, &wk) in w.iter().enumerate() {
+						let ci = (ctrl + k).min(points.len() - 1);
+						for c in 0..3 {
+							pos[c] += wk * points[ci][c];
+						}
+						wid += wk * vertex_width(ci);
+						if let Some(ns) = normals {
+							for c in 0..3 {
+								nrm[c] += wk * ns[ci][c];
+							}
+						}
+						if !display_color.is_empty() {
+							let vc = vertex_color(ci);
+							for c in 0..3 {
+								col[c] += wk * vc[c];
+							}
+						} else {
+							col = [1.0; 3];
+						}
+					}
+					stations.push(CurveStation {
+						position: pos,
+						half_width: (wid * 0.5).max(1.0e-4),
+						normal: normals.map(|_| nrm),
+						color: col,
+					});
+				}
+			}
+		}
+		_ => return Err(invalid("USD BasisCurves type is unsupported")),
+	}
+	Ok(stations)
+}
+
+/// A perpendicular to `t` chosen from the least-aligned axis.
+fn perpendicular_of(t: Vec3) -> Vec3 {
+	let axis = if t.x.abs() < 0.9 {
+		Vec3 {
+			x: 1.0,
+			y: 0.0,
+			z: 0.0,
+		}
+	} else {
+		Vec3 {
+			x: 0.0,
+			y: 1.0,
+			z: 0.0,
+		}
+	};
+	t.cross(axis).try_normalized().unwrap_or(Vec3 {
+		x: 0.0,
+		y: 1.0,
+		z: 0.0,
+	})
+}
+
+/// Expand a UsdGeom `BasisCurves` prim into ribbon-strip triangles: two
+/// vertices per station (`p ± side·half_width`), one quad per segment.
+/// Authored `normals` orient the ribbon; otherwise a parallel-transported
+/// frame keeps the strip stable.
+fn usd_basis_curves_to_mesh(
+	layer: &UsdLayer,
+	path: &str,
+	display_color: &[[f32; 3]],
+	total_verts: &mut usize,
+	total_indices: &mut usize,
+) -> Result<Option<MeshData>> {
+	let Some(points) = layer
+		.attr_value(path, "points")
+		.and_then(UsdValue::as_vec3_array)
+	else {
+		return Ok(None);
+	};
+	let Some(counts) = layer
+		.attr_value(path, "curveVertexCounts")
+		.and_then(UsdValue::as_int_array)
+	else {
+		return Ok(None);
+	};
+	if points.is_empty() || counts.is_empty() {
+		return Ok(None);
+	}
+	let kind = layer
+		.attr_value(path, "type")
+		.and_then(UsdValue::as_str)
+		.unwrap_or("cubic");
+	let basis = layer
+		.attr_value(path, "basis")
+		.and_then(UsdValue::as_str)
+		.unwrap_or("bezier");
+	let wrap = layer
+		.attr_value(path, "wrap")
+		.and_then(UsdValue::as_str)
+		.unwrap_or("nonperiodic");
+	let all_widths = layer
+		.attr_value(path, "widths")
+		.and_then(UsdValue::as_f32_array)
+		.unwrap_or(&[]);
+	let all_normals = layer
+		.attr_value(path, "normals")
+		.and_then(UsdValue::as_vec3_array);
+
+	let mut curves = Vec::with_capacity(counts.len());
+	let mut offset = 0usize;
+	for &count in counts {
+		let count = usize::try_from(count)
+			.map_err(|_| invalid("USD BasisCurves curveVertexCounts out of range"))?;
+		if offset + count > points.len() {
+			return Err(invalid("USD BasisCurves curveVertexCounts exceed points"));
+		}
+		let cp = &points[offset..offset + count];
+		if !(all_widths.is_empty() || all_widths.len() == 1 || all_widths.len() == points.len()) {
+			return Err(invalid(
+				"USD BasisCurves widths length does not match points",
+			));
+		}
+		let widths = if all_widths.len() == points.len() {
+			&all_widths[offset..offset + count]
+		} else {
+			all_widths
+		};
+		let normals = all_normals.map(|ns| {
+			if ns.len() == points.len() {
+				&ns[offset..offset + count]
+			} else {
+				ns
+			}
+		});
+		if let Some(ns) = normals
+			&& !(ns.is_empty() || ns.len() == count)
+		{
+			return Err(invalid(
+				"USD BasisCurves normals length does not match points",
+			));
+		}
+		let colors = if display_color.len() == points.len() {
+			&display_color[offset..offset + count]
+		} else if display_color.is_empty() || display_color.len() == 1 {
+			display_color
+		} else {
+			return Err(invalid(
+				"USD BasisCurves displayColor length does not match points",
+			));
+		};
+		curves.push(usd_curve_stations(
+			kind, basis, wrap, cp, widths, normals, colors,
+		)?);
+		offset += count;
+	}
+	if offset != points.len() {
+		return Err(invalid(
+			"USD BasisCurves curveVertexCounts do not cover points",
+		));
+	}
+
+	let vert_total: usize = curves.iter().map(|c| c.len() * 2).sum();
+	let index_total: usize = curves.iter().map(|c| c.len().saturating_sub(1) * 6).sum();
+	*total_verts = total_verts
+		.checked_add(vert_total)
+		.filter(|&v| v <= OA_USD_MAX_VERTICES)
+		.ok_or_else(|| exhausted("USD vertex count exceeds budget"))?;
+	*total_indices = total_indices
+		.checked_add(index_total)
+		.filter(|&v| v <= OA_USD_MAX_INDICES)
+		.ok_or_else(|| exhausted("USD index count exceeds budget"))?;
+
+	let mut mesh = MeshData::default();
+	for stations in &curves {
+		if stations.len() < 2 {
+			continue;
+		}
+		let n = stations.len();
+		let mut carry: Option<Vec3> = None;
+		let base = mesh.vertices.len() as u32;
+		let mut arc = 0.0_f32;
+		for i in 0..n {
+			let p = Vec3 {
+				x: stations[i].position[0],
+				y: stations[i].position[1],
+				z: stations[i].position[2],
+			};
+			let prev = Vec3 {
+				x: stations[i.saturating_sub(1)].position[0],
+				y: stations[i.saturating_sub(1)].position[1],
+				z: stations[i.saturating_sub(1)].position[2],
+			};
+			let next_i = (i + 1).min(n - 1);
+			let next = Vec3 {
+				x: stations[next_i].position[0],
+				y: stations[next_i].position[1],
+				z: stations[next_i].position[2],
+			};
+			if i > 0 {
+				arc += (p - prev).length();
+			}
+			let tangent = (next - prev).try_normalized().unwrap_or(Vec3 {
+				x: 0.0,
+				y: 0.0,
+				z: 1.0,
+			});
+			// Authored normals orient the ribbon; otherwise parallel
+			// transport the previous normal onto the new tangent plane.
+			let normal = stations[i]
+				.normal
+				.map(|ns| Vec3 {
+					x: ns[0],
+					y: ns[1],
+					z: ns[2],
+				})
+				.and_then(|v| v.try_normalized())
+				.or(carry)
+				.map(|n| {
+					(n - tangent * n.dot(tangent))
+						.try_normalized()
+						.unwrap_or_else(|| perpendicular_of(tangent))
+				})
+				.unwrap_or_else(|| perpendicular_of(tangent));
+			carry = Some(normal);
+			let side = tangent.cross(normal).try_normalized().unwrap_or(normal);
+			let hw = stations[i].half_width;
+			let col = stations[i].color;
+			for (sign, v) in [(1.0_f32, 1.0_f32), (-1.0_f32, 0.0_f32)] {
+				mesh.vertices.push(MeshVertex {
+					position: p + side * (sign * hw),
+					normal,
+					uv: Vec2 { x: arc, y: v },
+					color: Vec4 {
+						x: col[0],
+						y: col[1],
+						z: col[2],
+						w: 1.0,
+					},
+				});
+			}
+		}
+		for i in 0..n - 1 {
+			let a = base + (i as u32) * 2;
+			mesh
+				.indices
+				.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 3, a + 2]);
+		}
+	}
+	compute_bounds(&mut mesh);
+	Ok(Some(mesh))
+}
+
 // ── Texture channel synthesis helpers ────────────────────────────────────────
 
 fn sample_offset(img: &DecodedImage, x: usize, y: usize, width: usize, height: usize) -> usize {
@@ -2732,13 +4307,13 @@ fn synth_base_color_opacity(
 }
 
 fn synth_orm(
-	rough: Option<(&DecodedImage, Channel, f32, f32)>,
+	rough: Option<(&DecodedImage, ScalarSample)>,
 	rough_factor: f32,
-	metal: Option<(&DecodedImage, Channel, f32, f32)>,
+	metal: Option<(&DecodedImage, ScalarSample)>,
 	metal_factor: f32,
 ) -> DecodedImage {
-	let (w0, h0) = rough.map_or((1, 1), |(i, _, _, _)| (i.width, i.height));
-	let (w1, h1) = metal.map_or((1, 1), |(i, _, _, _)| (i.width, i.height));
+	let (w0, h0) = rough.map_or((1, 1), |(i, _)| (i.width, i.height));
+	let (w1, h1) = metal.map_or((1, 1), |(i, _)| (i.width, i.height));
 	let width = w0.max(w1);
 	let height = h0.max(h1);
 	let (wu, hu) = (width as usize, height as usize);
@@ -2746,20 +4321,13 @@ fn synth_orm(
 	for y in 0..hu {
 		for x in 0..wu {
 			let dst = (y * wu + x) * 4;
-			let r = if let Some((img, ch, s, b)) = rough {
-				let off = sample_offset(img, x, y, wu, hu);
-				(ch.sample_linear_u8(&img.rgba, off) * s + b) * rough_factor
-			} else {
-				rough_factor
+			let value = |source: Option<(&DecodedImage, ScalarSample)>, fallback| {
+				source.map_or(fallback, |(img, sample)| {
+					sample.sample(&img.rgba, sample_offset(img, x, y, wu, hu))
+				})
 			};
-			let m = if let Some((img, ch, s, b)) = metal {
-				let off = sample_offset(img, x, y, wu, hu);
-				(ch.sample_linear_u8(&img.rgba, off) * s + b) * metal_factor
-			} else {
-				metal_factor
-			};
-			rgba[dst + 1] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-			rgba[dst + 2] = (m.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+			rgba[dst + 1] = unorm8(value(rough, rough_factor));
+			rgba[dst + 2] = unorm8(value(metal, metal_factor));
 		}
 	}
 	DecodedImage {
@@ -2774,19 +4342,15 @@ fn synth_orm(
 	}
 }
 
-fn synth_occlusion_swizzle(src: &DecodedImage, ch: Channel) -> DecodedImage {
+fn unorm8(value: f32) -> u8 {
+	(value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn synth_occlusion(src: &DecodedImage, sample: ScalarSample) -> DecodedImage {
 	let mut rgba = src.rgba.clone();
 	for px in rgba.as_chunks_mut::<4>().0 {
-		let val = match ch {
-			Channel::R | Channel::Rgb => px[0],
-			Channel::G => px[1],
-			Channel::B => px[2],
-			Channel::A => px[3],
-		};
-		px[0] = val;
-		px[1] = val;
-		px[2] = val;
-		px[3] = 255;
+		let value = unorm8(sample.sample(px, 0));
+		*px = [value, value, value, 255];
 	}
 	DecodedImage {
 		usage: ImageUsage {
@@ -2914,6 +4478,12 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn resolve_disk_asset(root: &Path, asset_path: &str) -> Result<Option<Vec<u8>>> {
+	resolve_disk_asset_path(root, asset_path)?
+		.map(|path| read_bounded(&path))
+		.transpose()
+}
+
+fn resolve_disk_asset_path(root: &Path, asset_path: &str) -> Result<Option<PathBuf>> {
 	let rel = PathBuf::from(normalize_entry_path(asset_path));
 	if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
 		return Err(invalid("USD asset path must be a plain relative path"));
@@ -2925,8 +4495,58 @@ fn resolve_disk_asset(root: &Path, asset_path: &str) -> Result<Option<Vec<u8>>> 
 	if !canonical.starts_with(root) {
 		return Err(invalid("USD asset path escapes the layer directory"));
 	}
-	Ok(Some(read_bounded(&canonical)?))
+	Ok(Some(canonical))
 }
+
+/// Rewrite `SceneLight::Dome` texture paths through `resolve` so importers
+/// can hand the viewer a filesystem path (dome decode goes through
+/// `oiiotool` on a real file).
+fn resolve_dome_textures(scene: &mut Scene, mut resolve: impl FnMut(&str) -> Option<String>) {
+	for light in &mut scene.lights {
+		if let SceneLight::Dome {
+			texture: Some(texture),
+			..
+		} = light
+			&& let Some(resolved) = resolve(texture)
+		{
+			*texture = resolved;
+		}
+	}
+}
+
+/// Extract a package-embedded dome texture to a content-keyed cache file and
+/// return its path. Re-extraction is skipped while the cached copy exists.
+fn extract_dome_texture(asset_path: &str, bytes: &[u8]) -> Option<String> {
+	let cache_base = std::env::var_os("XDG_CACHE_HOME")
+		.filter(|val| !val.is_empty())
+		.map(PathBuf::from)
+		.or_else(|| {
+			std::env::var_os("HOME")
+				.filter(|val| !val.is_empty())
+				.map(|home| PathBuf::from(home).join(".cache"))
+		})?;
+	let dir = cache_base.join("oa").join("usdz-dome");
+	use std::hash::{Hash, Hasher};
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	bytes.hash(&mut hasher);
+	asset_path.hash(&mut hasher);
+	let extension = Path::new(asset_path)
+		.extension()
+		.and_then(|ext| ext.to_str())
+		.unwrap_or("exr");
+	let file = dir.join(format!("{:016x}.{extension}", hasher.finish()));
+	if !file.is_file() {
+		std::fs::create_dir_all(&dir).ok()?;
+		std::fs::write(&file, bytes).ok()?;
+	}
+	file.to_str().map(str::to_owned)
+}
+
+/// USD `DistantLight` intensity is a unitless multiplier — map `1.0` to a
+/// studio-key-order illuminance so authored lights land in the directional
+/// slots in the same lux unit as the Physical sun and the studio rig.
+/// `usd_export` divides by the same factor on emit.
+pub(crate) const USD_DIR_LUX_SCALE: f32 = 1000.0;
 
 fn invalid(msg: &str) -> Error {
 	Error::invalid_argument(format!("USD: {msg}"))

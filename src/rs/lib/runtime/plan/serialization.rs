@@ -194,6 +194,13 @@ fn write_executable_graph(plan: &ExecutionPlan, out: &mut DescriptorWriter) -> R
 		out.u64(contract);
 		let node = match graph_node {
 			GraphNode::Compute(node) => node,
+			// Render-side nodes never enter captured plans — scene frames are
+			// recorded directly, not serialized.
+			GraphNode::CustomCompute(_) | GraphNode::Scene(_) => {
+				return Err(Error::internal(
+					"render pass nodes cannot appear in a serialized execution plan",
+				));
+			}
 			GraphNode::BufferCopy(copy) => {
 				// Compute kernel IDs occupy the u16 range in the v1 descriptor.
 				out.u32(u32::MAX);

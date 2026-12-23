@@ -10,7 +10,7 @@ fn node(id: u64, parent: u64) -> SceneNode {
 		parent: SceneNodeId(parent),
 		mesh: SceneMeshId(0),
 		material: None,
-		local_transform: Transform::default(),
+		local_transform: Transform::new(),
 		visible: true,
 	}
 }
@@ -86,14 +86,14 @@ fn gizmo_proposes_reversible_transforms() {
 		100.0,
 	);
 	let rect = PixelRect::new(0, 0, 960, 640);
-	let original = Transform::default();
+	let original = Transform::new();
 	for (mode, start_offset, end_offset) in [
 		(ViewportTool::Translate, [0.0, 0.0], [55.0, -25.0]),
 		(ViewportTool::Rotate, [97.4, 0.0], [0.0, -97.4]),
 		(ViewportTool::Rotate, [0.0, 0.0], [42.0, -32.0]),
 		(ViewportTool::Scale, [0.0, 0.0], [45.0, -12.0]),
 	] {
-		let mut tool = TransformGizmo::default();
+		let mut tool = TransformGizmoTool::default();
 		let mut scene = Scene {
 			nodes: vec![node(17, 0), node(34, 17)],
 			..Default::default()
@@ -106,7 +106,7 @@ fn gizmo_proposes_reversible_transforms() {
 			rect,
 			scale: 1.0,
 		};
-		let pivot = TransformGizmo::compute_frame(view, &parent_indices(&scene))
+		let pivot = TransformGizmoTool::compute_frame(view, &parent_indices(&scene))
 			.unwrap()
 			.screen_pivot;
 		let start = [pivot[0] + start_offset[0], pivot[1] + start_offset[1]];
@@ -151,7 +151,7 @@ fn gizmo_draws_into_the_oa_compositor() -> oa::Result<()> {
 	let mut ui = oa::Ui::init(&runtime, rect.w, rect.h)?;
 	let mut atlas = None;
 	let font = ui.imgui_font(&mut atlas, 12.0)?;
-	let camera = Camera::default();
+	let camera = Camera::new();
 	let scene = Scene {
 		nodes: vec![node(17, 0)],
 		..Default::default()
@@ -162,7 +162,7 @@ fn gizmo_draws_into_the_oa_compositor() -> oa::Result<()> {
 		framebuffer_scale: [1.0; 2],
 	};
 	let mut context = Context::new("gizmo-test");
-	let mut tool = TransformGizmo::default();
+	let mut tool = TransformGizmoTool::default();
 	let mut draw = |mode| -> oa::Result<Vec<u8>> {
 		ui.begin_frame(16.0);
 		let mut frame = context.frame(display, Rect::new([0.0; 2], display.size));
@@ -179,7 +179,7 @@ fn gizmo_draws_into_the_oa_compositor() -> oa::Result<()> {
 		ui.end_frame();
 		ui.render_rgba8()
 	};
-	let blank = draw(ViewportTool::Orbit)?;
+	let blank = draw(ViewportTool::Navigate)?;
 	for mode in [
 		ViewportTool::Translate,
 		ViewportTool::Rotate,

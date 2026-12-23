@@ -28,13 +28,17 @@ fn node(id: u64, mesh: u64, transform: Transform, visible: bool) -> SceneNode {
 
 fn single_cube_scene() -> Scene {
 	Scene {
+		stage_root: None,
 		meshes: vec![SceneMesh {
 			id: SceneMeshId(1),
 			name: "cube".into(),
 			data: cube_mesh(),
 		}],
 		materials: vec![],
-		nodes: vec![node(1, 1, Transform::default(), true)],
+		nodes: vec![node(1, 1, Transform::new(), true)],
+		cameras: Vec::new(),
+		lights: Vec::new(),
+		default_camera: None,
 	}
 }
 
@@ -93,7 +97,7 @@ fn pick_rejects_hits_behind_the_origin() {
 fn pick_returns_the_nearest_node() {
 	let mut scene = single_cube_scene();
 	// Second cube translated further down -Z; the front cube must win.
-	let mut far = Transform::default();
+	let mut far = Transform::new();
 	far.set_position(Vec3 {
 		x: 0.0,
 		y: 0.0,
@@ -113,7 +117,7 @@ fn pick_returns_the_nearest_node() {
 #[test]
 fn pick_respects_node_translation() {
 	let mut scene = single_cube_scene();
-	let mut offset = Transform::default();
+	let mut offset = Transform::new();
 	offset.set_position(Vec3 {
 		x: 0.0,
 		y: 0.0,
@@ -135,7 +139,7 @@ fn pick_respects_node_translation() {
 fn pick_scales_distances_in_world_units() {
 	let mut scene = single_cube_scene();
 	// Double the cube along Z: the +Z face moves to z = 2.
-	let mut scaled = Transform::default();
+	let mut scaled = Transform::new();
 	scaled.set_scale(Vec3 {
 		x: 1.0,
 		y: 1.0,
@@ -155,13 +159,17 @@ fn pick_scales_distances_in_world_units() {
 #[test]
 fn pick_skips_invisible_nodes() {
 	let scene = Scene {
+		stage_root: None,
+		default_camera: None,
 		meshes: vec![SceneMesh {
 			id: SceneMeshId(1),
 			name: "cube".into(),
 			data: cube_mesh(),
 		}],
 		materials: vec![],
-		nodes: vec![node(1, 1, Transform::default(), false)],
+		nodes: vec![node(1, 1, Transform::new(), false)],
+		cameras: Vec::new(),
+		lights: Vec::new(),
 	};
 	assert!(
 		pick_node(
@@ -184,7 +192,7 @@ fn pick_skips_nodes_hidden_by_parent() {
 		parent: SceneNodeId(0),
 		mesh: SceneMeshId(0),
 		material: None,
-		local_transform: Transform::default(),
+		local_transform: Transform::new(),
 		visible: false,
 	});
 	assert!(
@@ -211,6 +219,102 @@ fn pick_reports_barycentric_and_triangle() {
 	assert!(hit.barycentric.x >= 0.0 && hit.barycentric.y >= 0.0);
 	assert!(hit.barycentric.x + hit.barycentric.y <= 1.0 + 1e-6);
 	assert!(hit.triangle < 12);
+}
+
+#[test]
+fn pick_uses_cached_blas_bvh_for_high_poly_mesh() {
+	// 12x16 subdivided UV sphere = 384 triangles (> MESH_BVH_THRESHOLD),
+	// exercising cached per-mesh BLAS BVH construction, cache hits, and
+	// front-to-back node pruning.
+	let stacks = 12usize;
+	let slices = 16usize;
+	let mut vertices = Vec::new();
+	let mut indices = Vec::new();
+	for s in 0..=stacks {
+		let phi = std::f32::consts::PI * (s as f32 / stacks as f32);
+		let y = phi.cos();
+		let r = phi.sin();
+		for k in 0..=slices {
+			let theta = std::f32::consts::TAU * (k as f32 / slices as f32);
+			let pos = Vec3 {
+				x: r * theta.cos(),
+				y,
+				z: r * theta.sin(),
+			};
+			vertices.push(oa::render::MeshVertex {
+				position: pos,
+				normal: pos,
+				uv: oa::vlm::Vec2 { x: 0.0, y: 0.0 },
+				color: oa::vlm::Vec4 {
+					x: 1.0,
+					y: 1.0,
+					z: 1.0,
+					w: 1.0,
+				},
+			});
+		}
+	}
+	let ring = (slices + 1) as u32;
+	for s in 0..stacks as u32 {
+		for k in 0..slices as u32 {
+			let i0 = s * ring + k;
+			let i1 = i0 + 1;
+			let i2 = i0 + ring;
+			let i3 = i2 + 1;
+			indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+		}
+	}
+	let mut sphere = MeshData {
+		vertices,
+		indices,
+		..MeshData::default()
+	};
+	oa::render::compute_bounds(&mut sphere);
+	assert!(sphere.indices.len() / 3 >= 64);
+	let mut back_tr = Transform::new();
+	back_tr.set_position(Vec3 {
+		x: 0.0,
+		y: 0.0,
+		z: -3.0,
+	});
+	let scene = Scene {
+		meshes: vec![SceneMesh {
+			id: SceneMeshId(1),
+			name: "sphere".into(),
+			data: sphere,
+		}],
+		nodes: vec![
+			node(1, 1, Transform::new(), true),
+			node(2, 1, back_tr, true),
+		],
+		..Scene::default()
+	};
+	// First ray builds BLAS BVH; second ray reuses cached BVH and must agree identically.
+	let r = ray(0.15, -0.1, 5.0, 0.0, 0.0, -1.0);
+	let hit1 = pick_node(&scene, r, INVERSE_TOLERANCE).expect("front sphere hit");
+	let hit2 = pick_node(&scene, r, INVERSE_TOLERANCE).expect("cached front sphere hit");
+	assert_eq!(hit1.node, 0);
+	assert_eq!(hit1.triangle, hit2.triangle);
+	assert!((hit1.distance - hit2.distance).abs() < 1e-6);
+	// Sphere radius 1 at origin: surface hit from z=5 at (0.15,-0.1) is near z = sqrt(1 - 0.0325) ~= 0.9836.
+	assert!((hit1.point.z - (1.0f32 - 0.15 * 0.15 - 0.1 * 0.1).sqrt()).abs() < 0.05);
+	// Off-sphere miss.
+	assert!(
+		pick_node(
+			&scene,
+			ray(2.0, 0.0, 5.0, 0.0, 0.0, -1.0),
+			INVERSE_TOLERANCE
+		)
+		.is_none()
+	);
+	// Ray from behind hits back sphere (node 1) first.
+	let back_hit = pick_node(
+		&scene,
+		ray(0.0, 0.0, -8.0, 0.0, 0.0, 1.0),
+		INVERSE_TOLERANCE,
+	)
+	.expect("back hit");
+	assert_eq!(back_hit.node, 1);
 }
 
 // ── Camera::try_view_ray ──────────────────────────────────────────────────────

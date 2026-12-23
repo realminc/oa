@@ -444,11 +444,10 @@ fn validate_range(size: usize, offset: usize, length: usize) -> Result<()> {
 	Ok(())
 }
 
-/// Host-visible, persistently mapped buffer for mesh vertex or index data.
+/// Host-visible, persistently mapped buffer for graphics inputs.
 ///
-/// Mesh buffers are bound with `vkCmdBindVertexBuffers` /
-/// `vkCmdBindIndexBuffer` and never enter the bindless descriptor heap —
-/// they are not storage buffers and are not accessed by compute shaders.
+/// These buffers are used for vertex and index fetch or graphics uniforms.
+/// They do not enter the bindless descriptor heap or serve as compute outputs.
 ///
 /// Donor: `oa::MeshBuffer` / `oa::FnMesh`.
 pub(crate) struct MeshBuffer {
@@ -460,8 +459,14 @@ pub(crate) struct MeshBuffer {
 	pub(crate) capacity: usize,
 }
 
+// SAFETY: `MeshBuffer` owns a VMA allocation and `vk::Buffer` destroyed through
+// thread-safe `Device::allocator()`; shared `Arc<MeshBuffer>` references only
+// retain immutable GPU-side storage until submission retirement.
+unsafe impl Send for MeshBuffer {}
+unsafe impl Sync for MeshBuffer {}
+
 impl MeshBuffer {
-	/// Allocate a host-visible, persistently mapped vertex or index buffer.
+	/// Allocate a host-visible, persistently mapped graphics buffer.
 	pub(in crate::runtime) fn new(
 		device: &Arc<Device>,
 		size: usize,
@@ -522,26 +527,126 @@ impl MeshBuffer {
 		})
 	}
 
-	/// Write `data` into the mapped buffer at offset 0 and flush.
-	pub(crate) fn write_and_flush(&self, data: &[u8]) -> Result<()> {
-		if data.len() > self.capacity {
+	/// Allocate a device-local graphics buffer (no host mapping) populated via
+	/// GPU transfer commands (`TRANSFER_DST_BIT` is added automatically).
+	pub(in crate::runtime) fn new_device_local(
+		device: &Arc<Device>,
+		size: usize,
+		usage: vk::BufferUsageFlags,
+	) -> Result<Self> {
+		if size == 0 {
+			return Err(Error::invalid_argument("MeshBuffer size must be non-zero"));
+		}
+		let device_size = u64::try_from(size)
+			.map_err(|_| Error::invalid_argument("geometry buffer size exceeds u64"))?;
+		let buf_info = vk::BufferCreateInfo::new()
+			.set_size(device_size)
+			.set_usage(usage | vk::BufferUsageFlagBits::TRANSFER_DST_BIT)
+			.set_sharing_mode(vk::SharingMode::EXCLUSIVE);
+		let alloc_info = vk::mem::AllocationCreateInfo::new()
+			.set_usage(vk::mem::MemoryUsage::PreferDevice)
+			.set_required_flags(vk::MemoryPropertyFlagBits::DEVICE_LOCAL_BIT);
+		// SAFETY: create structures are initialized and `device` retains VMA/device lifetime.
+		let (handle, allocation) = unsafe {
+			device
+				.allocator()
+				.with_allocator(|a| a.create_buffer_with_options(&buf_info, &alloc_info))
+		}
+		.map_err(|s| Error::backend_failure("Vulkan", "device-local geometry buffer allocation", s))?
+		.map_err(|s| Error::backend_failure("Vulkan", "device-local geometry buffer allocation", s))?;
+		Ok(Self {
+			device: device.clone(),
+			handle,
+			allocation: Some(allocation),
+			mapped_ptr: std::ptr::null_mut(),
+			capacity: size,
+		})
+	}
+
+	/// Write `data` into the mapped buffer at `offset` without flushing.
+	pub(crate) fn write_at_offset(&self, offset: usize, data: &[u8]) -> Result<()> {
+		if self.mapped_ptr.is_null() {
+			return Err(Error::failed_precondition(
+				"cannot host-write a device-local MeshBuffer",
+			));
+		}
+		let end = offset
+			.checked_add(data.len())
+			.ok_or_else(|| Error::out_of_range("mesh write offset overflow"))?;
+		if end > self.capacity {
 			return Err(Error::invalid_argument("mesh data exceeds buffer capacity"));
 		}
-		// SAFETY: mapped_ptr is valid for `capacity` bytes for the lifetime of
-		// this buffer, and data fits within that range.
+		// SAFETY: mapped_ptr is valid for `capacity` bytes and `[offset..end]` fits within it.
 		unsafe {
-			std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped_ptr, data.len());
+			crate::core::memory::copy_streaming_to_ptr(
+				self.mapped_ptr.add(offset),
+				data.as_ptr(),
+				data.len(),
+			);
+		}
+		Ok(())
+	}
+
+	/// Flush `[offset..offset + len]` of a host-visible mapped buffer.
+	pub(crate) fn flush_range(&self, offset: usize, len: usize) -> Result<()> {
+		if self.mapped_ptr.is_null() {
+			return Err(Error::failed_precondition(
+				"cannot flush a device-local MeshBuffer",
+			));
 		}
 		let alloc = self.allocation.as_ref().expect("mesh allocation live");
-		let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+		let offset = u64::try_from(offset).unwrap_or(u64::MAX);
+		let size = u64::try_from(len).unwrap_or(u64::MAX);
 		unsafe {
 			self
 				.device
 				.allocator()
-				.with_allocator(|a| a.flush(alloc, 0, size))
+				.with_allocator(|a| a.flush(alloc, offset, size))
 		}
 		.map_err(|s| Error::backend_failure("Vulkan", "mesh buffer flush", s))?
 		.map_err(|s| Error::backend_failure("Vulkan", "mesh buffer flush", s))
+	}
+
+	/// Write `data` into the mapped buffer at offset 0 and flush.
+	pub(crate) fn write_and_flush(&self, data: &[u8]) -> Result<()> {
+		self.write_at_offset(0, data)?;
+		self.flush_range(0, data.len())
+	}
+
+	/// Write `data` into the mapped buffer at `offset` and flush that range.
+	pub(crate) fn write_at_and_flush(&self, offset: usize, data: &[u8]) -> Result<()> {
+		self.write_at_offset(offset, data)?;
+		self.flush_range(offset, data.len())
+	}
+
+	/// Invalidate `[0..out.len()]` and copy bytes out of a host-visible mapped
+	/// buffer. Caller guarantees the GPU is not concurrently writing the range.
+	pub(crate) fn read_prefix(&self, out: &mut [u8]) -> Result<()> {
+		if self.mapped_ptr.is_null() {
+			return Err(Error::failed_precondition(
+				"cannot host-read a device-local MeshBuffer",
+			));
+		}
+		if out.len() > self.capacity {
+			return Err(Error::invalid_argument(
+				"read size exceeds MeshBuffer capacity",
+			));
+		}
+		let alloc = self.allocation.as_ref().expect("mesh allocation live");
+		let size = u64::try_from(out.len()).unwrap_or(u64::MAX);
+		unsafe {
+			self
+				.device
+				.allocator()
+				.with_allocator(|a| a.invalidate(alloc, 0, size))
+		}
+		.map_err(|s| Error::backend_failure("Vulkan", "mesh buffer invalidate", s))?
+		.map_err(|s| Error::backend_failure("Vulkan", "mesh buffer invalidate", s))?;
+		// SAFETY: mapped_ptr is valid for `capacity` bytes and `out.len() <= capacity`.
+		unsafe {
+			std::ptr::copy_nonoverlapping(self.mapped_ptr, out.as_mut_ptr(), out.len());
+		}
+		Ok(())
 	}
 
 	pub(crate) const fn raw(&self) -> vk::Buffer {
@@ -553,7 +658,7 @@ impl Drop for MeshBuffer {
 	fn drop(&mut self) {
 		if let Some(mut a) = self.allocation.take() {
 			let _ = // SAFETY: buffer was created from this device's allocator and is no
-			// longer in use (the renderer waited for the producer event before drop).
+			// longer in use (submitted frames retain it through producer completion).
 			unsafe { self.device.allocator().with_allocator(|allocator| allocator.destroy_buffer(self.handle, &mut a)) };
 		}
 	}

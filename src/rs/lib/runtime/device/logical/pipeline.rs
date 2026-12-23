@@ -8,6 +8,10 @@ use super::super::physical::DeviceLimits;
 pub(crate) mod render;
 pub(crate) mod ui;
 
+pub(crate) const SURFACE_INSTANCE_STRIDE: usize = 96;
+pub(crate) const OVERLAY_VERTEX_STRIDE: usize = 36;
+pub(crate) const OVERLAY_INSTANCE_STRIDE: usize = 80;
+
 // ── Graphics pipeline descriptors ────────────────────────────────────────────
 
 /// Push-constant block contract for an owned pipeline layout.
@@ -42,8 +46,11 @@ pub(crate) enum GraphicsVertexInput {
 	/// MeshVertex, all four attributes: position(0,f3,off0), normal(1,f3,off12),
 	/// uv(2,f2,off24), color(3,f4,off32) — packed stride 56.
 	MeshVertex,
-	/// Surface PBR vertex: MeshVertex + secondary UV uv1(4,f2,off48) — stride 56.
+	/// Surface vertex with secondary UVs and a per-instance affine/normal binding.
 	SurfaceVertex,
+	/// Instanced 3D viewport overlay vertex (position, normal, bary) + per-instance
+	/// transform & color binding.
+	OverlayInstanced,
 	/// Vertex-color lit variant: position(0,f3,off0), normal(1,f3,off12),
 	/// color(2,f4,off32) — packed stride 56. The lit shader skips uv attributes
 	/// and reads vertex color at location 2.
@@ -96,7 +103,7 @@ pub(crate) struct GraphicsPipelineDesc {
 	pub(crate) name: &'static str,
 	/// SPIR-V bytes for the vertex stage.
 	pub(crate) vertex_spv: &'static [u8],
-	/// SPIR-V bytes for the fragment stage.
+	/// SPIR-V bytes for the fragment stage; empty for depth-only vertex passes.
 	pub(crate) fragment_spv: &'static [u8],
 	/// Owned or borrowed pipeline layout.
 	pub(crate) layout: GraphicsLayoutSource,
@@ -104,6 +111,8 @@ pub(crate) struct GraphicsPipelineDesc {
 	pub(crate) vertex: GraphicsVertexInput,
 	/// Mesh assembly before rasterization.
 	pub(crate) topology: vk::PrimitiveTopology,
+	/// Hardware face culling mode (`NONE` or `BACK_BIT`).
+	pub(crate) cull_mode: vk::CullModeFlags,
 	/// Depth test/write behavior.
 	pub(crate) depth: GraphicsDepth,
 	/// Color-attachment blend state.
@@ -113,6 +122,9 @@ pub(crate) struct GraphicsPipelineDesc {
 	/// Optional second color attachment format (e.g. G-buffer MRT); `UNDEFINED`
 	/// for single-color and depth-only passes.
 	pub(crate) secondary_color_format: vk::Format,
+	/// Optional third color attachment format (e.g. HDR + G-buffer MRT);
+	/// `UNDEFINED` for 0-, 1-, and 2-color passes.
+	pub(crate) tertiary_color_format: vk::Format,
 	/// Depth attachment format; `UNDEFINED` when the pass has no depth target.
 	pub(crate) depth_format: vk::Format,
 	pub(crate) samples: vk::SampleCountFlags,
@@ -153,6 +165,50 @@ impl GraphicsPipeline {
 		cache: vk::PipelineCache,
 		desc: &GraphicsPipelineDesc,
 	) -> Result<Self> {
+		let vert_words = decode_spirv_bytes(desc.vertex_spv)?;
+		let frag_words = if desc.fragment_spv.is_empty() {
+			None
+		} else {
+			Some(decode_spirv_bytes(desc.fragment_spv)?)
+		};
+		Self::create_with_words(
+			device,
+			max_push_constants_size,
+			cache,
+			desc,
+			&vert_words,
+			frag_words.as_deref(),
+		)
+	}
+
+	/// Create a graphics pipeline using `desc`'s vertex stage and layout/render
+	/// state with caller-supplied JIT-specialized fragment SPIR-V `fragment_words`.
+	pub(crate) fn create_with_fragment_words(
+		device: &std::sync::Arc<vk::Device>,
+		max_push_constants_size: Option<u32>,
+		cache: vk::PipelineCache,
+		desc: &GraphicsPipelineDesc,
+		fragment_words: &[u32],
+	) -> Result<Self> {
+		let vert_words = decode_spirv_bytes(desc.vertex_spv)?;
+		Self::create_with_words(
+			device,
+			max_push_constants_size,
+			cache,
+			desc,
+			&vert_words,
+			Some(fragment_words),
+		)
+	}
+
+	fn create_with_words(
+		device: &std::sync::Arc<vk::Device>,
+		max_push_constants_size: Option<u32>,
+		cache: vk::PipelineCache,
+		desc: &GraphicsPipelineDesc,
+		vert_words: &[u32],
+		frag_words: Option<&[u32]>,
+	) -> Result<Self> {
 		let (layout, owns_layout) = match &desc.layout {
 			GraphicsLayoutSource::External(layout) => (*layout, false),
 			GraphicsLayoutSource::Owned { set_layouts, push } => {
@@ -184,18 +240,18 @@ impl GraphicsPipeline {
 			}
 		};
 
-		let vert_words = decode_spirv_bytes(desc.vertex_spv).inspect_err(|_| release_layout(device))?;
-		let frag_words =
-			decode_spirv_bytes(desc.fragment_spv).inspect_err(|_| release_layout(device))?;
 		let vert_module =
-			create_shader_module(device, &vert_words).inspect_err(|_| release_layout(device))?;
-		let frag_module = match create_shader_module(device, &frag_words) {
-			Ok(m) => m,
-			Err(e) => {
-				unsafe { device.destroy_shader_module(vert_module, None) }?;
-				release_layout(device);
-				return Err(e);
-			}
+			create_shader_module(device, vert_words).inspect_err(|_| release_layout(device))?;
+		let frag_module = match frag_words {
+			Some(words) => match create_shader_module(device, words) {
+				Ok(m) => Some(m),
+				Err(e) => {
+					unsafe { device.destroy_shader_module(vert_module, None) }?;
+					release_layout(device);
+					return Err(e);
+				}
+			},
+			None => None,
 		};
 
 		let handle = match create_graphics_pipeline_handle(
@@ -244,20 +300,25 @@ fn create_graphics_pipeline_handle(
 	device: &vk::Device,
 	layout: vk::PipelineLayout,
 	vert_module: vk::ShaderModule,
-	frag_module: vk::ShaderModule,
+	frag_module: Option<vk::ShaderModule>,
 	desc: &GraphicsPipelineDesc,
 	cache: vk::PipelineCache,
 ) -> Result<vk::Pipeline> {
-	let stages = [
+	let mut stages = Vec::with_capacity(2);
+	stages.push(
 		vk::PipelineShaderStageCreateInfo::new()
 			.set_stage(vk::ShaderStageFlagBits::VERTEX_BIT)
 			.set_module(vert_module)
 			.set_name(c"main"),
-		vk::PipelineShaderStageCreateInfo::new()
-			.set_stage(vk::ShaderStageFlagBits::FRAGMENT_BIT)
-			.set_module(frag_module)
-			.set_name(c"main"),
-	];
+	);
+	if let Some(frag_module) = frag_module {
+		stages.push(
+			vk::PipelineShaderStageCreateInfo::new()
+				.set_stage(vk::ShaderStageFlagBits::FRAGMENT_BIT)
+				.set_module(frag_module)
+				.set_name(c"main"),
+		);
+	}
 
 	let attribute = |location: u32, format: vk::Format, offset: u32| {
 		vk::VertexInputAttributeDescription::new()
@@ -268,13 +329,14 @@ fn create_graphics_pipeline_handle(
 	};
 	let stride = match desc.vertex {
 		GraphicsVertexInput::ImGui => 20,
+		GraphicsVertexInput::OverlayInstanced => OVERLAY_VERTEX_STRIDE as u32,
 		_ => 56,
 	};
 	let binding = vk::VertexInputBindingDescription::new()
 		.set_binding(0)
 		.set_stride(stride)
 		.set_input_rate(vk::VertexInputRate::VERTEX);
-	let attributes: Vec<vk::VertexInputAttributeDescription> = match desc.vertex {
+	let mut attributes: Vec<vk::VertexInputAttributeDescription> = match desc.vertex {
 		GraphicsVertexInput::Vertexless => Vec::new(),
 		GraphicsVertexInput::ImGui => vec![
 			attribute(0, vk::Format::R32G32_SFLOAT, 0),
@@ -302,12 +364,49 @@ fn create_graphics_pipeline_handle(
 			attribute(3, vk::Format::R32G32B32A32_SFLOAT, 32),
 			attribute(4, vk::Format::R32G32_SFLOAT, 48),
 		],
+		// position, normal, bary/color (binding 0) + 5x vec4 instance (binding 1).
+		GraphicsVertexInput::OverlayInstanced => vec![
+			attribute(0, vk::Format::R32G32B32_SFLOAT, 0),
+			attribute(1, vk::Format::R32G32B32_SFLOAT, 12),
+			attribute(2, vk::Format::R32G32B32_SFLOAT, 24),
+		],
 	};
+	// Keep the six FP32 vec4 columns in the portable vertex-input limits.
+	let instanced_stride = match desc.vertex {
+		GraphicsVertexInput::OverlayInstanced => OVERLAY_INSTANCE_STRIDE as u32,
+		_ => SURFACE_INSTANCE_STRIDE as u32,
+	};
+	let bindings = [
+		binding,
+		vk::VertexInputBindingDescription::new()
+			.set_binding(1)
+			.set_stride(instanced_stride)
+			.set_input_rate(vk::VertexInputRate::INSTANCE),
+	];
+	let has_instance_binding = matches!(
+		desc.vertex,
+		GraphicsVertexInput::SurfaceVertex | GraphicsVertexInput::OverlayInstanced
+	);
+	match desc.vertex {
+		GraphicsVertexInput::SurfaceVertex => {
+			for column in 0..6 {
+				attributes
+					.push(attribute(5 + column, vk::Format::R32G32B32A32_SFLOAT, column * 16).set_binding(1));
+			}
+		}
+		GraphicsVertexInput::OverlayInstanced => {
+			for column in 0..5 {
+				attributes
+					.push(attribute(3 + column, vk::Format::R32G32B32A32_SFLOAT, column * 16).set_binding(1));
+			}
+		}
+		_ => {}
+	}
 	let vertex_input = if attributes.is_empty() {
 		vk::PipelineVertexInputStateCreateInfo::new()
 	} else {
 		vk::PipelineVertexInputStateCreateInfo::new()
-			.set_vertex_binding_descriptions(std::slice::from_ref(&binding))
+			.set_vertex_binding_descriptions(&bindings[..if has_instance_binding { 2 } else { 1 }])
 			.map_err(Error::from)?
 			.set_vertex_attribute_descriptions(&attributes)
 			.map_err(Error::from)?
@@ -319,7 +418,7 @@ fn create_graphics_pipeline_handle(
 		.set_scissor_count(1);
 	let raster = vk::PipelineRasterizationStateCreateInfo::new()
 		.set_polygon_mode(vk::PolygonMode::FILL)
-		.set_cull_mode(vk::CullModeFlagBits::NONE)
+		.set_cull_mode(desc.cull_mode)
 		.set_front_face(vk::FrontFace::COUNTER_CLOCKWISE)
 		.set_line_width(1.0);
 	let multisample =
@@ -393,8 +492,9 @@ fn create_graphics_pipeline_handle(
 			.set_color_write_mask(write_mask),
 	};
 	let color_count = usize::from(desc.color_format != vk::Format::UNDEFINED)
-		+ usize::from(desc.secondary_color_format != vk::Format::UNDEFINED);
-	let blend_attachments = [blend_attachment, blend_attachment];
+		+ usize::from(desc.secondary_color_format != vk::Format::UNDEFINED)
+		+ usize::from(desc.tertiary_color_format != vk::Format::UNDEFINED);
+	let blend_attachments = [blend_attachment, blend_attachment, blend_attachment];
 	let color_blend = vk::PipelineColorBlendStateCreateInfo::new()
 		.set_attachments(&blend_attachments[..color_count])
 		.map_err(Error::from)?;
@@ -403,7 +503,11 @@ fn create_graphics_pipeline_handle(
 	let dynamic = vk::PipelineDynamicStateCreateInfo::new()
 		.set_dynamic_states(&dynamic_states)
 		.map_err(Error::from)?;
-	let color_formats = [desc.color_format, desc.secondary_color_format];
+	let color_formats = [
+		desc.color_format,
+		desc.secondary_color_format,
+		desc.tertiary_color_format,
+	];
 	let mut rendering = vk::PipelineRenderingCreateInfo::new()
 		.set_color_attachment_formats(&color_formats[..color_count])
 		.map_err(Error::from)?
@@ -436,7 +540,9 @@ fn create_graphics_pipeline_handle(
 	};
 	unsafe {
 		let _ = device.destroy_shader_module(vert_module, None);
-		let _ = device.destroy_shader_module(frag_module, None);
+		if let Some(frag_module) = frag_module {
+			let _ = device.destroy_shader_module(frag_module, None);
+		}
 	}
 	match result {
 		Ok(vk::Result::SUCCESS) => Ok(pipelines[0]),
@@ -666,18 +772,105 @@ impl ComputePipeline {
 		cache: vk::PipelineCache,
 	) -> Result<Self> {
 		let push_constant_size = crate::runtime::dna::kernel::reflect_push_constant_size(words)?;
-		validate_artifact_limits(workgroup_size, push_constant_size, limits)?;
+		Self::from_words_with_push_size(
+			device,
+			descriptor_layout,
+			words,
+			workgroup_size,
+			push_constant_size,
+			limits,
+			cache,
+		)
+	}
 
-		let descriptor_layouts = [descriptor_layout];
+	/// Build a compute pipeline whose shader reads parameters from descriptors
+	/// only (zero push-constant range).
+	pub(in crate::runtime::device) fn from_words_without_push(
+		device: std::sync::Arc<vk::Device>,
+		descriptor_layout: vk::DescriptorSetLayout,
+		words: &[u32],
+		workgroup_size: [u32; 3],
+		limits: DeviceLimits,
+		cache: vk::PipelineCache,
+	) -> Result<Self> {
+		Self::from_words_with_push_size(
+			device,
+			descriptor_layout,
+			words,
+			workgroup_size,
+			0,
+			limits,
+			cache,
+		)
+	}
+
+	pub(in crate::runtime::device) fn from_words_with_layouts(
+		device: std::sync::Arc<vk::Device>,
+		descriptor_layouts: &[vk::DescriptorSetLayout],
+		words: &[u32],
+		workgroup_size: [u32; 3],
+		limits: DeviceLimits,
+		cache: vk::PipelineCache,
+	) -> Result<Self> {
+		let push_constant_size = crate::runtime::dna::kernel::reflect_push_constant_size(words)?;
+		Self::from_words_with_layouts_and_push_size(
+			device,
+			descriptor_layouts,
+			words,
+			workgroup_size,
+			push_constant_size,
+			limits,
+			cache,
+		)
+	}
+
+	fn from_words_with_push_size(
+		device: std::sync::Arc<vk::Device>,
+		descriptor_layout: vk::DescriptorSetLayout,
+		words: &[u32],
+		workgroup_size: [u32; 3],
+		push_constant_size: u32,
+		limits: DeviceLimits,
+		cache: vk::PipelineCache,
+	) -> Result<Self> {
+		Self::from_words_with_layouts_and_push_size(
+			device,
+			&[descriptor_layout],
+			words,
+			workgroup_size,
+			push_constant_size,
+			limits,
+			cache,
+		)
+	}
+
+	fn from_words_with_layouts_and_push_size(
+		device: std::sync::Arc<vk::Device>,
+		descriptor_layouts: &[vk::DescriptorSetLayout],
+		words: &[u32],
+		workgroup_size: [u32; 3],
+		push_constant_size: u32,
+		limits: DeviceLimits,
+		cache: vk::PipelineCache,
+	) -> Result<Self> {
+		if push_constant_size > 0 {
+			validate_artifact_limits(workgroup_size, push_constant_size, limits)?;
+		}
+
 		let push_range = vk::PushConstantRange::new()
 			.set_stage_flags(vk::ShaderStageFlagBits::COMPUTE_BIT)
 			.set_offset(0)
 			.set_size(push_constant_size);
 		let push_ranges = [push_range];
+		let push_slice = if push_constant_size > 0 {
+			&push_ranges[..]
+		} else {
+			&[]
+		};
 		let layout_info = vk::PipelineLayoutCreateInfo::new()
-			.set_set_layouts(&descriptor_layouts)
+			.set_set_layouts(descriptor_layouts)
 			.map_err(Error::from)?
-			.set_push_constant_ranges(&push_ranges);
+			.set_push_constant_ranges(push_slice);
 		// SAFETY: the shared descriptor layout is live and the reflected push range
 		// fits the queried device limit and Vulkan's four-byte alignment requirements.
 		let layout =
@@ -751,11 +944,11 @@ impl ComputePipeline {
 		self.layout = vk::PipelineLayout::NULL;
 	}
 
-	pub(in crate::runtime::device) const fn raw(&self) -> vk::Pipeline {
+	pub(crate) const fn raw(&self) -> vk::Pipeline {
 		self.handle
 	}
 
-	pub(in crate::runtime::device) const fn layout(&self) -> vk::PipelineLayout {
+	pub(crate) const fn layout(&self) -> vk::PipelineLayout {
 		self.layout
 	}
 

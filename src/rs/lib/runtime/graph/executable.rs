@@ -7,7 +7,7 @@ use crate::{Error, Result};
 use crate::runtime::{
 	Buffer, BufferAccess, BufferBinding, ComputeDispatch, Device, PushConstant, SemanticGraph,
 	SemanticLoweringAnalysis, SemanticOpId,
-	device::{features::ExecutionProfile, physical::DevicePhysical},
+	device::{features::ExecutionProfile, logical::SceneFrameNode, physical::DevicePhysical},
 	dna::{
 		fusion,
 		kernel::{KernelId, TrainingReplayRole},
@@ -67,6 +67,9 @@ pub(in crate::runtime) enum QueueAffinity {
 	Compute,
 	/// Transfer-family queue.
 	Transfer,
+	/// Graphics-family queue; raster passes and the compute dispatches
+	/// feeding them record here.
+	Graphics,
 	/// Video-decode-family queue.
 	VideoDecode,
 	/// Video-encode-family queue.
@@ -79,6 +82,7 @@ impl QueueAffinity {
 		match self {
 			Self::Compute => "compute",
 			Self::Transfer => "transfer",
+			Self::Graphics => "graphics",
 			Self::VideoDecode => "video_decode",
 			Self::VideoEncode => "video_encode",
 		}
@@ -92,6 +96,7 @@ impl QueueAffinity {
 pub(in crate::runtime) struct QueueFamilies {
 	compute: u32,
 	transfer: Option<u32>,
+	graphics: Option<u32>,
 	video_decode: Option<u32>,
 	video_encode: Option<u32>,
 }
@@ -106,6 +111,7 @@ impl QueueFamilies {
 			transfer: physical
 				.transfer_queue_family
 				.filter(|family| *family != physical.compute_queue_family),
+			graphics: physical.graphics_queue_family,
 			video_decode: physical.video.decode_queue_family,
 			video_encode: physical.video.encode_queue_family,
 		}
@@ -118,6 +124,9 @@ impl QueueFamilies {
 		match affinity {
 			QueueAffinity::Compute => Ok(self.compute),
 			QueueAffinity::Transfer => Ok(self.transfer.unwrap_or(self.compute)),
+			QueueAffinity::Graphics => self
+				.graphics
+				.ok_or_else(|| Error::missing_capability("no Vulkan graphics queue family is enabled")),
 			QueueAffinity::VideoDecode => self
 				.video_decode
 				.ok_or_else(|| Error::missing_capability("no Vulkan Video decode queue family is enabled")),
@@ -155,6 +164,14 @@ pub(in crate::runtime) struct QueueRun {
 pub(in crate::runtime) enum GraphNode {
 	Compute(ComputeNode),
 	BufferCopy(BufferCopyNode),
+	/// A compute dispatch outside the schema kernel registry — the pipeline,
+	/// descriptor set, push bytes and workgroups arrive as data. Declared
+	/// buffer accesses join the shared hazard plan.
+	CustomCompute(CustomComputeNode),
+	/// One raster frame described as owned pass data. Attachment and layout
+	/// sequencing stays imperative inside the node's recording; declared
+	/// buffer accesses join the shared hazard plan.
+	Scene(Box<SceneFrameNode>),
 	#[cfg(feature = "video")]
 	VideoPlanes(VideoPlaneNode),
 	#[cfg(feature = "video")]
@@ -169,7 +186,7 @@ impl GraphNode {
 	pub(in crate::runtime) const fn compute(&self) -> Option<&ComputeNode> {
 		match self {
 			Self::Compute(node) => Some(node),
-			Self::BufferCopy(_) => None,
+			Self::BufferCopy(_) | Self::CustomCompute(_) | Self::Scene(_) => None,
 			#[cfg(feature = "video")]
 			Self::VideoPlanes(_)
 			| Self::VideoDecode(_)
@@ -181,7 +198,7 @@ impl GraphNode {
 	fn compute_mut(&mut self) -> Option<&mut ComputeNode> {
 		match self {
 			Self::Compute(node) => Some(node),
-			Self::BufferCopy(_) => None,
+			Self::BufferCopy(_) | Self::CustomCompute(_) | Self::Scene(_) => None,
 			#[cfg(feature = "video")]
 			Self::VideoPlanes(_)
 			| Self::VideoDecode(_)
@@ -194,6 +211,8 @@ impl GraphNode {
 		match self {
 			Self::Compute(node) => (node.operation, &node.semantic_ops, node.op_contract_hash),
 			Self::BufferCopy(node) => (node.operation, &node.semantic_ops, node.op_contract_hash),
+			Self::CustomCompute(node) => (node.operation, &[], 0),
+			Self::Scene(_) => ("scene_frame", &[], 0),
 			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => (node.phase.name(), &[], 0),
 			#[cfg(feature = "video")]
@@ -209,6 +228,8 @@ impl GraphNode {
 		match self {
 			Self::Compute(node) => &node.buffers,
 			Self::BufferCopy(node) => &node.buffers,
+			Self::CustomCompute(node) => &node.buffers,
+			Self::Scene(_) => &[],
 			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => &node.buffers,
 			#[cfg(feature = "video")]
@@ -224,6 +245,8 @@ impl GraphNode {
 		match self {
 			Self::Compute(node) => &mut node.buffers,
 			Self::BufferCopy(node) => &mut node.buffers,
+			Self::CustomCompute(node) => &mut node.buffers,
+			Self::Scene(_) => &mut [],
 			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => &mut node.buffers,
 			#[cfg(feature = "video")]
@@ -235,9 +258,22 @@ impl GraphNode {
 		}
 	}
 
+	/// Raw-handle buffer uses declared outside the bindless heap — vertex
+	/// and index fetch, uniform reads, and ad-hoc storage access on render
+	/// buffers the runtime does not own.
+	pub(in crate::runtime) fn graphics(&self) -> &[GraphicsBufferUse] {
+		match self {
+			Self::CustomCompute(node) => &node.graphics,
+			Self::Scene(node) => &node.graphics,
+			_ => &[],
+		}
+	}
+
 	fn access(&self, access: BufferAccess) -> AccessState {
 		match self {
-			Self::Compute(_) => AccessState::from_access(access),
+			Self::Compute(_) | Self::CustomCompute(_) | Self::Scene(_) => {
+				AccessState::from_access(access)
+			}
 			Self::BufferCopy(_) => AccessState::from_copy_access(access),
 			#[cfg(feature = "video")]
 			Self::VideoPlanes(_)
@@ -254,6 +290,8 @@ impl GraphNode {
 	pub(in crate::runtime) const fn queue(&self) -> QueueAffinity {
 		match self {
 			Self::Compute(_) => QueueAffinity::Compute,
+			Self::CustomCompute(node) => node.queue,
+			Self::Scene(_) => QueueAffinity::Graphics,
 			// Copy work carries the transfer role. On routes without a
 			// dedicated transfer queue it still resolves to the compute
 			// family, so no cross-family edge is derived there.
@@ -284,6 +322,26 @@ impl GraphNode {
 				SUBMISSION_DISPATCH_FLOOR_NS
 					.saturating_add(node.bytes.saturating_mul(2) / SUBMISSION_BYTES_PER_NS),
 			),
+			Self::CustomCompute(node) => Some(
+				SUBMISSION_DISPATCH_FLOOR_NS.saturating_add(
+					node
+						.graphics
+						.iter()
+						.map(|usage| usage.size.min(u64::MAX / 2))
+						.sum::<u64>()
+						/ SUBMISSION_BYTES_PER_NS,
+				),
+			),
+			Self::Scene(node) => Some(
+				SUBMISSION_DISPATCH_FLOOR_NS.saturating_add(
+					node
+						.graphics
+						.iter()
+						.map(|usage| usage.size.min(u64::MAX / 2))
+						.sum::<u64>()
+						/ SUBMISSION_BYTES_PER_NS,
+				),
+			),
 			#[cfg(feature = "video")]
 			Self::VideoPlanes(node) => Some(
 				SUBMISSION_DISPATCH_FLOOR_NS.saturating_add(
@@ -308,6 +366,30 @@ impl GraphNode {
 			),
 		}
 	}
+}
+
+/// A compute dispatch recorded as data outside the schema kernel registry:
+/// the caller retains the pipeline, the written descriptor set, and the
+/// buffers for the node's command lifetime. This is the extension route for
+/// non-semantic device work such as scene transform propagation — no
+/// `KernelId`, no plan capture, no replay.
+#[derive(Clone)]
+pub(in crate::runtime) struct CustomComputeNode {
+	pub(in crate::runtime) operation: &'static str,
+	pub(in crate::runtime) queue: QueueAffinity,
+	pub(in crate::runtime) pipeline: vk::Pipeline,
+	pub(in crate::runtime) pipeline_layout: vk::PipelineLayout,
+	pub(in crate::runtime) descriptor_set: vk::DescriptorSet,
+	pub(in crate::runtime) push_data: Vec<u8>,
+	pub(in crate::runtime) workgroups: [u32; 3],
+	pub(in crate::runtime) buffers: Vec<BufferUse>,
+	pub(in crate::runtime) graphics: Vec<GraphicsBufferUse>,
+	/// Optional one-shot device-to-device buffer copy recorded right before
+	/// this dispatch (e.g. seeding a slot's deformed vertex buffer from bind
+	/// pose before skinning overwrites skinned vertices).
+	pub(in crate::runtime) pre_copy: Option<(vk::Buffer, vk::Buffer, u64)>,
+	/// Owning pipeline retained until the command retires.
+	pub(in crate::runtime) retained: Arc<crate::runtime::device::logical::pipeline::ComputePipeline>,
 }
 
 /// One command of an image ownership round trip. The copy writes ordinary
@@ -490,10 +572,49 @@ pub(in crate::runtime) struct IndirectUse {
 	pub(in crate::runtime) offset: u64,
 }
 
+/// A buffer identity the hazard plan can emit a `VkBufferMemoryBarrier2`
+/// against. Runtime-owned buffers carry their `Buffer` for retention and
+/// alias checks; graphics buffers outside the bindless heap carry the raw
+/// handle and a declared byte range — the caller retains the backing
+/// allocation through the recording command's slot or render session.
+#[derive(Clone)]
+pub(in crate::runtime) enum HazardResource {
+	Buffer(Buffer),
+	External {
+		buffer: vk::Buffer,
+		size: vk::DeviceSize,
+	},
+}
+
+impl HazardResource {
+	pub(in crate::runtime) fn raw(&self) -> vk::Buffer {
+		match self {
+			Self::Buffer(buffer) => buffer.raw(),
+			Self::External { buffer, .. } => *buffer,
+		}
+	}
+
+	pub(in crate::runtime) fn size(&self) -> vk::DeviceSize {
+		match self {
+			Self::Buffer(buffer) => buffer.size(),
+			Self::External { size, .. } => *size,
+		}
+	}
+
+	/// The runtime-owned buffer, when the resource lives in the bindless
+	/// heap. External render buffers have no plan-serialization lifetime.
+	pub(in crate::runtime) fn as_buffer(&self) -> Option<&Buffer> {
+		match self {
+			Self::Buffer(buffer) => Some(buffer),
+			Self::External { .. } => None,
+		}
+	}
+}
+
 #[derive(Clone)]
 pub(in crate::runtime) struct BufferHazard {
 	pub(in crate::runtime) source_nodes: [usize; 2],
-	pub(in crate::runtime) buffer: Buffer,
+	pub(in crate::runtime) buffer: HazardResource,
 	pub(in crate::runtime) source: AccessState,
 	pub(in crate::runtime) destination: AccessState,
 	pub(in crate::runtime) source_queue: QueueAffinity,
@@ -525,6 +646,17 @@ pub(in crate::runtime) struct ResourceLifetime {
 	pub(in crate::runtime) last_access: usize,
 }
 
+/// A buffer access outside the bindless heap, declared by render-side
+/// nodes: the raw `VkBuffer`, the byte range the access may touch
+/// (`vk::WHOLE_SIZE` when the caller does not know the allocation), and the
+/// access class the hazard planner resolves into stage/access masks.
+#[derive(Clone)]
+pub(in crate::runtime) struct GraphicsBufferUse {
+	pub(in crate::runtime) buffer: vk::Buffer,
+	pub(in crate::runtime) size: vk::DeviceSize,
+	pub(in crate::runtime) access: AccessState,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::runtime) struct AccessState {
 	read: bool,
@@ -532,6 +664,10 @@ pub(in crate::runtime) struct AccessState {
 	indirect: bool,
 	transfer_read: bool,
 	transfer_write: bool,
+	/// Vertex- and index-buffer fetch on the raster pipeline.
+	vertex_input: bool,
+	/// Uniform-buffer reads from vertex or fragment shader stages.
+	uniform: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1179,6 +1315,28 @@ impl ExecutableGraph {
 					hash_buffer_uses(&mut hash, &mut resources, &mut next_resource, &copy.buffers);
 					continue;
 				}
+				GraphNode::CustomCompute(node) => {
+					hash.u16(u16::MAX - 5);
+					hash.u64(node.pipeline.0);
+					for dimension in node.workgroups {
+						hash.u32(dimension);
+					}
+					hash.bytes(&node.push_data);
+					hash_buffer_uses(&mut hash, &mut resources, &mut next_resource, &node.buffers);
+					hash_graphics_uses(&mut hash, &node.graphics);
+					continue;
+				}
+				GraphNode::Scene(node) => {
+					hash.u16(u16::MAX - 6);
+					hash.u64(node.color_image.0);
+					hash.u64(node.depth_image.0);
+					hash.u64(node.vertex_buffers[0].0);
+					hash.u64(node.vertex_buffers[1].0);
+					hash.u64(node.index_buffer.0);
+					hash.usize(node.draws.len());
+					hash_graphics_uses(&mut hash, &node.graphics);
+					continue;
+				}
 				#[cfg(feature = "video")]
 				GraphNode::VideoDecode(video) => {
 					hash.u16(u16::MAX - 2);
@@ -1592,6 +1750,25 @@ fn hash_buffer_uses(
 	}
 }
 
+fn hash_graphics_uses(hash: &mut StableHash, uses: &[GraphicsBufferUse]) {
+	hash.usize(uses.len());
+	for graphics_use in uses {
+		hash.u64(graphics_use.buffer.0);
+		hash.u64(graphics_use.size);
+		let access = graphics_use.access;
+		hash.u8(u8::from(access.reads()));
+		hash.u8(u8::from(access.writes()));
+		hash.u8(u8::from(
+			access.vk_stages() & vk::PipelineStageFlagBits2::VERTEX_INPUT_BIT
+				== vk::PipelineStageFlagBits2::VERTEX_INPUT_BIT,
+		));
+		hash.u8(u8::from(
+			access.vk_access() & vk::AccessFlagBits2::UNIFORM_READ_BIT
+				== vk::AccessFlagBits2::UNIFORM_READ_BIT,
+		));
+	}
+}
+
 struct StableHash(u64);
 
 impl StableHash {
@@ -1647,6 +1824,43 @@ impl AccessState {
 		indirect: true,
 		transfer_read: false,
 		transfer_write: false,
+		vertex_input: false,
+		uniform: false,
+	};
+
+	/// Vertex-attribute and index fetch through the raster pipeline's
+	/// instance-, vertex-, and index-rate bindings.
+	pub(in crate::runtime) const VERTEX_INPUT: Self = Self {
+		read: false,
+		write: false,
+		indirect: false,
+		transfer_read: false,
+		transfer_write: false,
+		vertex_input: true,
+		uniform: false,
+	};
+
+	/// Vertex fetch plus compute storage read (used when GPU culling reads
+	/// `instance_buf` in compute before vertex fetch in the same scene node).
+	pub(in crate::runtime) const VERTEX_AND_COMPUTE_READ: Self = Self {
+		read: true,
+		write: false,
+		indirect: false,
+		transfer_read: false,
+		transfer_write: false,
+		vertex_input: true,
+		uniform: false,
+	};
+
+	/// Uniform-buffer read visible to vertex and fragment stages.
+	pub(in crate::runtime) const UNIFORM_READ: Self = Self {
+		read: false,
+		write: false,
+		indirect: false,
+		transfer_read: false,
+		transfer_write: false,
+		vertex_input: false,
+		uniform: true,
 	};
 
 	pub(in crate::runtime) fn from_access(access: BufferAccess) -> Self {
@@ -1671,16 +1885,20 @@ impl AccessState {
 		self.indirect |= other.indirect;
 		self.transfer_read |= other.transfer_read;
 		self.transfer_write |= other.transfer_write;
+		self.vertex_input |= other.vertex_input;
+		self.uniform |= other.uniform;
 	}
 
 	const fn covers(self, reads: Self) -> bool {
 		(!reads.read || self.read)
 			&& (!reads.indirect || self.indirect)
 			&& (!reads.transfer_read || self.transfer_read)
+			&& (!reads.vertex_input || self.vertex_input)
+			&& (!reads.uniform || self.uniform)
 	}
 
 	pub(in crate::runtime) const fn reads(self) -> bool {
-		self.read || self.transfer_read
+		self.read || self.transfer_read || self.vertex_input || self.uniform
 	}
 
 	pub(in crate::runtime) const fn writes(self) -> bool {
@@ -1702,6 +1920,14 @@ impl AccessState {
 		if self.transfer_read || self.transfer_write {
 			flags = flags | vk::PipelineStageFlagBits2::COPY_BIT;
 		}
+		if self.vertex_input {
+			flags = flags | vk::PipelineStageFlagBits2::VERTEX_INPUT_BIT;
+		}
+		if self.uniform {
+			flags = flags
+				| vk::PipelineStageFlagBits2::VERTEX_SHADER_BIT
+				| vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT;
+		}
 		flags
 	}
 
@@ -1721,6 +1947,14 @@ impl AccessState {
 		}
 		if self.transfer_write {
 			flags = flags | vk::AccessFlagBits2::TRANSFER_WRITE_BIT;
+		}
+		if self.vertex_input {
+			flags = flags
+				| vk::AccessFlagBits2::VERTEX_ATTRIBUTE_READ_BIT
+				| vk::AccessFlagBits2::INDEX_READ_BIT;
+		}
+		if self.uniform {
+			flags = flags | vk::AccessFlagBits2::UNIFORM_READ_BIT;
 		}
 		flags
 	}
@@ -1742,25 +1976,45 @@ fn queue_runs(families: &[u32]) -> Vec<QueueRun> {
 	runs
 }
 
+/// Resource identity the hazard plan tracks. Bindless-heap buffers key on
+/// their descriptor index; render buffers outside the heap key on the raw
+/// `VkBuffer` handle.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ResourceId {
+	Descriptor(u32),
+	Handle(u64),
+}
+
 fn plan_barriers(nodes: &[GraphNode], node_families: &[u32]) -> Result<Vec<Vec<BufferHazard>>> {
-	let mut resources = BTreeMap::<u32, Buffer>::new();
+	let mut resources = BTreeMap::<ResourceId, HazardResource>::new();
 	let accesses = nodes
 		.iter()
 		.map(|node| {
-			let mut bindings =
-				Vec::with_capacity(node.buffers().len() + usize::from(node.indirect().is_some()));
+			let mut bindings = Vec::with_capacity(
+				node.buffers().len() + node.graphics().len() + usize::from(node.indirect().is_some()),
+			);
 			for buffer_use in node.buffers() {
-				let identity = buffer_use.buffer.descriptor_index();
+				let identity = ResourceId::Descriptor(buffer_use.buffer.descriptor_index());
 				resources
 					.entry(identity)
-					.or_insert_with(|| buffer_use.buffer.clone());
+					.or_insert_with(|| HazardResource::Buffer(buffer_use.buffer.clone()));
 				bindings.push((identity, node.access(buffer_use.access)));
 			}
-			if let Some(indirect) = node.indirect() {
-				let identity = indirect.buffer.descriptor_index();
+			for graphics_use in node.graphics() {
+				let identity = ResourceId::Handle(graphics_use.buffer.0);
 				resources
 					.entry(identity)
-					.or_insert_with(|| indirect.buffer.clone());
+					.or_insert_with(|| HazardResource::External {
+						buffer: graphics_use.buffer,
+						size: graphics_use.size,
+					});
+				bindings.push((identity, graphics_use.access));
+			}
+			if let Some(indirect) = node.indirect() {
+				let identity = ResourceId::Descriptor(indirect.buffer.descriptor_index());
+				resources
+					.entry(identity)
+					.or_insert_with(|| HazardResource::Buffer(indirect.buffer.clone()));
 				bindings.push((identity, AccessState::INDIRECT));
 			}
 			aggregate_accesses(bindings)
@@ -1798,8 +2052,8 @@ fn plan_barriers(nodes: &[GraphNode], node_families: &[u32]) -> Result<Vec<Vec<B
 }
 
 fn aggregate_accesses(
-	accesses: impl IntoIterator<Item = (u32, AccessState)>,
-) -> BTreeMap<u32, AccessState> {
+	accesses: impl IntoIterator<Item = (ResourceId, AccessState)>,
+) -> BTreeMap<ResourceId, AccessState> {
 	let mut aggregate = BTreeMap::new();
 	for (identity, access) in accesses {
 		aggregate

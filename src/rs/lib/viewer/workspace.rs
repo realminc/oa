@@ -94,6 +94,20 @@ impl WorkspaceNode {
 		}
 	}
 
+	/// Split where `second` opens at exactly its declared minimum extent.
+	///
+	/// The stored negative `ratio` is a startup sentinel: at the first layout
+	/// pass the splitter resolves it to the fraction that gives `second`
+	/// precisely `min_node_extent(second)` pixels, after which it behaves like
+	/// a normal draggable ratio.
+	pub fn split_min_second(
+		direction: UiDirection,
+		first: WorkspaceNode,
+		second: WorkspaceNode,
+	) -> Self {
+		Self::split(direction, -1.0, first, second)
+	}
+
 	fn to_json_value(&self) -> Value {
 		match self {
 			Self::Tabs { tabs, state } => serde_json::json!({
@@ -277,6 +291,7 @@ struct WorkspaceChrome {
 	context: ImguiContext,
 	tab_menu_ctx: ImguiContext,
 	tab_menu_target: Option<TabContextTarget>,
+	tab_menu_escape_down: bool,
 	font: Option<ImguiFont>,
 	drag: Option<ActiveTabDrag>,
 	/// True when `Workspace::route_event` delivered pointer events since the
@@ -292,6 +307,7 @@ impl WorkspaceChrome {
 			context: ImguiContext::new("workspace-chrome"),
 			tab_menu_ctx: ImguiContext::new("workspace-tab-menu"),
 			tab_menu_target: None,
+			tab_menu_escape_down: false,
 			font: None,
 			drag: None,
 			saw_direct_pointer: false,
@@ -309,6 +325,7 @@ impl WorkspaceChrome {
 		self.context.cancel_pointer();
 		self.tab_menu_ctx.cancel_pointer();
 		self.tab_menu_target = None;
+		self.tab_menu_escape_down = false;
 		self.drag = None;
 	}
 
@@ -320,11 +337,13 @@ impl WorkspaceChrome {
 			}
 			InputEventKind::KeyDown if event.key == Key::Escape => {
 				self.drag = None;
-				if self.has_open_popup() {
+				if self.has_open_popup() && !self.tab_menu_escape_down {
 					self.tab_menu_ctx.key_event(crate::imgui::Key::Escape, true);
+					self.tab_menu_escape_down = true;
 				}
 			}
-			InputEventKind::KeyUp if event.key == Key::Escape => {
+			InputEventKind::KeyUp if event.key == Key::Escape && self.tab_menu_escape_down => {
+				self.tab_menu_escape_down = false;
 				self
 					.tab_menu_ctx
 					.key_event(crate::imgui::Key::Escape, false);
@@ -342,6 +361,10 @@ impl WorkspaceChrome {
 					if self.has_open_popup() {
 						self.tab_menu_ctx.pointer_position(pos);
 						self.tab_menu_ctx.mouse_button(btn, down);
+						if !down {
+							self.context.pointer_position(pos);
+							self.context.mouse_button(btn, false);
+						}
 					} else {
 						self.context.pointer_position(pos);
 						self.context.mouse_button(btn, down);
@@ -954,23 +977,47 @@ impl Workspace {
 		collapse_empty(&mut self.root);
 	}
 
+	/// Forward keyboard input to the open dock popup instead of the host's shortcuts.
+	/// An Escape pressed in the popup stays owned through its release.
+	#[doc(hidden)]
+	pub fn route_popup_keyboard(&mut self, event: &InputEvent) -> bool {
+		let popup_key = self.chrome.has_open_popup()
+			&& matches!(
+				event.kind,
+				InputEventKind::KeyDown
+					| InputEventKind::KeyUp
+					| InputEventKind::KeyChar
+					| InputEventKind::TextEditing
+			);
+		let owned_escape = self.chrome.tab_menu_escape_down
+			&& event.key == Key::Escape
+			&& matches!(event.kind, InputEventKind::KeyDown | InputEventKind::KeyUp);
+		if !popup_key && !owned_escape {
+			return false;
+		}
+		self.chrome.handle_event(event);
+		true
+	}
+
 	/// Route a UI-space input event: pointer events go to the leaf under the
 	/// cursor (and move focus there on press); while a drag is in flight the
 	/// leaf that received the press keeps the events across pane boundaries;
-	/// key and text events go to the focused leaf.
+	/// key and text events go to the focused leaf unless a dock popup owns them.
 	pub fn route_event(&mut self, event: &InputEvent) -> Result<()> {
+		if self.route_popup_keyboard(event) {
+			return Ok(());
+		}
 		let popup_was_open = self.chrome.has_open_popup();
 		self.chrome.handle_event(event);
 		if popup_was_open
 			&& matches!(
 				event.kind,
-				InputEventKind::MouseDown
-					| InputEventKind::MouseUp
-					| InputEventKind::MouseScroll
-					| InputEventKind::KeyDown
+				InputEventKind::MouseDown | InputEventKind::MouseScroll
 			) {
 			return Ok(());
 		}
+		// Releases still retire the original capture if a dock popup opened
+		// during that press. Unmatched releases never reach a leaf.
 		let target = match event.kind {
 			InputEventKind::MouseDown | InputEventKind::MouseUp => {
 				let Some(button) = mouse_button(event.button) else {
@@ -1292,6 +1339,16 @@ fn render_chrome_node(
 			let handle_size = (4.0 * pass.scale).round().max(2.0);
 			let min_first = min_node_extent(first, pass.items, *direction, pass.scale, handle_size);
 			let min_second = min_node_extent(second, pass.items, *direction, pass.scale, handle_size);
+			// A negative ratio is the `split_min_second` startup sentinel:
+			// resolve it once to the fraction that gives `second` its declared
+			// minimum extent, then treat it as an ordinary draggable ratio.
+			if *ratio < 0.0 {
+				let total = match axis {
+					SplitAxis::Horizontal => rect.w as f32,
+					SplitAxis::Vertical => rect.h as f32,
+				};
+				*ratio = 1.0 - min_second / (total - handle_size).max(1.0);
+			}
 			let hover_extend = (2.0 * pass.scale).round().max(1.0);
 			let split = frame.splitter(
 				&format!("{path}##splitter"),

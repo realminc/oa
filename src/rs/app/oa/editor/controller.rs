@@ -4,13 +4,15 @@
 mod tests;
 use super::{
 	anilm::{AnilmArtifact, AnilmClient},
-	tool::{self, ModelToolView, ModelTransformTool, ViewportTool},
+	stage::LevelStage,
+	tool::{self, DofPickerTool, ModelToolView, ModelTransformTool, ViewportTool},
 	ui::{
 		pane::{
 			anilm::{ImguiAnilm, StatusTone},
 			namespace::ImguiNamespaceEditor,
 			outliner::ImguiOutliner,
 			properties::ImguiProperties,
+			stage::StagePane,
 			timeline::ImguiTimeline,
 			viewport::ImguiViewport,
 		},
@@ -21,19 +23,19 @@ use crate::anilm::{build_cmp_clip_for_skeleton, build_cmp_skeleton_and_clip};
 use oa::{
 	InputEvent, InputEventKind, Key, Result, Transform, Ui, UiDirection, Workspace, WorkspaceItem,
 	WorkspaceNode,
-	input::{INPUT_MOD_ALT, INPUT_MOD_CTRL, INPUT_MOD_NONE, INPUT_MOD_SHIFT, InputModifiers},
+	input::{INPUT_MOD_ALT, INPUT_MOD_CTRL, INPUT_MOD_SHIFT, InputModifiers},
 	render::{
-		Aabb, Camera, GlbDisplayMode, GlbScene, Material, MaterialId, NamespaceDeleteMode, Scene,
-		SceneAnimation, SceneNamespaces, SceneNode, SceneNodeId, ScenePostConfig, join_namespace,
+		Aabb, Camera, DepthOfFieldFocusMode, GlbAsset, GlbDisplayMode, GlbScene, Material, MaterialId,
+		NamespaceDeleteMode, Scene, SceneNode, SceneNodeId, ScenePostConfig, join_namespace,
 		namespace_is_same_or_descendant, pick_node, split_namespace,
 	},
 	ui::{PixelRect, UiIcon, imgui},
 	viewer::viewport_mode::{
 		DetachedPanelRequest, ModelView, ModelWorkspace, SCREEN_PERCENTAGE_MAX, SCREEN_PERCENTAGE_MIN,
-		SkeletonDisplayOptions, StudioLighting, ViewportHighlights, WorkspaceMenuActions,
-		pick_skeleton_joint, scene_node_info,
+		SkeletonDisplayOptions, StudioLighting, VIEWPORT_BLOOM_STRENGTH, ViewportHighlights,
+		WorkspaceMenuActions, pick_skeleton_joint, scene_node_info,
 	},
-	vlm::{Mat4, Vec3, Viewport},
+	vlm::{Mat4, Vec3},
 };
 use std::{
 	cell::{RefCell, RefMut},
@@ -45,6 +47,7 @@ use std::{
 const PANEL_VIEWPORT: &str = "model-viewport";
 const PANEL_TIMELINE: &str = "model-timeline";
 const PANEL_OUTLINER: &str = "model-outliner";
+const PANEL_STAGE: &str = "model-stage";
 const PANEL_NAMESPACES: &str = "model-namespaces";
 const PANEL_PROPERTIES: &str = "model-properties";
 const PANEL_ANILM: &str = "model-anilm";
@@ -79,8 +82,8 @@ pub(super) enum JournalValue {
 	Text(String),
 	CameraOptics([f32; 5]),
 	Post(ScenePostConfig),
-	Studio(StudioLighting),
-	SceneAnimation(Box<(Scene, SceneAnimation, SceneNamespaces, Option<usize>)>),
+	Studio(Box<StudioLighting>),
+	SceneAnimation(Box<(oa::render::SceneUndoSnapshot, Option<usize>)>),
 }
 
 struct JournalEntry {
@@ -228,96 +231,129 @@ impl MarqueeDrag {
 	}
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum ModelSelection {
-	#[default]
-	Empty,
+/// A viewport-level outliner entry — persp camera, environment, or renderer
+/// settings. These co-select with scene nodes so one sweep can cover both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ViewportEntry {
 	Camera,
 	Studio,
-	/// Selected scene node indices in selection order; the last element is
-	/// the primary (active) selection. Always non-empty.
-	Nodes(Vec<usize>),
+	Renderer,
+}
+
+/// Which outliner entries are selected: viewport rows (in sweep order, last
+/// is primary) and scene node indices (in selection order, last is the
+/// primary/active node). Both lists may be non-empty after a sweep spanning
+/// the two row kinds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ModelSelection {
+	pub viewport: Vec<ViewportEntry>,
+	pub nodes: Vec<usize>,
 }
 
 impl ModelSelection {
-	pub(super) fn nodes(&self) -> &[usize] {
-		match self {
-			Self::Nodes(nodes) => nodes,
-			_ => &[],
+	pub(super) fn viewport_only(entry: ViewportEntry) -> Self {
+		Self {
+			viewport: vec![entry],
+			nodes: Vec::new(),
 		}
 	}
 
+	pub(super) fn node_list(nodes: Vec<usize>) -> Self {
+		Self {
+			viewport: Vec::new(),
+			nodes,
+		}
+	}
+
+	pub(super) fn is_empty(&self) -> bool {
+		self.viewport.is_empty() && self.nodes.is_empty()
+	}
+
+	pub(super) fn nodes(&self) -> &[usize] {
+		&self.nodes
+	}
+
 	pub(super) fn node(&self) -> Option<usize> {
-		self.nodes().last().copied()
+		self.nodes.last().copied()
 	}
 
 	pub(super) fn contains_node(&self, index: usize) -> bool {
-		self.nodes().contains(&index)
+		self.nodes.contains(&index)
 	}
 
-	pub(super) fn apply_nodes(&mut self, hits: &[usize], op: SelectionOp) {
-		let mut unique = Vec::with_capacity(hits.len());
-		for &hit in hits {
-			if !unique.contains(&hit) {
-				unique.push(hit);
+	pub(super) fn includes(&self, entry: ViewportEntry) -> bool {
+		self.viewport.contains(&entry)
+	}
+
+	/// Apply a covered span — viewport entries plus node indices — under one
+	/// selection op. The last element of each list is its primary entry.
+	pub(super) fn apply(&mut self, viewport: &[ViewportEntry], nodes: &[usize], op: SelectionOp) {
+		let mut unique_vp = Vec::with_capacity(viewport.len());
+		for &entry in viewport {
+			if !unique_vp.contains(&entry) {
+				unique_vp.push(entry);
+			}
+		}
+		let mut unique_nodes = Vec::with_capacity(nodes.len());
+		for &hit in nodes {
+			if !unique_nodes.contains(&hit) {
+				unique_nodes.push(hit);
 			}
 		}
 		match op {
 			SelectionOp::Replace => {
-				*self = if unique.is_empty() {
-					Self::Empty
-				} else {
-					Self::Nodes(unique)
-				};
+				self.viewport = unique_vp;
+				self.nodes = unique_nodes;
 			}
 			SelectionOp::Add => {
-				if unique.is_empty() {
-					return;
-				}
-				let mut list = self.nodes().to_vec();
-				for hit in unique {
-					if !list.contains(&hit) {
-						list.push(hit);
+				for entry in unique_vp {
+					if !self.viewport.contains(&entry) {
+						self.viewport.push(entry);
 					}
 				}
-				*self = Self::Nodes(list);
+				for hit in unique_nodes {
+					if !self.nodes.contains(&hit) {
+						self.nodes.push(hit);
+					}
+				}
 			}
 			SelectionOp::Remove => {
-				if unique.is_empty() {
-					return;
-				}
-				if let Self::Nodes(list) = self {
-					list.retain(|idx| !unique.contains(idx));
-					if list.is_empty() {
-						*self = Self::Empty;
-					}
-				}
+				self.viewport.retain(|entry| !unique_vp.contains(entry));
+				self.nodes.retain(|idx| !unique_nodes.contains(idx));
 			}
 			SelectionOp::Toggle => {
-				if unique.is_empty() {
-					return;
-				}
-				let mut list = self.nodes().to_vec();
-				for hit in unique {
-					if let Some(pos) = list.iter().position(|&idx| idx == hit) {
-						list.remove(pos);
+				for entry in unique_vp {
+					if let Some(pos) = self.viewport.iter().position(|&e| e == entry) {
+						self.viewport.remove(pos);
 					} else {
-						list.push(hit);
+						self.viewport.push(entry);
 					}
 				}
-				*self = if list.is_empty() {
-					Self::Empty
-				} else {
-					Self::Nodes(list)
-				};
+				for hit in unique_nodes {
+					if let Some(pos) = self.nodes.iter().position(|&idx| idx == hit) {
+						self.nodes.remove(pos);
+					} else {
+						self.nodes.push(hit);
+					}
+				}
 			}
 		}
 	}
+
+	pub(super) fn apply_nodes(&mut self, hits: &[usize], op: SelectionOp) {
+		self.apply(&[], hits, op);
+	}
 }
 
-pub(super) const VIEWPORT_ROWS: [(ModelSelection, &str, &str, UiIcon); 2] = [
-	(ModelSelection::Camera, "persp", "camera", UiIcon::Camera),
-	(ModelSelection::Studio, "ibl", "light", UiIcon::Light),
+pub(super) const VIEWPORT_ROWS: [(ViewportEntry, &str, &str, UiIcon); 3] = [
+	(ViewportEntry::Camera, "persp", "camera", UiIcon::Camera),
+	(ViewportEntry::Studio, "env", "light", UiIcon::Light),
+	(
+		ViewportEntry::Renderer,
+		"renderer",
+		"renderer",
+		UiIcon::Settings,
+	),
 ];
 
 pub(super) struct NodeRow {
@@ -343,14 +379,18 @@ pub(super) struct EditorState {
 	pub(super) marquee_hovered: Vec<usize>,
 	/// Active marquee rectangle drag state, when dragging a selection box.
 	pub(super) marquee: Option<MarqueeDrag>,
-	/// Active viewport tool (`Q` Select, `W` Translate, `E` Rotate, `R` Scale, or Orbit).
+	/// Active viewport tool: Navigate (N), Select (Q), Translate (W), Rotate (E), or Scale (R).
 	pub(super) active_tool: ViewportTool,
+	pub(super) dof_picker: DofPickerTool,
 	/// Interactive 3D Transform Gizmo state for `Translate` / `Rotate` / `Scale`.
 	transform_tool: Option<Box<dyn ModelTransformTool>>,
 	/// Timestamp of the last throttled viewport hover ray-cast.
 	last_hover_pick: Option<Instant>,
 	imgui: ImguiViewport,
 	imgui_outliner: Rc<RefCell<ImguiOutliner>>,
+	imgui_stage: Rc<RefCell<StagePane>>,
+	pub(super) level_stage: Option<LevelStage>,
+	stage_history_request: Option<bool>,
 	imgui_namespaces: Rc<RefCell<ImguiNamespaceEditor>>,
 	imgui_properties: Rc<RefCell<ImguiProperties>>,
 	imgui_anilm: Rc<RefCell<ImguiAnilm>>,
@@ -367,6 +407,9 @@ pub(super) struct EditorState {
 	permit_start: bool,
 	/// Multi-level undo journal for property and hierarchy edits.
 	journal: EditJournal,
+	/// Editor-local node clipboard (`Ctrl+C` / `Ctrl+V`): a subtree forest
+	/// produced by `GlbScene::copy_nodes`.
+	clipboard_nodes: Vec<SceneNode>,
 }
 
 pub(super) struct EditorWorkspace {
@@ -379,20 +422,39 @@ pub(super) struct EditorWorkspace {
 }
 impl EditorWorkspace {
 	pub(super) fn new(mut view: ModelView, layout: WorkspaceNode) -> Self {
+		view.set_display_mode(GlbDisplayMode::Textured);
+		view.studio.shadows = true;
+		view.set_msaa_enabled(false);
+		view.post = ScenePostConfig {
+			enabled: true,
+			tone_mapping: true,
+			ambient_occlusion: true,
+			world_gi: false,
+			indirect_lighting: false,
+			ssr: false,
+			depth_of_field: false,
+			bloom: VIEWPORT_BLOOM_STRENGTH,
+			sun_flare: true,
+			..view.post
+		};
 		let rows = scene_rows(view.asset.scene());
 		initialize_object_center_pivots(&mut view.asset, &rows);
 		let shared = Rc::new(RefCell::new(EditorState {
-			active_tool: idle_tool(&view),
+			active_tool: ViewportTool::Navigate,
+			dof_picker: DofPickerTool::default(),
 			imgui: viewport_controls(&view),
 			view,
 			rows,
-			selected: ModelSelection::Empty,
+			selected: ModelSelection::default(),
 			hovered_node: None,
 			marquee_hovered: Vec::new(),
 			marquee: None,
 			transform_tool: Some(tool::transform_gizmo()),
 			last_hover_pick: None,
 			imgui_outliner: Rc::new(RefCell::new(ImguiOutliner::new())),
+			imgui_stage: Rc::new(RefCell::new(StagePane::new())),
+			level_stage: None,
+			stage_history_request: None,
 			imgui_namespaces: Rc::new(RefCell::new(ImguiNamespaceEditor::new())),
 			imgui_properties: Rc::new(RefCell::new(ImguiProperties::new())),
 			imgui_anilm: Rc::new(RefCell::new(ImguiAnilm::new())),
@@ -405,6 +467,7 @@ impl EditorWorkspace {
 			show_fps: false,
 			permit_start: true,
 			journal: EditJournal::default(),
+			clipboard_nodes: Vec::new(),
 		}));
 		let rect = shared.borrow().view.viewport_rect;
 		let mut workspace = Workspace::new(layout);
@@ -417,6 +480,9 @@ impl EditorWorkspace {
 			shared: shared.clone(),
 		}));
 		workspace.add_item(Box::new(OutlinerItem {
+			shared: shared.clone(),
+		}));
+		workspace.add_item(Box::new(StageItem {
 			shared: shared.clone(),
 		}));
 		workspace.add_item(Box::new(NamespaceItem {
@@ -470,7 +536,7 @@ impl EditorWorkspace {
 			return;
 		}
 		let inserted = match id {
-			PANEL_OUTLINER | PANEL_NAMESPACES => {
+			PANEL_OUTLINER | PANEL_STAGE | PANEL_NAMESPACES => {
 				split_tab_node(
 					self.workspace.root_mut(),
 					PANEL_PROPERTIES,
@@ -508,7 +574,7 @@ impl EditorWorkspace {
 				self.workspace.root_mut(),
 				PANEL_VIEWPORT,
 				UiDirection::Column,
-				0.80,
+				-1.0,
 				id,
 				false,
 			),
@@ -556,6 +622,7 @@ impl EditorWorkspace {
 
 	fn cancel_viewport_interaction(&mut self) {
 		let mut shared = self.shared.borrow_mut();
+		shared.dof_picker.cancel();
 		shared.imgui.cancel();
 		shared.cancel_tool();
 		shared.view.orbit.cancel_pointer();
@@ -569,13 +636,6 @@ fn viewport_controls(view: &ModelView) -> ImguiViewport {
 	)
 }
 
-fn idle_tool(view: &ModelView) -> ViewportTool {
-	if view.orbit.navigation().gesture(1, INPUT_MOD_NONE).is_none() {
-		ViewportTool::Select
-	} else {
-		ViewportTool::Orbit
-	}
-}
 impl ModelWorkspace for EditorWorkspace {
 	fn view(&self) -> RefMut<'_, ModelView> {
 		RefMut::map(self.shared.borrow_mut(), |shared| &mut shared.view)
@@ -600,7 +660,16 @@ impl ModelWorkspace for EditorWorkspace {
 		}
 	}
 	fn render(&mut self, ui: &mut Ui<'_>, rect: PixelRect) -> Result<()> {
-		self.shared.borrow_mut().poll_anilm();
+		{
+			let mut shared = self.shared.borrow_mut();
+			if let Some(redo) = shared.stage_history_request.take() {
+				let stage = shared.imgui_stage.clone();
+				stage.borrow_mut().history(&mut shared, ui.runtime(), redo);
+			}
+		}
+		if self.shared.borrow().level_stage.is_none() {
+			self.shared.borrow_mut().poll_anilm();
+		}
 		let result = self.workspace.render(ui, rect);
 		if self.workspace.item_rect(PANEL_VIEWPORT).is_none() && !self.detached.contains(PANEL_VIEWPORT)
 		{
@@ -610,6 +679,9 @@ impl ModelWorkspace for EditorWorkspace {
 		if self.workspace.item_rect(PANEL_OUTLINER).is_none() && !self.detached.contains(PANEL_OUTLINER)
 		{
 			shared.imgui_outliner.borrow_mut().blur();
+		}
+		if self.workspace.item_rect(PANEL_STAGE).is_none() && !self.detached.contains(PANEL_STAGE) {
+			shared.imgui_stage.borrow_mut().blur();
 		}
 		if self.workspace.item_rect(PANEL_NAMESPACES).is_none()
 			&& !self.detached.contains(PANEL_NAMESPACES)
@@ -630,36 +702,8 @@ impl ModelWorkspace for EditorWorkspace {
 		}
 		result
 	}
-	fn camera_preset_changed(&mut self) {
-		let mut shared = self.shared.borrow_mut();
-		if !shared.active_tool.is_transform() {
-			shared.active_tool = idle_tool(&shared.view);
-		}
-	}
 	fn reopened(&mut self) {
-		let mut shared = self.shared.borrow_mut();
-		shared.rows = scene_rows(shared.view.asset.scene());
-		shared.selected = ModelSelection::Empty;
-		shared.hovered_node = None;
-		shared.marquee_hovered.clear();
-		shared.marquee = None;
-		shared.last_hover_pick = None;
-		shared.isolate_selection = false;
-		shared.journal = EditJournal::default();
-		shared.permit_start = true;
-		shared.imgui = viewport_controls(&shared.view);
-		*shared.imgui_outliner.borrow_mut() = ImguiOutliner::new();
-		*shared.imgui_namespaces.borrow_mut() = ImguiNamespaceEditor::new();
-		*shared.imgui_properties.borrow_mut() = ImguiProperties::new();
-		shared.anilm_client.cancel();
-		shared.last_anilm_skeleton = None;
-		shared.imgui_anilm.borrow_mut().blur();
-		if !shared.view.studio.has_environment() {
-			shared.environment_path.clear();
-			shared.environment_error = None;
-		}
-		*shared.imgui_timeline.borrow_mut() = ImguiTimeline::new();
-		shared.transform_tool = Some(tool::transform_gizmo());
+		self.shared.borrow_mut().reopened();
 	}
 	fn handle_event(&mut self, event: &InputEvent, permit_start: bool) -> Result<bool> {
 		let workspace_laid_out = [
@@ -668,6 +712,7 @@ impl ModelWorkspace for EditorWorkspace {
 			PANEL_PROPERTIES,
 			PANEL_ANILM,
 			PANEL_OUTLINER,
+			PANEL_STAGE,
 			PANEL_NAMESPACES,
 		]
 		.iter()
@@ -680,6 +725,7 @@ impl ModelWorkspace for EditorWorkspace {
 		let props_docked = docked_visible(PANEL_PROPERTIES);
 		let anilm_docked = docked_visible(PANEL_ANILM);
 		let outliner_docked = docked_visible(PANEL_OUTLINER);
+		let stage_docked = docked_visible(PANEL_STAGE);
 		let namespaces_docked = docked_visible(PANEL_NAMESPACES);
 		let ws_popup_open = self.workspace.has_open_popup();
 		let effective_permit = permit_start && !ws_popup_open;
@@ -694,6 +740,7 @@ impl ModelWorkspace for EditorWorkspace {
 			owned_before = (viewport_docked && shared.imgui.owns_press())
 				|| (timeline_docked && shared.imgui_timeline.borrow().owns_press())
 				|| (outliner_docked && shared.imgui_outliner.borrow().owns_press())
+				|| (stage_docked && shared.imgui_stage.borrow().owns_press())
 				|| (namespaces_docked && shared.imgui_namespaces.borrow().owns_press())
 				|| (props_docked && shared.imgui_properties.borrow().owns_press())
 				|| (anilm_docked && shared.imgui_anilm.borrow().owns_press());
@@ -711,6 +758,12 @@ impl ModelWorkspace for EditorWorkspace {
 				}
 			}
 			let imgui_owns = viewport_docked && shared.imgui.owns_press();
+			if stage_docked {
+				shared
+					.imgui_stage
+					.borrow_mut()
+					.pointer(event, camera_idle && panel_permit && !imgui_owns);
+			}
 			if outliner_docked {
 				let mut outliner = shared.imgui_outliner.borrow_mut();
 				outliner.track_hover(event);
@@ -742,6 +795,7 @@ impl ModelWorkspace for EditorWorkspace {
 			}
 			if event.kind == InputEventKind::WindowBlur {
 				if viewport_docked {
+					shared.dof_picker.cancel();
 					shared.view.orbit.cancel_pointer();
 					shared.marquee = None;
 					shared.cancel_tool();
@@ -766,7 +820,9 @@ impl ModelWorkspace for EditorWorkspace {
 					shared.imgui_timeline.borrow_mut().blur();
 				}
 			}
-			shared.handle_shortcuts(event)?;
+			if !ws_popup_open {
+				shared.handle_shortcuts(event)?;
+			}
 		}
 		self.workspace.route_event(event)?;
 		let shared = self.shared.borrow();
@@ -805,6 +861,7 @@ impl ModelWorkspace for EditorWorkspace {
 					|| props_owns
 					|| anilm_owns
 					|| timeline_owns
+					|| (stage_docked && shared.imgui_stage.borrow().owns_press())
 					|| (viewport_docked && shared.imgui.owns_press())
 					|| ws_popup_open),
 		)
@@ -816,6 +873,9 @@ impl ModelWorkspace for EditorWorkspace {
 		text_active: bool,
 		clipboard: &mut dyn FnMut() -> Option<String>,
 	) -> bool {
+		if self.workspace.route_popup_keyboard(event) {
+			return true;
+		}
 		self
 			.shared
 			.borrow_mut()
@@ -828,6 +888,7 @@ impl ModelWorkspace for EditorWorkspace {
 			.imgui
 			.take_clipboard_write()
 			.or_else(|| shared.imgui_outliner.borrow_mut().take_clipboard_write())
+			.or_else(|| shared.imgui_stage.borrow_mut().take_clipboard_write())
 			.or_else(|| shared.imgui_namespaces.borrow_mut().take_clipboard_write())
 			.or_else(|| shared.imgui_properties.borrow_mut().take_clipboard_write())
 			.or_else(|| shared.imgui_anilm.borrow_mut().take_clipboard_write())
@@ -858,6 +919,7 @@ impl ModelWorkspace for EditorWorkspace {
 		shared.imgui.cancel();
 		shared.cancel_tool();
 		shared.imgui_outliner.borrow_mut().blur();
+		shared.imgui_stage.borrow_mut().blur();
 		shared.imgui_namespaces.borrow_mut().blur();
 		shared.imgui_properties.borrow_mut().blur();
 		shared.imgui_anilm.borrow_mut().blur();
@@ -871,26 +933,49 @@ impl ModelWorkspace for EditorWorkspace {
 		font_size: f32,
 	) -> Option<WorkspaceMenuActions> {
 		let mut actions = WorkspaceMenuActions::default();
-		let (can_undo, can_redo, can_delete, can_export_all) = {
+		let (can_undo, can_redo, can_delete, can_export_all, can_paste) = {
 			let shared = self.shared.borrow();
+			let history_can = |redo| {
+				shared.level_stage.as_ref().map_or_else(
+					|| {
+						if redo {
+							shared.journal.can_redo()
+						} else {
+							shared.journal.can_undo()
+						}
+					},
+					|stage| stage.history_target(redo).is_some(),
+				)
+			};
 			(
-				shared.journal.can_undo(),
-				shared.journal.can_redo(),
+				history_can(false),
+				history_can(true),
 				!shared.selected.nodes().is_empty(),
 				!shared.view.asset.scene().nodes.is_empty()
 					|| shared.view.asset.animation().has_skeletons(),
+				!shared.clipboard_nodes.is_empty(),
 			)
 		};
 		let mut do_undo = false;
 		let mut do_redo = false;
 		let mut do_group = false;
 		let mut do_delete = false;
+		let mut do_copy = false;
+		let mut do_paste = false;
+		let mut do_duplicate = false;
 		let mut toggle_id: Option<&'static str> = None;
 		let mut do_dock_all = false;
 		let mut do_reset_layout = false;
 		let mut open_about = false;
 
 		let outliner_open = self.panel_is_open(PANEL_OUTLINER);
+		let stage_open = self.panel_is_open(PANEL_STAGE);
+		let (level_active, can_save) = self
+			.shared
+			.borrow()
+			.level_stage
+			.as_ref()
+			.map_or((false, true), |stage| (true, stage.is_writable()));
 		let namespaces_open = self.panel_is_open(PANEL_NAMESPACES);
 		let props_open = self.panel_is_open(PANEL_PROPERTIES);
 		let anilm_open = self.panel_is_open(PANEL_ANILM);
@@ -905,11 +990,42 @@ impl ModelWorkspace for EditorWorkspace {
 			if frame.menu_item("Open", "Ctrl+O", false, true, font, font_size) {
 				actions.open_file = true;
 			}
+			if frame.menu_item("Import…", "Ctrl+I", false, true, font, font_size) {
+				actions.import_file = true;
+			}
 			frame.separator(font);
-			if frame.menu_item("Export All…", "", false, can_export_all, font, font_size) {
+			if frame.menu_item("Save", "Ctrl+S", false, can_save, font, font_size) {
+				actions.save_scene = true;
+			}
+			if frame.menu_item(
+				"Save As…",
+				"Ctrl+Shift+S",
+				false,
+				!level_active,
+				font,
+				font_size,
+			) {
+				actions.save_scene_as = true;
+			}
+			frame.separator(font);
+			if frame.menu_item(
+				"Export All…",
+				"",
+				false,
+				can_export_all && !level_active,
+				font,
+				font_size,
+			) {
 				actions.export_all = true;
 			}
-			if frame.menu_item("Export Selection…", "", false, can_delete, font, font_size) {
+			if frame.menu_item(
+				"Export Selection…",
+				"",
+				false,
+				can_delete && !level_active,
+				font,
+				font_size,
+			) {
 				actions.export_selection = true;
 			}
 			frame.separator(font);
@@ -918,11 +1034,20 @@ impl ModelWorkspace for EditorWorkspace {
 			}
 		});
 		frame.with_menu("Edit", font, font_size, |frame| {
-			if frame.menu_item("Undo", "Ctrl+Z", false, can_undo, font, font_size) {
-				do_undo = true;
+			do_undo = frame.menu_item("Undo", "Ctrl+Z", false, can_undo, font, font_size);
+			do_redo = frame.menu_item("Redo", "Ctrl+Shift+Z", false, can_redo, font, font_size);
+			if level_active {
+				return;
 			}
-			if frame.menu_item("Redo", "Ctrl+Shift+Z", false, can_redo, font, font_size) {
-				do_redo = true;
+			frame.separator(font);
+			if frame.menu_item("Copy", "Ctrl+C", false, can_delete, font, font_size) {
+				do_copy = true;
+			}
+			if frame.menu_item("Paste", "Ctrl+V", false, can_paste, font, font_size) {
+				do_paste = true;
+			}
+			if frame.menu_item("Duplicate", "Ctrl+D", false, can_delete, font, font_size) {
+				do_duplicate = true;
 			}
 			frame.separator(font);
 			if frame.menu_item("Group", "Ctrl+G", false, true, font, font_size) {
@@ -935,6 +1060,9 @@ impl ModelWorkspace for EditorWorkspace {
 		frame.with_menu("Window", font, font_size, |frame| {
 			if frame.menu_item("Outliner", "", outliner_open, true, font, font_size) {
 				toggle_id = Some(PANEL_OUTLINER);
+			}
+			if frame.menu_item("Stage", "", stage_open, true, font, font_size) {
+				toggle_id = Some(PANEL_STAGE);
 			}
 			if frame.menu_item(
 				"Namespace Editor",
@@ -972,11 +1100,21 @@ impl ModelWorkspace for EditorWorkspace {
 			}
 		});
 
-		if do_undo {
+		if level_active && (do_undo || do_redo) {
+			self.shared.borrow_mut().stage_history_request = Some(do_redo);
+		} else if do_undo {
 			self.shared.borrow_mut().undo_edit();
-		}
-		if do_redo {
+		} else if do_redo {
 			self.shared.borrow_mut().redo_edit();
+		}
+		if do_copy {
+			self.shared.borrow_mut().copy_selected_nodes();
+		}
+		if do_paste {
+			self.shared.borrow_mut().paste_clipboard_nodes();
+		}
+		if do_duplicate {
+			self.shared.borrow_mut().duplicate_selected_nodes();
 		}
 		if do_group {
 			self.shared.borrow_mut().group_selected_nodes();
@@ -1064,6 +1202,8 @@ impl ModelWorkspace for EditorWorkspace {
 			self.cancel_viewport_interaction();
 		} else if id == PANEL_OUTLINER {
 			self.shared.borrow().imgui_outliner.borrow_mut().blur();
+		} else if id == PANEL_STAGE {
+			self.shared.borrow().imgui_stage.borrow_mut().blur();
 		} else if id == PANEL_NAMESPACES {
 			self.shared.borrow().imgui_namespaces.borrow_mut().blur();
 		} else if id == PANEL_PROPERTIES {
@@ -1118,12 +1258,14 @@ impl ModelWorkspace for EditorWorkspace {
 				PANEL_VIEWPORT => shared.imgui.owns_press(),
 				PANEL_TIMELINE => shared.imgui_timeline.borrow().owns_press(),
 				PANEL_OUTLINER => shared.imgui_outliner.borrow().owns_press(),
+				PANEL_STAGE => shared.imgui_stage.borrow().owns_press(),
 				PANEL_NAMESPACES => shared.imgui_namespaces.borrow().owns_press(),
 				PANEL_PROPERTIES => shared.imgui_properties.borrow().owns_press(),
 				PANEL_ANILM => shared.imgui_anilm.borrow().owns_press(),
 				_ => false,
 			};
 			match id {
+				PANEL_STAGE => shared.imgui_stage.borrow_mut().pointer(event, permit_start),
 				PANEL_VIEWPORT => {
 					shared
 						.imgui
@@ -1137,6 +1279,7 @@ impl ModelWorkspace for EditorWorkspace {
 						shared.view.dirty = true;
 					}
 					if event.kind == InputEventKind::WindowBlur {
+						shared.dof_picker.cancel();
 						shared.view.orbit.cancel_pointer();
 						shared.marquee = None;
 						shared.cancel_tool();
@@ -1198,6 +1341,7 @@ impl ModelWorkspace for EditorWorkspace {
 		}
 		let shared = self.shared.borrow();
 		let owned_after = match id {
+			PANEL_STAGE => shared.imgui_stage.borrow().owns_press(),
 			PANEL_VIEWPORT => shared.imgui.owns_press(),
 			PANEL_OUTLINER => {
 				let owns = shared.imgui_outliner.borrow().owns_press();
@@ -1231,10 +1375,52 @@ impl ModelWorkspace for EditorWorkspace {
 			shared.view.asset.export_usd(path)
 		}
 	}
+
+	fn allows_model_import(&self) -> bool {
+		true
+	}
+
+	fn authored_save_path(&self) -> Option<std::path::PathBuf> {
+		self
+			.shared
+			.borrow()
+			.level_stage
+			.as_ref()
+			.map(|stage| stage.path().to_owned())
+	}
+
+	fn save_authored_scene(&mut self) -> Result<Option<std::path::PathBuf>> {
+		let mut shared = self.shared.borrow_mut();
+		let Some(stage) = &mut shared.level_stage else {
+			return Ok(None);
+		};
+		stage.save()?;
+		Ok(Some(stage.path().to_owned()))
+	}
 }
 struct ViewportItem {
 	shared: Rc<RefCell<EditorState>>,
 	rect: PixelRect,
+}
+
+struct StageItem {
+	shared: Rc<RefCell<EditorState>>,
+}
+
+impl WorkspaceItem for StageItem {
+	fn id(&self) -> &str {
+		PANEL_STAGE
+	}
+
+	fn title(&self) -> &str {
+		"Stage"
+	}
+
+	fn render(&mut self, ui: &mut Ui<'_>, rect: PixelRect) -> Result<()> {
+		let mut shared = self.shared.borrow_mut();
+		let stage = shared.imgui_stage.clone();
+		stage.borrow_mut().draw(&mut shared, ui, rect)
+	}
 }
 
 /// Scene hierarchy with editor-style column headings.
@@ -1263,15 +1449,245 @@ struct TimelineItem {
 }
 
 impl EditorState {
+	/// Reset per-scene application state after the view's asset was replaced
+	/// or extended by an import. A surviving stage subtree keeps its layer
+	/// session and pane state; a fresh scene retires them.
+	pub(super) fn reopened(&mut self) {
+		// Import merges preserve the stage marker; open/new replace the asset
+		// wholesale, so a stage subtree that is still present means the session
+		// should keep editing it.
+		let stage_survives = self.view.asset.scene().stage_root.is_some();
+		if !stage_survives {
+			self.level_stage = None;
+			self.stage_history_request = None;
+			*self.imgui_stage.borrow_mut() = StagePane::new();
+		}
+		self.rows = scene_rows(self.view.asset.scene());
+		self.selected = ModelSelection::default();
+		self.hovered_node = None;
+		self.marquee_hovered.clear();
+		self.marquee = None;
+		self.last_hover_pick = None;
+		self.isolate_selection = false;
+		self.dof_picker.cancel();
+		self.journal = EditJournal::default();
+		self.permit_start = true;
+		self.imgui = viewport_controls(&self.view);
+		*self.imgui_outliner.borrow_mut() = ImguiOutliner::new();
+		*self.imgui_namespaces.borrow_mut() = ImguiNamespaceEditor::new();
+		*self.imgui_properties.borrow_mut() = ImguiProperties::new();
+		self.anilm_client.cancel();
+		self.last_anilm_skeleton = None;
+		self.imgui_anilm.borrow_mut().blur();
+		if !self.view.studio.has_environment_file() {
+			self.environment_path.clear();
+			self.environment_error = None;
+		}
+		*self.imgui_timeline.borrow_mut() = ImguiTimeline::new();
+		self.transform_tool = Some(tool::transform_gizmo());
+	}
+
+	/// Graft a freshly evaluated stage into the live scene: the previous
+	/// stage subtree is retired, then the new evaluation merges under its
+	/// stage container next to any imported content.
+	pub(super) fn merge_stage_preview(&mut self, asset: GlbAsset, path: &str) -> Result<()> {
+		self.cancel_tool();
+		self.view.orbit.cancel_pointer();
+		self.active_tool = ViewportTool::Navigate;
+		self.marquee = None;
+		self.marquee_hovered.clear();
+		self.hovered_node = None;
+		self.isolate_selection = false;
+		self.anilm_client.cancel();
+		self.merge_stage_evaluation(asset)?;
+		self.select_stage_path(path);
+		Ok(())
+	}
+
+	/// Merge a fresh stage evaluation into the live scene — retire the old
+	/// staged subtree, import the new one beside other content, refresh rows,
+	/// bounds, and renderer budgets. Tool and selection state is untouched;
+	/// callers re-select via `select_stage_path`/`locate_stage_path`.
+	fn merge_stage_evaluation(&mut self, asset: GlbAsset) -> Result<()> {
+		if let Some(stage_root) = self.view.asset.scene().stage_root
+			&& let Some(index) = self
+				.view
+				.asset
+				.scene()
+				.nodes
+				.iter()
+				.position(|node| node.id == stage_root)
+		{
+			self.view.asset.delete_nodes(&[index]);
+		}
+		self.view.asset.import(asset, "")?;
+		self.rows = scene_rows(self.view.asset.scene());
+		let mut bounds = None;
+		for row in scene_node_info(self.view.asset.scene())
+			.iter()
+			.filter(|row| row.parent.is_none())
+		{
+			if let Some(part) = row.bounds {
+				expand(&mut bounds, part);
+			}
+		}
+		if let Some(part) = self.view.asset.animation().skeleton_bounds() {
+			expand(&mut bounds, part);
+		}
+		if let Some(bounds) = bounds {
+			self.view.bounds = bounds;
+		}
+		self.view.mark_preview_asset_changed();
+		Ok(())
+	}
+
+	pub(super) fn select_stage_path(&mut self, path: &str) {
+		let selected = self.locate_stage_path(path);
+		self.selected = selected.map_or_else(ModelSelection::default, |idx| {
+			ModelSelection::node_list(vec![idx])
+		});
+		self.view.dirty = true;
+	}
+
+	/// Scene index of the node addressed by USD prim `path`, or `None` when
+	/// the path is not instantiated. Resolves inside the stage subtree first —
+	/// imported content may share prim names with the level.
+	fn locate_stage_path(&self, path: &str) -> Option<usize> {
+		let scene = self.view.asset.scene();
+		let locate = |mut parent| {
+			let mut selected = None;
+			for name in path.split('/').filter(|name| !name.is_empty()) {
+				let index = scene
+					.nodes
+					.iter()
+					.position(|node| node.name == name && node.parent == parent)?;
+				selected = Some(index);
+				parent = scene.nodes[index].id;
+			}
+			selected
+		};
+		scene
+			.stage_root
+			.and_then(&locate)
+			.or_else(|| locate(SceneNodeId(0)))
+	}
+
+	pub(super) fn stage_path_for_node(&self, index: usize) -> Option<String> {
+		let layer = &self.level_stage.as_ref()?.layer;
+		let scene = self.view.asset.scene();
+		let mut names = Vec::new();
+		let mut current = Some(index);
+		while let Some(index) = current {
+			let node = scene.nodes.get(index)?;
+			if scene.stage_root == Some(node.id) {
+				// Under the stage container — its own name is not a prim, so
+				// the collected names below it form the USD path. Works even
+				// when the container was reparented under another node.
+				names.reverse();
+				let path = format!("/{}", names.join("/"));
+				return layer.spec(&path).map(|_| path);
+			}
+			names.push(node.name.as_str());
+			current = self.rows.get(index)?.parent;
+		}
+		names.reverse();
+		let full = format!("/{}", names.join("/"));
+		layer.spec(&full).map(|_| full)
+	}
+
+	/// Whether `index` is the stage container node — a display marker for
+	/// the staged file, not an editable prim.
+	pub(super) fn is_stage_container(&self, index: usize) -> bool {
+		let scene = self.view.asset.scene();
+		scene
+			.nodes
+			.get(index)
+			.is_some_and(|node| scene.stage_root == Some(node.id))
+	}
+
+	/// Write local transforms into the level layer and commit them to the
+	/// stage's undo history. Edits land in the live layer for every root
+	/// kind — only in-place `save` is gated on a text source — so they
+	/// persist through Save As and flattened export on read-only roots.
+	/// The scene is not re-merged — callers either keep it in sync
+	/// themselves or re-merge via `merge_stage_evaluation`.
+	pub(super) fn write_stage_transforms(&mut self, edits: &[(String, Transform)]) -> Result<()> {
+		let Some(stage) = &mut self.level_stage else {
+			return Ok(());
+		};
+		let mut next = stage.layer.clone();
+		for (path, t) in edits {
+			LevelStage::set_transform(&mut next, path, t)?;
+		}
+		stage.commit(next);
+		Ok(())
+	}
+
+	/// Write gizmo local transforms into the level layer for staged prims and
+	/// apply them incrementally to the live scene without re-evaluating or
+	/// re-uploading the entire USD stage. Falls back to full stage evaluation
+	/// only if an edited prim path is not yet mapped in the live scene.
+	pub(super) fn set_stage_transforms(&mut self, edits: &[(String, Transform)]) -> Result<()> {
+		self.write_stage_transforms(edits)?;
+		if self.level_stage.is_none() {
+			return Ok(());
+		}
+		let mut mapped = Vec::with_capacity(edits.len());
+		for (path, transform) in edits {
+			let Some(index) = self.locate_stage_path(path) else {
+				mapped.clear();
+				break;
+			};
+			mapped.push((index, *transform));
+		}
+		if mapped.len() == edits.len() {
+			let mut indices = Vec::with_capacity(mapped.len());
+			for (index, transform) in mapped {
+				if let Some(node) = self.view.asset.node_mut(index) {
+					node.local_transform = transform;
+				}
+				indices.push(index);
+			}
+			self.view.asset.sync_skeletons_from_scene();
+			self.refresh_row_bounds();
+			if !indices.is_empty() {
+				self.selected = ModelSelection::node_list(indices);
+				self.view.dirty = true;
+			}
+			return Ok(());
+		}
+		let Some(stage) = &self.level_stage else {
+			return Ok(());
+		};
+		let preview = stage.evaluate(&stage.layer)?;
+		self.merge_stage_evaluation(preview)?;
+		let indices: Vec<usize> = edits
+			.iter()
+			.filter_map(|(path, _)| self.locate_stage_path(path))
+			.collect();
+		if !indices.is_empty() {
+			self.selected = ModelSelection::node_list(indices);
+			self.view.dirty = true;
+		}
+		Ok(())
+	}
+
 	fn handle_shortcuts(&mut self, event: &InputEvent) -> Result<()> {
+		if event.kind == InputEventKind::KeyDown && event.key == Key::Escape && self.dof_picker.cancel()
+		{
+			return Ok(());
+		}
 		let outliner = self.imgui_outliner.clone();
-		if outliner.borrow_mut().handle_key(event, self) {
+		if outliner.borrow().captures_keyboard() || outliner.borrow_mut().handle_key(event, self) {
 			return Ok(());
 		}
 		self.view.handle_view_key(event)?;
 		// Edit shortcuts work after selecting a node in the Outliner.
 		if event.kind == InputEventKind::KeyDown && !event.key_repeat {
 			match event.key {
+				Key::N if !event.ctrl() && !event.alt() && !event.shift() => {
+					self.toggle_tool(ViewportTool::Navigate);
+				}
 				Key::Q if !event.ctrl() && !event.alt() && !event.shift() => {
 					self.toggle_tool(ViewportTool::Select);
 				}
@@ -1329,6 +1745,10 @@ impl EditorState {
 	) -> bool {
 		if self.imgui.text_event(event, &mut *clipboard)
 			|| self
+				.imgui_stage
+				.borrow_mut()
+				.text_event(event, &mut *clipboard)
+			|| self
 				.imgui_outliner
 				.borrow_mut()
 				.text_event(event, &mut *clipboard)
@@ -1354,18 +1774,38 @@ impl EditorState {
 		if event.kind != InputEventKind::KeyDown || !event.ctrl() {
 			return false;
 		}
+		if self.level_stage.is_some() && !text_active && !event.alt() && !event.key_repeat {
+			match event.key {
+				Key::Z => {
+					self.stage_history_request = Some(event.shift());
+					return true;
+				}
+				Key::Y => {
+					self.stage_history_request = Some(true);
+					return true;
+				}
+				_ => {}
+			}
+		}
 		match event.key {
 			Key::V if text_active => {
 				let Some(path) = clipboard() else {
 					return false;
 				};
-				if self.selected == ModelSelection::Studio {
+				if self.selected.includes(ViewportEntry::Studio) {
 					self.environment_path = path.trim().to_owned();
 				}
 				true
 			}
 			Key::G if !text_active && !event.alt() && !event.shift() && !event.key_repeat => {
 				self.group_selected_nodes()
+			}
+			Key::C if !text_active && !event.alt() && !event.shift() => self.copy_selected_nodes(),
+			Key::V if !text_active && !event.alt() && !event.shift() && !event.key_repeat => {
+				self.paste_clipboard_nodes()
+			}
+			Key::D if !text_active && !event.alt() && !event.shift() && !event.key_repeat => {
+				self.duplicate_selected_nodes()
 			}
 			Key::Y if !text_active => self.redo_edit(),
 			Key::Z if !text_active && event.shift() => self.redo_edit(),
@@ -1393,11 +1833,20 @@ impl EditorState {
 		scale: f32,
 		f: impl FnOnce(&mut dyn ModelTransformTool, ModelToolView<'_>) -> T,
 	) -> Option<T> {
+		// The stage container is a display marker for the staged file, not a
+		// movable prim — never let it become a transform-tool target.
+		let selected: Vec<usize> = self
+			.selected
+			.nodes()
+			.iter()
+			.copied()
+			.filter(|&index| !self.is_stage_container(index))
+			.collect();
 		let tool = self.transform_tool.as_deref_mut()?;
 		let view = ModelToolView {
 			mode: self.active_tool,
 			scene: self.view.asset.scene(),
-			selected: self.selected.nodes(),
+			selected: &selected,
 			camera: &self.view.orbit.camera,
 			rect,
 			scale,
@@ -1406,17 +1855,20 @@ impl EditorState {
 	}
 
 	fn toggle_tool(&mut self, tool: ViewportTool) {
-		if self.tool_is_dragging() {
+		if self.tool_is_dragging() || self.view.orbit.is_dragging() || self.marquee.is_some() {
 			return;
 		}
 		let tool = if self.active_tool == tool {
-			idle_tool(&self.view)
+			ViewportTool::Navigate
 		} else {
 			tool
 		};
 		if self.active_tool != tool {
 			self.active_tool = tool;
 			self.cancel_tool();
+			if tool == ViewportTool::Navigate && self.hovered_node.take().is_some() {
+				self.view.dirty = true;
+			}
 		}
 	}
 
@@ -1429,7 +1881,7 @@ impl EditorState {
 	}
 
 	/// Node index for `id` in the current scene order.
-	fn node_index(&self, id: SceneNodeId) -> Option<usize> {
+	pub(super) fn node_index(&self, id: SceneNodeId) -> Option<usize> {
 		self
 			.view
 			.asset
@@ -1469,9 +1921,9 @@ impl EditorState {
 				})
 				.collect();
 			self.selected = if remapped.is_empty() {
-				ModelSelection::Empty
+				ModelSelection::default()
 			} else {
-				ModelSelection::Nodes(remapped)
+				ModelSelection::node_list(remapped)
 			};
 		}
 		self.hovered_node = None;
@@ -1517,6 +1969,45 @@ impl EditorState {
 		redo: JournalValue,
 	) {
 		self.journal.record(label, merging, kind, undo, redo);
+	}
+
+	pub(super) fn record_studio_change(
+		&mut self,
+		label: &str,
+		before: StudioLighting,
+		merging: bool,
+	) {
+		self.view.dirty = true;
+		self.record_edit(
+			label,
+			merging,
+			JournalKind::Studio,
+			JournalValue::Studio(Box::new(before)),
+			JournalValue::Studio(Box::new(self.view.studio.clone())),
+		);
+	}
+
+	fn pick_focus(&mut self, rect: PixelRect, pos: [f32; 2]) {
+		let Some(depth) =
+			self
+				.dof_picker
+				.pick(self.view.asset.scene(), &self.view.orbit.camera, rect, pos)
+		else {
+			return;
+		};
+		let before = self.view.post;
+		self.view.post.dof_focus_mode = DepthOfFieldFocusMode::Manual;
+		self.view.post.dof_focus_distance = depth;
+		if self.view.post != before {
+			self.view.dirty = true;
+			self.record_edit(
+				"Pick Focus Distance",
+				false,
+				JournalKind::Post,
+				JournalValue::Post(before),
+				JournalValue::Post(self.view.post),
+			);
+		}
 	}
 
 	/// End the merge boundary — call each frame while the pointer is up.
@@ -1594,6 +2085,74 @@ impl EditorState {
 			return Ok(true);
 		}
 		Ok(false)
+	}
+
+	/// Move set for a drag drop: the whole selection when it covers the
+	/// dragged row (node ids in selection order), otherwise the dragged node
+	/// alone — an unselected row drag moves just that row.
+	fn drag_move_ids(&self, dragged: usize) -> Vec<SceneNodeId> {
+		let nodes = &self.view.asset.scene().nodes;
+		let mut ids: Vec<SceneNodeId> = Vec::new();
+		if self.selected.contains_node(dragged) {
+			for &idx in self.selected.nodes() {
+				if let Some(node) = nodes.get(idx) {
+					ids.push(node.id);
+				}
+			}
+		}
+		if ids.is_empty()
+			&& let Some(node) = nodes.get(dragged)
+		{
+			ids.push(node.id);
+		}
+		ids
+	}
+
+	/// Drop `dragged` with its selection onto `target` (zone 0 above, 1 below,
+	/// 2 reparent onto). Every selected node moves; indices are re-resolved
+	/// by node id after each move because `rows` is rebuilt.
+	pub(super) fn move_outliner_selection(
+		&mut self,
+		dragged: usize,
+		target: usize,
+		zone: i8,
+	) -> Result<bool> {
+		if dragged == target || dragged >= self.rows.len() || target >= self.rows.len() {
+			return Ok(false);
+		}
+		let target_id = self.view.asset.scene().nodes[target].id;
+		let mut ids = self.drag_move_ids(dragged);
+		if zone == 1 {
+			// "Below target" inserts land between the target and earlier
+			// drops — reverse so the selection order stays displayed order.
+			ids.reverse();
+		}
+		let mut moved = false;
+		for id in ids {
+			let Some(src) = self.node_index(id) else {
+				continue;
+			};
+			let Some(tgt) = self.node_index(target_id) else {
+				break;
+			};
+			if src == tgt {
+				continue; // dropping the selection onto one of its own rows
+			}
+			moved |= self.move_outliner_node(src, tgt, zone)?;
+		}
+		Ok(moved)
+	}
+
+	/// Unparent `dragged` with its selection back to root level (undoable).
+	pub(super) fn unparent_outliner_selection(&mut self, dragged: usize) -> Result<bool> {
+		let mut moved = false;
+		for id in self.drag_move_ids(dragged) {
+			let Some(src) = self.node_index(id) else {
+				continue;
+			};
+			moved |= self.unparent_outliner_node(src)?;
+		}
+		Ok(moved)
 	}
 
 	/// Rename one scene node with Undo/Redo journaling.
@@ -1813,15 +2372,15 @@ impl EditorState {
 				orbit.set_clip_planes(*near, *far);
 			}
 			(JournalKind::Post, JournalValue::Post(v)) => self.view.post = *v,
-			(JournalKind::Studio, JournalValue::Studio(v)) => self.view.studio = v.clone(),
+			(JournalKind::Studio, JournalValue::Studio(v)) => self.view.studio = v.as_ref().clone(),
 			(JournalKind::SceneAnimation, JournalValue::SceneAnimation(snapshot)) => {
-				let (scene, animation, namespaces, active_clip) = snapshot.as_ref().clone();
+				let (scene_snapshot, active_clip) = snapshot.as_ref().clone();
 				self
 					.view
 					.asset
-					.restore_skeleton_animation_snapshot(scene, animation, namespaces);
+					.restore_skeleton_animation_snapshot(scene_snapshot);
 				self.rows = scene_rows(self.view.asset.scene());
-				self.selected = ModelSelection::Empty;
+				self.selected = ModelSelection::default();
 				self.hovered_node = None;
 				self.marquee_hovered.clear();
 				self.imgui_timeline.borrow_mut().invalidate_keyframe_cache();
@@ -1871,13 +2430,13 @@ impl EditorState {
 			.animation()
 			.has_clips()
 			.then(|| self.view.playback.active_clip());
-		let (before_scene, before_anim, before_ns) = self.view.asset.skeleton_animation_snapshot();
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
 		let expanded = self.expanded_by_id();
 		if !self.view.asset.delete_nodes(&nodes) {
 			return false;
 		}
 		self.cancel_tool();
-		self.selected = ModelSelection::Empty;
+		self.selected = ModelSelection::default();
 		self.hovered_node = None;
 		self.marquee_hovered.clear();
 		self.last_anilm_skeleton = self
@@ -1899,18 +2458,80 @@ impl EditorState {
 		self.view.show_joints = self.view.asset.animation().has_skeletons();
 		self.view.dirty = true;
 
-		let (after_scene, after_anim, after_ns) = self.view.asset.skeleton_animation_snapshot();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
 		self.record_edit(
 			"Delete",
 			false,
 			JournalKind::SceneAnimation,
-			JournalValue::SceneAnimation(Box::new((
-				before_scene,
-				before_anim,
-				before_ns,
-				before_clip,
-			))),
-			JournalValue::SceneAnimation(Box::new((after_scene, after_anim, after_ns, after_clip))),
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, after_clip))),
+		);
+		true
+	}
+
+	/// Snapshot the selected subtrees into the editor clipboard (`Ctrl+C`).
+	/// Returns `false` when nothing is selected.
+	pub(super) fn copy_selected_nodes(&mut self) -> bool {
+		let nodes = self.selected.nodes();
+		if nodes.is_empty() {
+			return false;
+		}
+		self.clipboard_nodes = self.view.asset.copy_nodes(nodes);
+		!self.clipboard_nodes.is_empty()
+	}
+
+	/// Paste the clipboard forest into the scene (`Ctrl+V`), selecting the
+	/// new roots. Forest roots re-attach under their recorded parents while
+	/// those still exist. Full Undo/Redo journaling.
+	pub(super) fn paste_clipboard_nodes(&mut self) -> bool {
+		if self.clipboard_nodes.is_empty() {
+			return false;
+		}
+		let forest = self.clipboard_nodes.clone();
+		self.paste_node_forest(&forest, "Paste")
+	}
+
+	/// Duplicate the selected subtrees in place (`Ctrl+D`), selecting the
+	/// copies. Full Undo/Redo journaling.
+	pub(super) fn duplicate_selected_nodes(&mut self) -> bool {
+		let forest = self.view.asset.copy_nodes(self.selected.nodes());
+		if forest.is_empty() {
+			return false;
+		}
+		self.paste_node_forest(&forest, "Duplicate")
+	}
+
+	/// Shared paste/duplicate body: instantiate a `copy_nodes` forest, select
+	/// the new roots, and journal the scene change.
+	fn paste_node_forest(&mut self, forest: &[SceneNode], label: &'static str) -> bool {
+		let before_clip = self
+			.view
+			.asset
+			.animation()
+			.has_clips()
+			.then(|| self.view.playback.active_clip());
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
+		let expanded = self.expanded_by_id();
+		let roots = self.view.asset.paste_nodes(forest);
+		if roots.is_empty() {
+			return false;
+		}
+		let scene = self.view.asset.scene();
+		let root_ids: Vec<SceneNodeId> = roots.iter().map(|&i| scene.nodes[i].id).collect();
+		self.cancel_tool();
+		self.hovered_node = None;
+		self.marquee_hovered.clear();
+		self.rebuild_rows(&expanded, &root_ids);
+		self.imgui_timeline.borrow_mut().invalidate_keyframe_cache();
+		self.view.dirty = true;
+
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
+		self.record_edit(
+			label,
+			false,
+			JournalKind::SceneAnimation,
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
 		);
 		true
 	}
@@ -1925,7 +2546,7 @@ impl EditorState {
 			.animation()
 			.has_clips()
 			.then(|| self.view.playback.active_clip());
-		let (before_scene, before_anim, before_ns) = self.view.asset.skeleton_animation_snapshot();
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
 		let mut expanded = self.expanded_by_id();
 		let selected = self.selected.nodes().to_vec();
 		let group_name = self.next_group_name();
@@ -1936,6 +2557,19 @@ impl EditorState {
 			return false;
 		};
 		expanded.insert(group_id, true);
+		// The group lands at the selection's level — expand its ancestors so
+		// it is not hidden under a collapsed parent.
+		{
+			let nodes = &self.view.asset.scene().nodes;
+			let mut cursor = nodes[group_idx].parent;
+			while cursor.0 != 0 {
+				expanded.insert(cursor, true);
+				cursor = nodes
+					.iter()
+					.find(|n| n.id == cursor)
+					.map_or(SceneNodeId(0), |n| n.parent);
+			}
+		}
 		self.cancel_tool();
 		self.hovered_node = None;
 		self.marquee_hovered.clear();
@@ -1943,18 +2577,13 @@ impl EditorState {
 		self.imgui_timeline.borrow_mut().invalidate_keyframe_cache();
 		self.view.dirty = true;
 
-		let (after_scene, after_anim, after_ns) = self.view.asset.skeleton_animation_snapshot();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
 		self.record_edit(
 			"Group",
 			false,
 			JournalKind::SceneAnimation,
-			JournalValue::SceneAnimation(Box::new((
-				before_scene,
-				before_anim,
-				before_ns,
-				before_clip,
-			))),
-			JournalValue::SceneAnimation(Box::new((after_scene, after_anim, after_ns, before_clip))),
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
 		);
 		true
 	}
@@ -1986,20 +2615,15 @@ impl EditorState {
 			.animation()
 			.has_clips()
 			.then(|| self.view.playback.active_clip());
-		let (before_scene, before_anim, before_ns) = self.view.asset.skeleton_animation_snapshot();
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
 		let created = self.view.asset.create_namespace(parent_ns, name)?;
-		let (after_scene, after_anim, after_ns) = self.view.asset.skeleton_animation_snapshot();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
 		self.record_edit(
 			"New Namespace",
 			false,
 			JournalKind::SceneAnimation,
-			JournalValue::SceneAnimation(Box::new((
-				before_scene,
-				before_anim,
-				before_ns,
-				before_clip,
-			))),
-			JournalValue::SceneAnimation(Box::new((after_scene, after_anim, after_ns, before_clip))),
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
 		);
 		self.view.dirty = true;
 		Ok(created)
@@ -2020,20 +2644,15 @@ impl EditorState {
 			.animation()
 			.has_clips()
 			.then(|| self.view.playback.active_clip());
-		let (before_scene, before_anim, before_ns) = self.view.asset.skeleton_animation_snapshot();
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
 		let renamed = self.view.asset.rename_namespace(old_ns, new_short_name)?;
-		let (after_scene, after_anim, after_ns) = self.view.asset.skeleton_animation_snapshot();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
 		self.record_edit(
 			"Rename Namespace",
 			false,
 			JournalKind::SceneAnimation,
-			JournalValue::SceneAnimation(Box::new((
-				before_scene,
-				before_anim,
-				before_ns,
-				before_clip,
-			))),
-			JournalValue::SceneAnimation(Box::new((after_scene, after_anim, after_ns, before_clip))),
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
 		);
 		self.view.dirty = true;
 		Ok(renamed)
@@ -2051,24 +2670,19 @@ impl EditorState {
 			.animation()
 			.has_clips()
 			.then(|| self.view.playback.active_clip());
-		let (before_scene, before_anim, before_ns) = self.view.asset.skeleton_animation_snapshot();
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
 		let moved = self
 			.view
 			.asset
 			.move_nodes_to_namespace(&selected, target_ns)?;
 		if moved > 0 {
-			let (after_scene, after_anim, after_ns) = self.view.asset.skeleton_animation_snapshot();
+			let after_snapshot = self.view.asset.skeleton_animation_snapshot();
 			self.record_edit(
 				"Move to Namespace",
 				false,
 				JournalKind::SceneAnimation,
-				JournalValue::SceneAnimation(Box::new((
-					before_scene,
-					before_anim,
-					before_ns,
-					before_clip,
-				))),
-				JournalValue::SceneAnimation(Box::new((after_scene, after_anim, after_ns, before_clip))),
+				JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+				JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
 			);
 			self.view.dirty = true;
 		}
@@ -2083,7 +2697,7 @@ impl EditorState {
 			.animation()
 			.has_clips()
 			.then(|| self.view.playback.active_clip());
-		let (before_scene, before_anim, before_ns) = self.view.asset.skeleton_animation_snapshot();
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
 		let expanded = self.expanded_by_id();
 		let selected_ids = self.selected_node_ids();
 		let affected = self.view.asset.delete_namespace(ns, mode)?;
@@ -2107,18 +2721,13 @@ impl EditorState {
 		self.view.show_joints = self.view.asset.animation().has_skeletons();
 		self.view.dirty = true;
 
-		let (after_scene, after_anim, after_ns) = self.view.asset.skeleton_animation_snapshot();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
 		self.record_edit(
 			"Delete Namespace",
 			false,
 			JournalKind::SceneAnimation,
-			JournalValue::SceneAnimation(Box::new((
-				before_scene,
-				before_anim,
-				before_ns,
-				before_clip,
-			))),
-			JournalValue::SceneAnimation(Box::new((after_scene, after_anim, after_ns, after_clip))),
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, after_clip))),
 		);
 		Ok(affected)
 	}
@@ -2192,7 +2801,7 @@ impl EditorState {
 			.animation()
 			.has_clips()
 			.then(|| self.view.playback.active_clip());
-		let (before_scene, before_anim, before_ns) = self.view.asset.skeleton_animation_snapshot();
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
 		let expanded = self.expanded_by_id();
 		let short_clip_name = anilm_clip_name(&artifact.prompt);
 
@@ -2249,23 +2858,13 @@ impl EditorState {
 		}
 		self.view.dirty = true;
 
-		let (after_scene, after_anim, after_ns) = self.view.asset.skeleton_animation_snapshot();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
 		self.record_edit(
 			"AniLM Generate",
 			false,
 			JournalKind::SceneAnimation,
-			JournalValue::SceneAnimation(Box::new((
-				before_scene,
-				before_anim,
-				before_ns,
-				before_clip,
-			))),
-			JournalValue::SceneAnimation(Box::new((
-				after_scene,
-				after_anim,
-				after_ns,
-				Some(clip_idx),
-			))),
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, Some(clip_idx)))),
 		);
 
 		Ok(format!(
@@ -2278,7 +2877,7 @@ impl EditorState {
 		&self,
 		frames: &crate::anilm::CmpMotionFrames,
 		short_clip_name: &str,
-	) -> Option<(usize, oa::anim::AnimationClip)> {
+	) -> Option<(usize, oa::AnimationClip)> {
 		let anim = self.view.asset.animation();
 		let mut candidates = Vec::new();
 		if let Some(node_idx) = self.selected.node()
@@ -2385,7 +2984,7 @@ impl WorkspaceItem for ViewportItem {
 		let model = shared.view.image();
 		let post = shared.view.post;
 		let studio_before = shared.view.studio.clone();
-		let camera_active = shared.selected == ModelSelection::Camera;
+		let camera_active = shared.selected.includes(ViewportEntry::Camera);
 		let grid_on = shared.view.show_grid;
 		let use_all_lights = shared
 			.view
@@ -2397,7 +2996,11 @@ impl WorkspaceItem for ViewportItem {
 		let isolate_on = shared.isolate_selection && !shared.selected.nodes().is_empty();
 		let has_skeletons = shared.view.asset.animation().has_skeletons();
 		let joints_on = shared.view.show_joints;
-		let skeleton_overlay = has_skeletons.then(|| {
+		let gpu_skeleton = shared
+			.view
+			.frame()
+			.is_some_and(oa::render::RenderFrame::has_gpu_overlay);
+		let skeleton_overlay = (has_skeletons && !gpu_skeleton).then(|| {
 			let mut opts = skeleton_display_options(&shared.view);
 			opts.selected_nodes = shared.selected.nodes();
 			opts.primary_node = shared.selected.node();
@@ -2429,6 +3032,7 @@ impl WorkspaceItem for ViewportItem {
 			model,
 			shared.view.display_mode,
 			&post,
+			shared.view.resolved_exposure,
 			camera_active,
 			grid_on,
 			use_all_lights,
@@ -2436,9 +3040,11 @@ impl WorkspaceItem for ViewportItem {
 			isolate_on,
 			isolate_enabled,
 			joints_on,
+			shared.view.backface_culling,
 			has_skeletons,
 			skeleton_overlay,
 			active_tool,
+			&shared.dof_picker,
 			marquee_rect,
 			tool_overlay,
 			screen_percentage,
@@ -2450,9 +3056,13 @@ impl WorkspaceItem for ViewportItem {
 			shared.view.show_joints = !shared.view.show_joints;
 			shared.view.dirty = true;
 		}
+		if action.backface_culling {
+			shared.view.backface_culling = !shared.view.backface_culling;
+			shared.view.dirty = true;
+		}
 		if action.camera {
 			let had_nodes = !shared.selected.nodes().is_empty();
-			shared.selected = ModelSelection::Camera;
+			shared.selected = ModelSelection::viewport_only(ViewportEntry::Camera);
 			if had_nodes {
 				shared.view.dirty = true;
 			}
@@ -2467,25 +3077,11 @@ impl WorkspaceItem for ViewportItem {
 		}
 		if action.use_all_lights {
 			shared.view.studio.use_all_lights = Some(!use_all_lights);
-			shared.view.dirty = true;
-			shared.record_edit(
-				"Use All Lights",
-				false,
-				JournalKind::Studio,
-				JournalValue::Studio(studio_before.clone()),
-				JournalValue::Studio(shared.view.studio.clone()),
-			);
+			shared.record_studio_change("Use All Lights", studio_before.clone(), false);
 		}
 		if action.shadows {
 			shared.view.studio.shadows = !shadows_on;
-			shared.view.dirty = true;
-			shared.record_edit(
-				"Shadows",
-				false,
-				JournalKind::Studio,
-				JournalValue::Studio(studio_before),
-				JournalValue::Studio(shared.view.studio.clone()),
-			);
+			shared.record_studio_change("Shadows", studio_before, false);
 		}
 		if action.isolate_selection {
 			shared.isolate_selection = !shared.isolate_selection;
@@ -2524,8 +3120,14 @@ impl WorkspaceItem for ViewportItem {
 		if action.tone_mapping {
 			shared.view.post.tone_mapping = !post.tone_mapping;
 		}
+		if let Some(mode) = action.tone_mapping_mode {
+			shared.view.post.tone_mapping_mode = mode;
+		}
 		if let Some(exposure) = action.exposure {
 			shared.view.post.exposure = exposure;
+		}
+		if let Some(auto) = action.exposure_auto {
+			shared.view.post.exposure_auto = auto;
 		}
 		if !shared.imgui.owns_press() && !shared.imgui_properties.borrow().owns_press() {
 			shared.end_edit_merge();
@@ -2541,6 +3143,8 @@ impl WorkspaceItem for ViewportItem {
 					"Depth of Field"
 				} else if action.ssr {
 					"Screen-Space Reflections"
+				} else if action.tone_mapping_mode.is_some() {
+					"Tone Mapping"
 				} else {
 					"Post"
 				},
@@ -2576,6 +3180,15 @@ impl WorkspaceItem for ViewportItem {
 			.imgui
 			.blocks_viewport_pointer(event.mouse_x, event.mouse_y);
 		let pos = [event.mouse_x, event.mouse_y];
+		if permit
+			&& inside_viewport
+			&& !blocked_by_chrome
+			&& camera_idle
+			&& shared.dof_picker.wants_press(event)
+		{
+			shared.pick_focus(self.rect, pos);
+			return Ok(());
+		}
 
 		// Active 3D Transform Gizmo drag handling (highest priority while dragging).
 		if shared.tool_is_dragging() {
@@ -2605,7 +3218,28 @@ impl WorkspaceItem for ViewportItem {
 						.flatten();
 					if let Some(commit) = commit {
 						shared.refresh_row_bounds();
-						if let [(id, undo, redo)] = commit.changes.as_slice() {
+						// Staged nodes write their local transform back into
+						// the level layer; plain nodes go to the edit journal.
+						let has_stage = shared.level_stage.is_some();
+						let mut staged = Vec::new();
+						let mut journaled = Vec::new();
+						for (id, before, after) in commit.changes {
+							match has_stage
+								.then(|| {
+									shared
+										.node_index(id)
+										.and_then(|index| shared.stage_path_for_node(index))
+								})
+								.flatten()
+							{
+								Some(path) => staged.push((path, after)),
+								None => journaled.push((id, before, after)),
+							}
+						}
+						if !staged.is_empty() {
+							shared.set_stage_transforms(&staged)?;
+						}
+						if let [(id, undo, redo)] = journaled.as_slice() {
 							shared.record_edit(
 								commit.label,
 								false,
@@ -2613,9 +3247,8 @@ impl WorkspaceItem for ViewportItem {
 								JournalValue::Transform(Box::new(*undo)),
 								JournalValue::Transform(Box::new(*redo)),
 							);
-						} else {
-							let (undo, redo) = commit
-								.changes
+						} else if !journaled.is_empty() {
+							let (undo, redo) = journaled
 								.into_iter()
 								.map(|(id, before, after)| ((id, before), (id, after)))
 								.unzip();
@@ -2638,11 +3271,13 @@ impl WorkspaceItem for ViewportItem {
 			}
 		}
 
+		let navigating = shared.active_tool == ViewportTool::Navigate;
 		let edit_press = event.kind == InputEventKind::MouseDown
 			&& event.button == 1
 			&& permit
 			&& inside_viewport
 			&& !blocked_by_chrome
+			&& !navigating
 			&& !event.alt()
 			&& camera_idle;
 		// Handles get first refusal, followed by direct Move on a joint or mesh.
@@ -2659,7 +3294,7 @@ impl WorkspaceItem for ViewportItem {
 				&& let Some(node) = pick_viewport_node_or_joint(&shared, self.rect, scale, pos[0], pos[1])
 			{
 				if !shared.selected.nodes().contains(&node) {
-					shared.selected = ModelSelection::Nodes(vec![node]);
+					shared.selected = ModelSelection::node_list(vec![node]);
 					shared.view.dirty = true;
 				}
 				captured = shared
@@ -2680,19 +3315,9 @@ impl WorkspaceItem for ViewportItem {
 			}
 		}
 
-		// Marquee rectangle selection when Select or a Transform tool is active (or
-		// LMB is unbound by the active camera preset), keeping Alt+LMB free to orbit.
+		// Plain left-drag in an edit mode gives the selection box the gesture.
 		match event.kind {
-			InputEventKind::MouseDown
-				if edit_press
-					&& (shared.active_tool != ViewportTool::Orbit
-						|| shared
-							.view
-							.orbit
-							.navigation()
-							.gesture(1, event.modifiers)
-							.is_none()) =>
-			{
+			InputEventKind::MouseDown if edit_press => {
 				shared.marquee = Some(MarqueeDrag {
 					start: [event.mouse_x, event.mouse_y],
 					current: [event.mouse_x, event.mouse_y],
@@ -2758,38 +3383,41 @@ impl WorkspaceItem for ViewportItem {
 			_ => {}
 		}
 
-		if shared
-			.view
-			.orbit
-			.handle(event, self.rect, permit && !blocked_by_chrome)
-		{
+		// Navigation mode waives the Alt requirement while retaining the preset's buttons and axes.
+		let gesture = if navigating || event.alt() {
+			shared
+				.view
+				.orbit
+				.navigation()
+				.gesture(event.button, event.modifiers | INPUT_MOD_ALT)
+		} else {
+			None
+		};
+		if shared.view.orbit.handle_with_gesture(
+			event,
+			self.rect,
+			permit && !blocked_by_chrome,
+			gesture,
+		) {
 			shared.view.dirty = true;
 			if shared.hovered_node.take().is_some() {
 				shared.view.dirty = true;
 			}
 		}
 
-		if let Some((x, y, mods)) = shared.view.orbit.take_click()
-			&& mods & INPUT_MOD_ALT == 0
-		{
-			let op = SelectionOp::from_bits(mods);
-			let prev = shared.selected.clone();
-			let hit = pick_viewport_node_or_joint(&shared, self.rect, scale, x, y);
-			match hit {
-				Some(node) => shared.selected.apply_nodes(&[node], op),
-				None => shared.selected.apply_nodes(&[], op),
-			}
-			if shared.selected != prev {
-				shared.view.dirty = true;
-			}
-		}
+		shared.view.orbit.take_click();
 
 		// Live gizmo handle hover + viewport mesh pre-highlight on idle pointer move.
 		if event.kind == InputEventKind::MouseMove
 			&& !shared.view.orbit.is_dragging()
 			&& shared.marquee.is_none()
 		{
-			let over_scene = inside_viewport && !blocked_by_chrome && permit && !event.alt();
+			let over_scene = inside_viewport
+				&& !blocked_by_chrome
+				&& permit
+				&& !shared.dof_picker.is_armed()
+				&& !navigating
+				&& !event.alt();
 			let tool_pos = (over_scene && shared.active_tool.is_transform()).then_some(pos);
 			let tool_hovered = shared
 				.with_transform_tool(self.rect, scale, |tool, view| tool.hover(view, tool_pos))
@@ -2926,8 +3554,14 @@ impl WorkspaceItem for TimelineItem {
 }
 
 /// Row icon and kind label for a scene node.
-pub(super) fn node_icon(node: &SceneNode, has_children: bool) -> (UiIcon, &'static str) {
-	if node.mesh != Default::default() {
+pub(super) fn node_icon(
+	node: &SceneNode,
+	has_children: bool,
+	stage_root: bool,
+) -> (UiIcon, &'static str) {
+	if stage_root {
+		(UiIcon::Stage, "stage")
+	} else if node.mesh != Default::default() {
 		(UiIcon::Mesh, "mesh")
 	} else if has_children {
 		(UiIcon::Group, "group")
@@ -2958,23 +3592,22 @@ fn sibling_position(rows: &[NodeRow], target: usize, dragged: usize) -> usize {
 }
 
 pub(super) fn outliner_rows(rows: &[NodeRow]) -> Vec<usize> {
+	// Build a linear children adjacency list once so tree flattening is O(N)
+	// rather than scanning the entire scene for every expanded parent.
+	let mut children: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+	let mut roots: Vec<usize> = Vec::new();
+	for (index, row) in rows.iter().enumerate() {
+		match row.parent {
+			Some(parent) if parent < rows.len() => children[parent].push(index),
+			_ => roots.push(index),
+		}
+	}
 	let mut emitted = Vec::with_capacity(rows.len());
-	let mut stack: Vec<_> = rows
-		.iter()
-		.enumerate()
-		.rev()
-		.filter_map(|(index, row)| row.parent.is_none().then_some(index))
-		.collect();
+	let mut stack: Vec<usize> = roots.into_iter().rev().collect();
 	while let Some(index) = stack.pop() {
 		emitted.push(index);
-		if rows[index].expanded && rows[index].has_children {
-			stack.extend(
-				rows
-					.iter()
-					.enumerate()
-					.rev()
-					.filter_map(|(child, row)| (row.parent == Some(index)).then_some(child)),
-			);
+		if rows[index].expanded && !children[index].is_empty() {
+			stack.extend(children[index].iter().copied().rev());
 		}
 	}
 	emitted
@@ -3040,6 +3673,17 @@ fn pick_viewport_node_or_joint(
 		) {
 		return Some(joint_node);
 	}
+	if let Some(frame) = view.frame()
+		&& rect.w > 0
+		&& rect.h > 0
+		&& rect.contains(x, y)
+	{
+		let u = (x - rect.x as f32) / rect.w as f32;
+		let v = (y - rect.y as f32) / rect.h as f32;
+		if let Ok(Some(hit)) = frame.try_pick_node_at(u, v) {
+			return hit;
+		}
+	}
 	pick_viewport_node(view.asset.scene(), &view.orbit.camera, rect, x, y)
 }
 
@@ -3050,15 +3694,7 @@ fn pick_viewport_node(
 	x: f32,
 	y: f32,
 ) -> Option<usize> {
-	let viewport = Viewport {
-		x: rect.x as f32,
-		y: rect.y as f32,
-		width: rect.w as f32,
-		height: rect.h as f32,
-		min_depth: 0.0,
-		max_depth: 1.0,
-	};
-	let ray = camera.try_view_ray(viewport, x, y, oa::vlm::INVERSE_TOLERANCE)?;
+	let ray = tool::viewport_ray(camera, rect, [x, y])?;
 	pick_node(scene, ray, oa::vlm::INVERSE_TOLERANCE).map(|hit| hit.node)
 }
 
@@ -3128,7 +3764,21 @@ pub(super) fn pick_nodes_and_joints_in_rect(
 	marquee: imgui::Rect,
 ) -> Vec<usize> {
 	let scene = view.asset.scene();
-	let mut hits = pick_nodes_in_rect(scene, rows, &view.orbit.camera, rect, marquee);
+	let mut hits = if let Some(frame) = view.frame()
+		&& rect.w > 0
+		&& rect.h > 0
+		&& marquee.width() > 0.0
+		&& marquee.height() > 0.0
+		&& let Ok(Some(gpu_hits)) = frame.try_pick_nodes_in_rect(
+			(marquee.min()[0] - rect.x as f32) / rect.w as f32,
+			(marquee.min()[1] - rect.y as f32) / rect.h as f32,
+			(marquee.max()[0] - rect.x as f32) / rect.w as f32,
+			(marquee.max()[1] - rect.y as f32) / rect.h as f32,
+		) {
+		gpu_hits
+	} else {
+		pick_nodes_in_rect(scene, rows, &view.orbit.camera, rect, marquee)
+	};
 	if !view.show_joints
 		|| !view.asset.animation().has_skeletons()
 		|| rect.w == 0

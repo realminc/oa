@@ -413,6 +413,7 @@ pub(in crate::runtime) fn reflect_push_constant_size(words: &[u32]) -> Result<u3
 	const OP_TYPE_INT: u16 = 21;
 	const OP_TYPE_FLOAT: u16 = 22;
 	const OP_TYPE_VECTOR: u16 = 23;
+	const OP_TYPE_MATRIX: u16 = 24;
 	const OP_TYPE_STRUCT: u16 = 30;
 	const OP_TYPE_POINTER: u16 = 32;
 	const OP_MEMBER_DECORATE: u16 = 72;
@@ -456,7 +457,7 @@ pub(in crate::runtime) fn reflect_push_constant_size(words: &[u32]) -> Result<u3
 				}
 				types[id] = SpirvType::Scalar(width / 8);
 			}
-			OP_TYPE_VECTOR if operands.len() >= 3 => {
+			OP_TYPE_VECTOR | OP_TYPE_MATRIX if operands.len() >= 3 => {
 				let id = checked_spirv_id(operands[0], bound)?;
 				checked_spirv_id(operands[1], bound)?;
 				types[id] = SpirvType::Vector {

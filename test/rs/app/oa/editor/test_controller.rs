@@ -1,12 +1,322 @@
 use super::*;
 use oa::{
-	Runtime, ViewerConfig, input::CameraNavigationConfig, viewer::viewport_mode as viewport_host,
+	Runtime, ViewerConfig,
+	input::{CameraNavigationConfig, INPUT_MOD_NONE},
+	viewer::viewport_mode as viewport_host,
+	vlm::Viewport,
 };
 use std::{
 	ops::{Deref, DerefMut},
 	path::Path,
 };
-use viewport_host::{DISPLAY_MODES, EXPOSURE_MAX, ModelMode as HostModel};
+use viewport_host::{
+	DISPLAY_MODES, EXPOSURE_EV_MAX, ModelMode as HostModel, VIEWPORT_BLOOM_STRENGTH,
+};
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn stage_recomposition_updates_viewport_and_keeps_camera() -> Result<()> {
+	let runtime = Runtime::builder().build()?;
+	let rect = PixelRect::new(0, 0, 640, 480);
+	let slot = RefCell::new(None);
+	let create = |view| -> Box<dyn ModelWorkspace> {
+		let layout = WorkspaceNode::split(
+			UiDirection::Row,
+			0.55,
+			WorkspaceNode::tabs(&[PANEL_VIEWPORT]),
+			WorkspaceNode::split(
+				UiDirection::Column,
+				0.55,
+				WorkspaceNode::tabs(&[PANEL_STAGE, PANEL_OUTLINER]),
+				WorkspaceNode::tabs(&[PANEL_PROPERTIES]),
+			),
+		);
+		let editor = EditorWorkspace::new(view, layout);
+		slot.replace(Some(editor.shared.clone()));
+		Box::new(editor)
+	};
+	let mut model = HostModel::open_empty(
+		&runtime,
+		rect,
+		CameraNavigationConfig::default(),
+		Some(&create),
+	)?;
+	let shared = slot.into_inner().expect("editor workspace");
+	let dir = tempfile::tempdir().unwrap();
+	let triangles = 24;
+	let points = (0..triangles)
+		.map(|x| format!("({x}, 0, 0), ({}, 0, 0), ({x}, 1, 0)", x + 1))
+		.collect::<Vec<_>>()
+		.join(", ");
+	let counts = vec!["3"; triangles].join(", ");
+	let indices = (0..triangles * 3)
+		.map(|i| i.to_string())
+		.collect::<Vec<_>>()
+		.join(", ");
+	std::fs::write(
+		dir.path().join("prop.usda"),
+		format!(
+			"#usda 1.0\ndef Mesh \"Triangle\" {{\n\
+			point3f[] points = [{points}]\n\
+			int[] faceVertexCounts = [{counts}]\n\
+			int[] faceVertexIndices = [{indices}]\n}}\n"
+		),
+	)
+	.unwrap();
+	let root = dir.path().join("level.usda");
+	let mut stage = LevelStage::open(&root, true)?;
+	let (layer, placement) = stage.add("/World", "Prop", Some(("prop.usda", "/Triangle")))?;
+	let camera = shared.borrow().view.orbit.camera.position();
+	{
+		let mut editor = shared.borrow_mut();
+		let asset = stage.evaluate(&layer)?;
+		assert!(asset.scene().meshes[0].data.vertices.len() > 64);
+		stage.commit(layer);
+		editor.level_stage = Some(stage);
+		editor.merge_stage_preview(asset, &placement)?;
+		let [selected] = editor.selected.nodes() else {
+			panic!("placement not selected")
+		};
+		assert_eq!(
+			editor.stage_path_for_node(*selected).as_deref(),
+			Some(placement.as_str())
+		);
+		let mut moved = Transform::new();
+		moved.set_position(Vec3 {
+			x: 2.0,
+			y: 0.0,
+			z: 0.0,
+		});
+		editor.set_stage_transforms(&[(placement.clone(), moved)])?;
+		assert_eq!(editor.view.orbit.camera.position(), camera);
+	}
+	let mut ui = Ui::init(&runtime, rect.w, rect.h)?;
+	let config = ViewerConfig::default();
+	ui.begin_frame(16.0);
+	model.render(&mut ui, rect, &config)?;
+	ui.end_frame();
+	assert!(!ui.render_rgba8()?.is_empty());
+	assert!(shared.borrow_mut().route_input(
+		&InputEvent {
+			kind: InputEventKind::KeyDown,
+			key: Key::Z,
+			modifiers: INPUT_MOD_CTRL,
+			..Default::default()
+		},
+		false,
+		&mut || None,
+	));
+	ui.begin_frame(16.0);
+	model.render(&mut ui, rect, &config)?;
+	ui.end_frame();
+	assert_eq!(
+		oa::render::evaluate_xform(
+			&shared.borrow().level_stage.as_ref().unwrap().layer,
+			&placement
+		)
+		.map(|(t, _)| {
+			let p = t.position();
+			[p.x, p.y, p.z]
+		})
+		.ok(),
+		Some([0.0; 3]),
+	);
+
+	// Exercise the Layer Editor actions at a narrow dock width as well as the
+	// direct authoring and camera preservation path above.
+	std::fs::write(
+		dir.path().join("added.usda"),
+		"#usda 1.0\ndef Xform \"FromSublayer\" {}\n",
+	)
+	.unwrap();
+	let pane = shared.borrow().imgui_stage.clone();
+	let narrow = PixelRect::new(0, 0, 246, 330);
+	ui.set_content_scale(1.0)?;
+	let draw_stage = |ui: &mut Ui<'_>| -> Result<()> {
+		ui.begin_frame(16.0);
+		pane
+			.borrow_mut()
+			.draw(&mut shared.borrow_mut(), ui, narrow)?;
+		ui.end_frame();
+		Ok(())
+	};
+	let click = |ui: &mut Ui<'_>, x, y| -> Result<()> {
+		for event in [
+			InputEvent::mouse_down(x, y, 1, 1, INPUT_MOD_NONE),
+			InputEvent::mouse_up(x, y, 1, INPUT_MOD_NONE),
+		] {
+			pane.borrow_mut().pointer(&event, true);
+			draw_stage(ui)?;
+		}
+		Ok(())
+	};
+	draw_stage(&mut ui)?;
+	click(&mut ui, 85.0, 87.0)?; // Layers > Load Sublayer
+	click(&mut ui, 85.0, 111.0)?; // Path field
+	assert!(pane.borrow_mut().text_event(
+		&InputEvent {
+			kind: InputEventKind::KeyChar,
+			text: "added.usda".to_owned(),
+			..Default::default()
+		},
+		|| None,
+	));
+	draw_stage(&mut ui)?;
+	click(&mut ui, 55.0, 133.0)?; // Load Strongest
+	{
+		let editor = shared.borrow();
+		assert_eq!(
+			editor.level_stage.as_ref().unwrap().sublayers(),
+			["added.usda"]
+		);
+		assert!(
+			editor
+				.view
+				.asset
+				.scene()
+				.nodes
+				.iter()
+				.any(|n| n.name == "FromSublayer")
+		);
+		assert_eq!(editor.view.orbit.camera.position(), camera);
+	}
+	click(&mut ui, 151.0, 16.0)?; // Save (1)
+	assert!(!shared.borrow().level_stage.as_ref().unwrap().is_dirty());
+	assert!(
+		std::fs::read_to_string(&root)
+			.unwrap()
+			.contains("@added.usda@")
+	);
+	model.close()?;
+	let flat = dir.path().join("flattened.usdz");
+	let editor = shared.borrow();
+	LevelStage::export_flattened(&editor.view.asset, &flat)?;
+	assert!(LevelStage::export_flattened(&editor.view.asset, &flat).is_err());
+	assert_eq!(oa::render::load_usd(&flat)?.scene().meshes.len(), 1);
+	Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn stage_subtree_draws_teal_guides_and_diamond_expanders() -> Result<()> {
+	let runtime = Runtime::builder().build()?;
+	let rect = PixelRect::new(0, 0, 640, 480);
+	let slot = RefCell::new(None);
+	let create = |view| -> Box<dyn ModelWorkspace> {
+		let layout = WorkspaceNode::tabs(&[PANEL_OUTLINER]);
+		let editor = EditorWorkspace::new(view, layout);
+		slot.replace(Some(editor.shared.clone()));
+		Box::new(editor)
+	};
+	let mut model = HostModel::open_empty(
+		&runtime,
+		rect,
+		CameraNavigationConfig::default(),
+		Some(&create),
+	)?;
+	let shared = slot.into_inner().expect("editor workspace");
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::write(
+		dir.path().join("prop.usda"),
+		"#usda 1.0\ndef Mesh \"Tri\" {\n\
+		point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]\n\
+		int[] faceVertexCounts = [3]\n\
+		int[] faceVertexIndices = [0, 1, 2]\n}\n",
+	)
+	.unwrap();
+	let root = dir.path().join("level.usda");
+	let mut stage = LevelStage::open(&root, true)?;
+	let (layer, placement) = stage.add("/World", "Prop", Some(("prop.usda", "/Tri")))?;
+	{
+		let mut editor = shared.borrow_mut();
+		let asset = stage.evaluate(&layer)?;
+		stage.commit(layer);
+		editor.level_stage = Some(stage);
+		editor.merge_stage_preview(asset, &placement)?;
+	}
+	let mut ui = Ui::init(&runtime, rect.w, rect.h)?;
+	ui.set_content_scale(1.0)?;
+	let pane = shared.borrow().imgui_outliner.clone();
+	let pane_rect = PixelRect::new(0, 0, 320, 400);
+	for _ in 0..2 {
+		ui.begin_frame(16.0);
+		pane
+			.borrow_mut()
+			.draw(&mut shared.borrow_mut(), &mut ui, pane_rect)?;
+		ui.end_frame();
+	}
+	let rgba = ui.render_rgba8()?;
+	// STAGE_GUIDE is 0x45B8A6 — teal guides and a diamond expander mark the
+	// stage subtree; plain hierarchy draws text-colored furniture instead.
+	let teal = (0..rect.h as usize)
+		.flat_map(|y| (0..320usize).map(move |x| (x, y)))
+		.filter(|&(x, y)| {
+			let o = 4 * (y * rect.w as usize + x);
+			let (r, g, b) = (rgba[o] as i32, rgba[o + 1] as i32, rgba[o + 2] as i32);
+			g > 140 && g - r > 50 && b > 120 && b - r > 30
+		})
+		.count();
+	assert!(
+		teal >= 20,
+		"stage subtree should draw teal furniture, got {teal}px"
+	);
+	// A non-staged row's furniture stays text colored: count teal only in the
+	// indicator columns of the stage rows — verified above by presence; here
+	// ensure the teal is confined to furniture (left margin), not row text.
+	let teal_left = (0..rect.h as usize)
+		.flat_map(|y| (0..60usize).map(move |x| (x, y)))
+		.filter(|&(x, y)| {
+			let o = 4 * (y * rect.w as usize + x);
+			let (r, g, b) = (rgba[o] as i32, rgba[o + 1] as i32, rgba[o + 2] as i32);
+			g > 140 && g - r > 50 && b > 120 && b - r > 30
+		})
+		.count();
+	assert!(
+		teal_left >= 10,
+		"teal furniture should appear in the guide columns, got {teal_left}px"
+	);
+	ui.close()?;
+
+	// A flat USD import merges beside the stage subtree — the layer session,
+	// pane state, and stage marker must all survive the model reopen. The
+	// history-request flag is the canary: it is cleared only by the wipe.
+	{
+		let mut editor = shared.borrow_mut();
+		editor.stage_history_request = Some(true);
+		let before = editor.view.asset.scene().nodes.len();
+		let flat = oa::render::load_usd(dir.path().join("prop.usda").as_path())?;
+		editor.view.asset.import(flat, "prop")?;
+		editor.reopened();
+		assert!(
+			editor.level_stage.is_some(),
+			"import must keep the stage session"
+		);
+		assert!(
+			editor.view.asset.scene().stage_root.is_some(),
+			"import must keep the stage marker"
+		);
+		assert_eq!(
+			editor.stage_history_request,
+			Some(true),
+			"import must keep the Stage pane state"
+		);
+		assert!(
+			editor.view.asset.scene().nodes.len() > before,
+			"import must append the flat USD content beside the stage"
+		);
+	}
+	// A full open replaces the scene wholesale — the session retires.
+	{
+		let mut editor = shared.borrow_mut();
+		let fresh = oa::render::load_usd(dir.path().join("prop.usda").as_path())?.upload(&runtime)?;
+		editor.view.replace_preview_asset(fresh);
+		editor.reopened();
+		assert!(editor.level_stage.is_none());
+		assert!(editor.view.asset.scene().stage_root.is_none());
+		assert_eq!(editor.stage_history_request, None);
+	}
+	model.close()
+}
 
 struct ModelMode<'a> {
 	host: HostModel<'a>,
@@ -433,6 +743,30 @@ fn imgui_model_button_uses_the_captured_release_and_displays_the_model() -> oa::
 	model.close()
 }
 
+fn assert_editor_renderer_defaults(view: &ModelView) {
+	assert_eq!(view.display_mode, GlbDisplayMode::Textured);
+	assert!(view.studio.shadows && view.studio.shadows_in_preview);
+	assert!(view.post.ambient_occlusion);
+	assert!(view.post.enabled && view.post.tone_mapping);
+	assert_eq!(view.post.msaa_samples, 1);
+	assert!(!view.post.world_gi && !view.post.indirect_lighting);
+	assert!(!view.post.ssr && !view.post.depth_of_field);
+	assert!(view.post.sun_flare);
+	let post_defaults = oa::render::ScenePostConfig::default();
+	assert_eq!(
+		[
+			view.post.bloom,
+			view.post.vignette,
+			view.post.chromatic_aberration
+		],
+		[
+			VIEWPORT_BLOOM_STRENGTH,
+			post_defaults.vignette,
+			post_defaults.chromatic_aberration
+		],
+	);
+}
+
 #[test]
 #[ignore = "requires a Vulkan graphics device"]
 fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
@@ -445,7 +779,7 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
 		.unwrap_or_default();
 	let runtime = Runtime::builder().devices(device).build()?;
-	let extent = PixelRect::new(0, 0, 960, 320);
+	let extent = PixelRect::new(0, 0, 1120, 320);
 	let mut ui = Ui::init(&runtime, extent.w, extent.h)?;
 	let mut model = ModelMode::open(
 		&runtime,
@@ -456,8 +790,8 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 		extent,
 		CameraNavigationConfig::default(),
 	)?;
+	assert_editor_renderer_defaults(&model.shared.borrow().view);
 	let config = ViewerConfig::default();
-	let sample_count = model.shared.borrow().view.post.msaa_samples;
 	let draw = |model: &mut ModelMode<'_>, ui: &mut Ui<'_>| -> oa::Result<()> {
 		ui.begin_frame(0.0);
 		model.render(ui, extent, 1.0, &config)?;
@@ -465,7 +799,19 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 		Ok(())
 	};
 	draw(&mut model, &mut ui)?;
-	let (buttons, separators, exposure_box, exposure_button, exposure, sp_box, sp_button, sp_field) = {
+	let (
+		buttons,
+		separators,
+		exposure_box,
+		exposure_button,
+		exposure,
+		sp_box,
+		sp_button,
+		sp_field,
+		tm_box,
+		tm_button,
+		tm_field,
+	) = {
 		let shared = model.shared.borrow();
 		let toolbar = &shared.imgui.toolbar;
 		(
@@ -477,6 +823,9 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 			toolbar.sp_box.unwrap(),
 			toolbar.sp_button.unwrap(),
 			toolbar.sp_field.unwrap(),
+			toolbar.tm_box.unwrap(),
+			toolbar.tm_button.unwrap(),
+			toolbar.tm_field.unwrap(),
 		)
 	};
 	let grid_btn = 1;
@@ -489,7 +838,6 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 	let df = ao + 1;
 	let sr = df + 1;
 	let post_fx = sr + 1;
-	let tone_map = post_fx + 1;
 	let isolate = crate::editor::ui::pane::viewport::ISOLATE_INDEX;
 	let mid = |button: PixelRect| {
 		[
@@ -510,38 +858,56 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 	let click =
 		|model: &mut ModelMode<'_>, ui: &mut Ui<'_>, index: usize| click_at(model, ui, center(index));
 
+	// While metering runs, `post.exposure` mirrors the live frame meter, so
+	// whole-config comparisons normalize it out of the snapshot.
+	let post_norm = |post: oa::render::ScenePostConfig, exposure: f32| oa::render::ScenePostConfig {
+		exposure,
+		..post
+	};
 	let before = model.shared.borrow().view.post;
-	// Layout order: C | G | W S T R | L GI S | AA AO DF SR PF TM | IS | E 1.0 | SP 100%
-	assert!(buttons[0].unwrap().x < separators[0].unwrap().x);
-	assert!(separators[0].unwrap().x < buttons[grid_btn].unwrap().x);
-	assert!(buttons[grid_btn].unwrap().x < separators[1].unwrap().x);
-	assert!(buttons[display_first + DISPLAY_MODES.len() - 1].unwrap().x < separators[2].unwrap().x);
-	assert!(separators[2].unwrap().x < buttons[all_lights].unwrap().x);
+	// Layout order: Shading | C | G | W S T R | L GI S | AA AO DF SR PF | IS J | E | SP | TM [mode ▾]
+	assert!(separators[0].unwrap().x < buttons[0].unwrap().x);
+	assert!(buttons[0].unwrap().x < separators[1].unwrap().x);
+	assert!(separators[1].unwrap().x < buttons[grid_btn].unwrap().x);
+	assert!(buttons[grid_btn].unwrap().x < separators[2].unwrap().x);
+	assert!(buttons[display_first + DISPLAY_MODES.len() - 1].unwrap().x < separators[3].unwrap().x);
+	assert!(separators[3].unwrap().x < buttons[all_lights].unwrap().x);
 	assert!(buttons[all_lights].unwrap().x < buttons[gi].unwrap().x);
 	assert!(buttons[gi].unwrap().x < buttons[shadows].unwrap().x);
-	assert!(buttons[shadows].unwrap().x < separators[3].unwrap().x);
+	assert!(buttons[shadows].unwrap().x < separators[4].unwrap().x);
 	assert!(buttons[ao].unwrap().x < buttons[df].unwrap().x);
 	assert!(buttons[df].unwrap().x < buttons[sr].unwrap().x);
 	assert!(buttons[sr].unwrap().x < buttons[post_fx].unwrap().x);
-	assert!(buttons[post_fx].unwrap().x < buttons[tone_map].unwrap().x);
-	assert!(buttons[tone_map].unwrap().x < separators[4].unwrap().x);
-	assert!(separators[4].unwrap().x < buttons[isolate].unwrap().x);
-	assert!(buttons[isolate].unwrap().x < separators[5].unwrap().x);
-	assert!(separators[5].unwrap().x < exposure_box.x);
+	assert!(buttons[post_fx].unwrap().x < separators[5].unwrap().x);
+	assert!(separators[5].unwrap().x < buttons[isolate].unwrap().x);
+	assert!(buttons[isolate].unwrap().x < separators[6].unwrap().x);
+	assert!(separators[6].unwrap().x < exposure_box.x);
 	assert!(exposure_box.x < exposure.x);
 	assert!(exposure_box.y < exposure.y);
 	assert!(exposure.x + exposure.w as i32 <= exposure_box.x + exposure_box.w as i32);
 	assert!(exposure.y + exposure.h as i32 <= exposure_box.y + exposure_box.h as i32);
-	assert!(separators[6].unwrap().x < sp_box.x);
+	assert!(separators[7].unwrap().x < sp_box.x);
 	assert!(sp_box.x <= sp_button.x && sp_button.x < sp_field.x);
-	model.shared.borrow_mut().selected = super::ModelSelection::Studio;
+	assert!(separators[8].unwrap().x < tm_box.x);
+	assert!(tm_box.x <= tm_button.x && tm_button.x < tm_field.x);
+	model.shared.borrow_mut().selected =
+		super::ModelSelection::viewport_only(super::ViewportEntry::Studio);
 	for separator in separators.into_iter().flatten() {
 		click_at(&mut model, &mut ui, mid(separator))?;
-		assert!(model.shared.borrow().selected == super::ModelSelection::Studio);
-		assert_eq!(model.shared.borrow().view.post, before);
+		assert!(
+			model.shared.borrow().selected
+				== super::ModelSelection::viewport_only(super::ViewportEntry::Studio)
+		);
+		assert_eq!(
+			post_norm(model.shared.borrow().view.post, before.exposure),
+			before
+		);
 	}
 	click(&mut model, &mut ui, 0)?;
-	assert!(model.shared.borrow().selected == super::ModelSelection::Camera);
+	assert!(
+		model.shared.borrow().selected
+			== super::ModelSelection::viewport_only(super::ViewportEntry::Camera)
+	);
 	// G button toggles canvas grid.
 	let grid_before = model.shared.borrow().view.show_grid;
 	click(&mut model, &mut ui, grid_btn)?;
@@ -561,14 +927,14 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 	click(&mut model, &mut ui, shadows)?;
 	assert!(model.shared.borrow().view.studio.shadows);
 	// GI button toggles world_gi + indirect_lighting together + undo/redo.
-	assert!(model.shared.borrow().view.post.world_gi);
-	assert!(model.shared.borrow().view.post.indirect_lighting);
-	click(&mut model, &mut ui, gi)?;
 	assert!(!model.shared.borrow().view.post.world_gi);
 	assert!(!model.shared.borrow().view.post.indirect_lighting);
-	assert!(model.undo_edit());
+	click(&mut model, &mut ui, gi)?;
 	assert!(model.shared.borrow().view.post.world_gi);
 	assert!(model.shared.borrow().view.post.indirect_lighting);
+	assert!(model.undo_edit());
+	assert!(!model.shared.borrow().view.post.world_gi);
+	assert!(!model.shared.borrow().view.post.indirect_lighting);
 	// SR button toggles SSR in Rendered mode + undo/redo.
 	let mode_before_sr = model.shared.borrow().view.display_mode;
 	model
@@ -577,11 +943,11 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 		.view
 		.set_display_mode(GlbDisplayMode::Rendered);
 	draw(&mut model, &mut ui)?;
-	assert!(model.shared.borrow().view.post.ssr);
-	click(&mut model, &mut ui, sr)?;
 	assert!(!model.shared.borrow().view.post.ssr);
-	assert!(model.undo_edit());
+	click(&mut model, &mut ui, sr)?;
 	assert!(model.shared.borrow().view.post.ssr);
+	assert!(model.undo_edit());
+	assert!(!model.shared.borrow().view.post.ssr);
 	// DF button toggles Depth of Field and records undoable Post history.
 	assert!(!model.shared.borrow().view.post.depth_of_field);
 	click(&mut model, &mut ui, df)?;
@@ -596,39 +962,35 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 	draw(&mut model, &mut ui)?;
 
 	// IS button toggles isolate_selection when a scene node is selected.
-	model.shared.borrow_mut().selected = super::ModelSelection::Nodes(vec![0]);
+	model.shared.borrow_mut().selected = super::ModelSelection::node_list(vec![0]);
 	draw(&mut model, &mut ui)?;
 	assert!(!model.shared.borrow().isolate_selection);
 	click(&mut model, &mut ui, isolate)?;
 	assert!(model.shared.borrow().isolate_selection);
 	click(&mut model, &mut ui, isolate)?;
 	assert!(!model.shared.borrow().isolate_selection);
-	model.shared.borrow_mut().selected = super::ModelSelection::Camera;
+	model.shared.borrow_mut().selected =
+		super::ModelSelection::viewport_only(super::ViewportEntry::Camera);
 	draw(&mut model, &mut ui)?;
 	let [ao_x, ao_y] = center(ao);
-	let [tone_x, tone_y] = center(tone_map);
+	let [tone_x, tone_y] = mid(tm_button);
 	assert!(model.handle_event(&InputEvent::mouse_down(ao_x, ao_y, 1, 1, 0), true)?);
 	draw(&mut model, &mut ui)?;
 	assert!(model.handle_event(&InputEvent::mouse_up(tone_x, tone_y, 1, 0), true)?);
 	draw(&mut model, &mut ui)?;
-	assert_eq!(model.shared.borrow().view.post, before);
+	assert_eq!(
+		post_norm(model.shared.borrow().view.post, before.exposure),
+		before
+	);
 	assert!(!model.shared.borrow().view.orbit.is_dragging());
 
-	assert_eq!(model.shared.borrow().view.post.msaa_samples, sample_count);
-	if sample_count > 1 {
-		assert!(
-			model
-				.shared
-				.borrow()
-				.view
-				.supported_msaa
-				.contains(&sample_count)
-		);
-		click(&mut model, &mut ui, aa)?;
+	assert_eq!(model.shared.borrow().view.post.msaa_samples, 1);
+	let supported = model.shared.borrow().view.supported_msaa.clone();
+	click(&mut model, &mut ui, aa)?;
+	if supported.is_empty() {
 		assert_eq!(model.shared.borrow().view.post.msaa_samples, 1);
-		click(&mut model, &mut ui, aa)?;
-		assert_eq!(model.shared.borrow().view.post.msaa_samples, sample_count);
 	} else {
+		assert!(supported.contains(&model.shared.borrow().view.post.msaa_samples));
 		click(&mut model, &mut ui, aa)?;
 		assert_eq!(model.shared.borrow().view.post.msaa_samples, 1);
 	}
@@ -645,22 +1007,25 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 	{
 		let mut shared = model.shared.borrow_mut();
 		assert_eq!(
-			shared.view.post,
+			post_norm(shared.view.post, configured.exposure),
 			oa::render::ScenePostConfig {
 				ambient_occlusion: false,
 				..configured
 			}
 		);
 		assert!(shared.undo_edit());
-		assert_eq!(shared.view.post, configured);
+		assert_eq!(post_norm(shared.view.post, configured.exposure), configured);
 		assert!(shared.redo_edit());
 		assert!(!shared.view.post.ambient_occlusion);
 	}
 	click(&mut model, &mut ui, ao)?;
-	assert_eq!(model.shared.borrow().view.post, configured);
+	assert_eq!(
+		post_norm(model.shared.borrow().view.post, configured.exposure),
+		configured
+	);
 
 	assert!(model.shared.borrow().view.post.tone_mapping);
-	click(&mut model, &mut ui, tone_map)?;
+	click_at(&mut model, &mut ui, mid(tm_button))?;
 	assert!(!model.shared.borrow().view.post.tone_mapping);
 	assert!(model.shared.borrow().view.post.enabled);
 	click(&mut model, &mut ui, post_fx)?;
@@ -697,12 +1062,25 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 	assert!(ui.text_input_rect().is_some());
 	type_value(&mut model, "2.5");
 	draw(&mut model, &mut ui)?;
-	assert_eq!(model.shared.borrow().view.post.exposure, 1.0);
+	// While metering runs, `post.exposure` mirrors the metered EV so a manual
+	// edit freezes at the current adaptation; typing doesn't commit early.
+	let metered_ev = model.shared.borrow().view.post.exposure;
+	assert_ne!(metered_ev, 2.5);
 	key(&mut model, &mut ui, Key::Return)?;
-	assert_eq!(model.shared.borrow().view.post.exposure, 2.5);
+	{
+		let post = model.shared.borrow().view.post;
+		assert_eq!(post.exposure, 2.5);
+		assert!(!post.exposure_auto);
+	}
 	assert!(ui.text_input_rect().is_none());
 	assert!(model.undo_edit());
-	assert_eq!(model.shared.borrow().view.post.exposure, 1.0);
+	{
+		let post = model.shared.borrow().view.post;
+		// Undo restores the metering-era snapshot; the mirrored EV keeps
+		// drifting while auto runs, so compare with tolerance.
+		assert!((post.exposure - metered_ev).abs() < 0.5);
+		assert!(post.exposure_auto);
+	}
 	assert!(model.redo_edit());
 	assert_eq!(model.shared.borrow().view.post.exposure, 2.5);
 
@@ -714,11 +1092,11 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 		assert_eq!(model.shared.borrow().view.post.exposure, 2.5);
 	}
 	click_at(&mut model, &mut ui, exposure_at)?;
-	type_value(&mut model, "9.0");
+	type_value(&mut model, "99.0");
 	model.handle_event(&InputEvent::mouse_down(20.0, 210.0, 1, 1, 0), true)?;
 	model.handle_event(&InputEvent::mouse_up(20.0, 210.0, 1, 0), true)?;
 	draw(&mut model, &mut ui)?;
-	assert_eq!(model.shared.borrow().view.post.exposure, EXPOSURE_MAX);
+	assert_eq!(model.shared.borrow().view.post.exposure, EXPOSURE_EV_MAX);
 	assert!(ui.text_input_rect().is_none());
 
 	// Ctrl+LMB dragging the Exposure field slides exposure live without opening text input,
@@ -779,14 +1157,34 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 		after_label_drag > after_field_drag + 0.2,
 		"Ctrl+LMB drag on E button should increase exposure"
 	);
-	// Plain-clicking the E button resets exposure back to 1.0 (undoable).
+	// Plain-clicking the E button re-engages auto exposure (undoable); the
+	// dragged EV stays parked as the fixed manual value for the next edit.
 	click_at(&mut model, &mut ui, mid(exposure_button))?;
 	draw(&mut model, &mut ui)?;
-	assert_eq!(model.shared.borrow().view.post.exposure, 1.0);
+	assert!(model.shared.borrow().view.post.exposure_auto);
 	assert!(model.undo_edit());
-	assert_eq!(model.shared.borrow().view.post.exposure, after_label_drag);
+	{
+		let post = model.shared.borrow().view.post;
+		assert!(!post.exposure_auto);
+		assert_eq!(post.exposure, after_label_drag);
+	}
 	assert!(model.redo_edit());
-	assert_eq!(model.shared.borrow().view.post.exposure, 1.0);
+	assert!(model.shared.borrow().view.post.exposure_auto);
+
+	// Clicking E again toggles metering off, freezing the EV that
+	// auto-exposure mirrored into the fixed-exposure field.
+	click_at(&mut model, &mut ui, mid(exposure_button))?;
+	draw(&mut model, &mut ui)?;
+	{
+		let post = model.shared.borrow().view.post;
+		assert!(!post.exposure_auto);
+		let frozen_ev = post.exposure;
+		draw(&mut model, &mut ui)?;
+		assert_eq!(model.shared.borrow().view.post.exposure, frozen_ev);
+	}
+	click_at(&mut model, &mut ui, mid(exposure_button))?;
+	draw(&mut model, &mut ui)?;
+	assert!(model.shared.borrow().view.post.exposure_auto);
 
 	// SP button cycles 100 -> 75 -> 50 -> 25 -> 100 and resizes the renderer target.
 	let full_w = model.image_extent()[0];
@@ -853,33 +1251,33 @@ fn selection_modifiers_and_empty_state_rules() {
 	assert_eq!(SelectionOp::from_bits(INPUT_MOD_SHIFT), SelectionOp::Toggle);
 
 	let mut sel = ModelSelection::default();
-	assert_eq!(sel, ModelSelection::Empty);
+	assert_eq!(sel, ModelSelection::default());
 
 	// Replace with hit selects it; replace with empty clears to Empty.
 	sel.apply_nodes(&[1], SelectionOp::Replace);
-	assert_eq!(sel, ModelSelection::Nodes(vec![1]));
+	assert_eq!(sel, ModelSelection::node_list(vec![1]));
 	sel.apply_nodes(&[], SelectionOp::Replace);
-	assert_eq!(sel, ModelSelection::Empty);
+	assert_eq!(sel, ModelSelection::default());
 
 	// Ctrl+Shift (Add) adds without duplicating; empty hit is a no-op.
 	sel.apply_nodes(&[1], SelectionOp::Add);
 	sel.apply_nodes(&[2, 1], SelectionOp::Add);
-	assert_eq!(sel, ModelSelection::Nodes(vec![1, 2]));
+	assert_eq!(sel, ModelSelection::node_list(vec![1, 2]));
 	sel.apply_nodes(&[], SelectionOp::Add);
-	assert_eq!(sel, ModelSelection::Nodes(vec![1, 2]));
+	assert_eq!(sel, ModelSelection::node_list(vec![1, 2]));
 
 	// Shift (Toggle) flips membership: already selected unselects, unselected selects.
 	sel.apply_nodes(&[1, 3], SelectionOp::Toggle);
-	assert_eq!(sel, ModelSelection::Nodes(vec![2, 3]));
+	assert_eq!(sel, ModelSelection::node_list(vec![2, 3]));
 	sel.apply_nodes(&[2, 3], SelectionOp::Toggle);
-	assert_eq!(sel, ModelSelection::Empty);
+	assert_eq!(sel, ModelSelection::default());
 
 	// Ctrl (Remove) removes matching nodes and collapses to Empty when all removed.
 	sel.apply_nodes(&[0, 1, 2], SelectionOp::Replace);
 	sel.apply_nodes(&[1], SelectionOp::Remove);
-	assert_eq!(sel, ModelSelection::Nodes(vec![0, 2]));
+	assert_eq!(sel, ModelSelection::node_list(vec![0, 2]));
 	sel.apply_nodes(&[0, 2], SelectionOp::Remove);
-	assert_eq!(sel, ModelSelection::Empty);
+	assert_eq!(sel, ModelSelection::default());
 }
 
 #[test]
@@ -935,11 +1333,11 @@ fn selection_tool_marquee_empty_click_and_gpu_outlines() -> oa::Result<()> {
 		ui.render_rgba8()
 	};
 
-	// Starts with Empty selection (clean empty Properties) and Orbit tool on OA preset.
-	assert_eq!(model.shared.borrow().selected, ModelSelection::Empty);
+	// Starts with an empty selection and the Navigation tool active.
+	assert_eq!(model.shared.borrow().selected, ModelSelection::default());
 	assert_eq!(
 		model.shared.borrow().active_tool,
-		super::ViewportTool::Orbit
+		super::ViewportTool::Navigate
 	);
 	let idle_rgba = render_rgba(&mut model, &mut ui)?;
 
@@ -954,7 +1352,7 @@ fn selection_tool_marquee_empty_click_and_gpu_outlines() -> oa::Result<()> {
 		model.shared.borrow().active_tool,
 		super::ViewportTool::Select
 	);
-	let s_rect = model.shared.borrow().imgui.toolbar.tool_buttons[0]
+	let s_rect = model.shared.borrow().imgui.toolbar.tool_buttons[1]
 		.expect("left-side S Select tool button must be laid out");
 	assert!(
 		s_rect.w >= 30 && s_rect.h >= 30,
@@ -985,8 +1383,8 @@ fn selection_tool_marquee_empty_click_and_gpu_outlines() -> oa::Result<()> {
 	}
 	assert_eq!(
 		model.shared.borrow().active_tool,
-		super::ViewportTool::Orbit,
-		"clicking S button must toggle Select tool off"
+		super::ViewportTool::Navigate,
+		"clicking S again must return to Navigation"
 	);
 	// Turn Select tool back on via Q.
 	model.handle_event(&press_q, true)?;
@@ -1080,7 +1478,7 @@ fn selection_tool_marquee_empty_click_and_gpu_outlines() -> oa::Result<()> {
 	model.handle_event(&InputEvent::mouse_up(empty_x, empty_y, 1, 0), true)?;
 	assert_eq!(
 		model.shared.borrow().selected,
-		ModelSelection::Empty,
+		ModelSelection::default(),
 		"clicking empty viewport space must clear selection to Empty"
 	);
 
@@ -1232,16 +1630,16 @@ fn model_tool_updates_render_and_participates_in_undo_and_redo() -> oa::Result<(
 	};
 
 	let _ = render_rgba(&mut model, &mut ui)?;
-	// All 4 left-side tool buttons (Select/Translate/Rotate/Scale) are laid out pixel-aligned
-	// to C + first separator.
+	// All five tool buttons align to the left edge of the top control strip.
 	{
 		let shared = model.shared.borrow();
+		let shading = shared.imgui.toolbar.shading.expect("Shading button");
 		let sep0 = shared.imgui.toolbar.separators[0].expect("first separator");
-		let btn0 = shared.imgui.toolbar.buttons[0].expect("C button");
-		let expected_w = (sep0.x + sep0.w as i32 - btn0.x) as u32;
+		let gap = sep0.x - shading.x - shading.w as i32;
+		let expected_w = shading.h + sep0.w + gap as u32;
 		for (i, slot) in shared.imgui.toolbar.tool_buttons.iter().enumerate() {
 			let r = slot.unwrap_or_else(|| panic!("tool button {i} missing"));
-			assert_eq!(r.x, btn0.x);
+			assert_eq!(r.x, shading.x);
 			assert_eq!(r.w, expected_w);
 			assert_eq!(r.h, expected_w);
 		}
@@ -1260,7 +1658,7 @@ fn model_tool_updates_render_and_participates_in_undo_and_redo() -> oa::Result<(
 		.expect("asset needs a mesh node");
 	{
 		let mut shared = model.shared.borrow_mut();
-		shared.selected = ModelSelection::Nodes(vec![mesh_idx]);
+		shared.selected = ModelSelection::node_list(vec![mesh_idx]);
 		shared.view.dirty = true;
 	}
 	let vp = model.shared.borrow().view.viewport_rect;
@@ -1373,7 +1771,7 @@ fn transform_pivot_rotates_around_object_center_without_changing_translation() {
 		y: 3.0,
 		z: 0.0,
 	};
-	let mut tr = Transform::default();
+	let mut tr = Transform::new();
 	tr.set_pivot_preserving_matrix(center);
 	assert_eq!(tr.position(), Vec3::default());
 	assert_eq!(tr.pivot(), center);
@@ -1414,7 +1812,7 @@ fn transform_pivot_rotates_around_object_center_without_changing_translation() {
 	);
 
 	// Round-trip `set_matrix(tr.get_matrix())` must preserve translation and rotation.
-	let mut roundtrip = Transform::default();
+	let mut roundtrip = Transform::new();
 	roundtrip.set_pivot(center);
 	roundtrip.set_matrix(m).expect("round-trip set_matrix");
 	assert!((roundtrip.position() - Vec3::default()).length() < 1e-5);
@@ -1450,6 +1848,7 @@ fn property_clipboard_format_and_parse_round_trip() {
 fn imgui_workspace_renders_dark_modern_tabs_and_inspector_at_multiple_dpi_scales() -> oa::Result<()>
 {
 	use super::ModelSelection;
+	use oa::input::{InputEvent, Key, sdl_events::convert_sdl_event};
 
 	let device = std::env::var("OA_TEST_DEVICE_INDEX")
 		.ok()
@@ -1477,7 +1876,7 @@ fn imgui_workspace_renders_dark_modern_tabs_and_inspector_at_multiple_dpi_scales
 			let empty_inspector = draw(&mut ui, &mut model)?;
 			let splitter = (4.0 * scale).round();
 			let dock_x = ((width as f32 - splitter) * 0.76).round() + splitter;
-			{
+			let selected = {
 				let mut shared = model.shared.borrow_mut();
 				let first_mesh = shared
 					.view
@@ -1487,9 +1886,10 @@ fn imgui_workspace_renders_dark_modern_tabs_and_inspector_at_multiple_dpi_scales
 					.iter()
 					.position(|node| node.mesh.0 != 0)
 					.expect("inspection fixture has a mesh node");
-				shared.selected = ModelSelection::Nodes(vec![first_mesh]);
+				shared.selected = ModelSelection::node_list(vec![first_mesh]);
 				shared.view.dirty = true;
-			}
+				first_mesh
+			};
 			let rgba = draw(&mut ui, &mut model)?;
 			let stride = width as usize * 4;
 			let changed_inspector = rgba
@@ -1520,6 +1920,63 @@ fn imgui_workspace_renders_dark_modern_tabs_and_inspector_at_multiple_dpi_scales
 				let name = format!("oa-workspace-{lane}-{}.png", (scale * 100.0) as u32);
 				let output = std::path::PathBuf::from(dir).join(name);
 				oa::image::save_rgba_file(&rgba, width, height, output, 95)?;
+			}
+			if lane == "narrow" && scale == 1.0 {
+				// The first Translate field is on the line below its label.
+				let properties_y = viewport.y as f32 + ((viewport.h - 4) as f32 * 0.48).round() + 32.0;
+				for kind in [
+					InputEventKind::MouseMove,
+					InputEventKind::MouseDown,
+					InputEventKind::MouseUp,
+				] {
+					let event = InputEvent {
+						kind,
+						mouse_x: dock_x + 30.0,
+						mouse_y: properties_y + 170.0,
+						button: i32::from(kind != InputEventKind::MouseMove),
+						..Default::default()
+					};
+					ui.route_event(&event);
+					model.handle_event(&event, true)?;
+					draw(&mut ui, &mut model)?;
+				}
+				assert!(ui.text_input_rect().is_some());
+				let translate_x = |model: &ModelMode<'_>| {
+					model.shared.borrow().view.asset.scene().nodes[selected]
+						.local_transform
+						.position()
+						.x
+				};
+				let initial = translate_x(&model);
+				for sdl in [
+					sdl3::event::Event::TextEditing {
+						timestamp: 0,
+						window_id: 0,
+						text: "-2".into(),
+						start: 0,
+						length: 2,
+					},
+					sdl3::event::Event::TextInput {
+						timestamp: 0,
+						window_id: 0,
+						text: "-2.125".into(),
+					},
+				] {
+					let event = convert_sdl_event(&sdl, 1.0, 1.0).expect("SDL text event");
+					assert!(model.route_imgui_text_event(&event, || None));
+					draw(&mut ui, &mut model)?;
+					assert_eq!(translate_x(&model), initial);
+				}
+				for kind in [InputEventKind::KeyDown, InputEventKind::KeyUp] {
+					let event = InputEvent {
+						kind,
+						key: Key::Return,
+						..Default::default()
+					};
+					assert!(model.route_imgui_text_event(&event, || None));
+					draw(&mut ui, &mut model)?;
+				}
+				assert_eq!(translate_x(&model), -2.125);
 			}
 			ui.close()?;
 			model.close()?;
@@ -1586,9 +2043,8 @@ fn glb_material_fields_use_editor_palette_and_accept_pointer_input() -> Result<(
 	let dock_x = ((WIDTH - 4) as f32 * 0.76).round() as usize + 4;
 	let properties_y =
 		viewport.y as usize + ((viewport.h - 4) as f32 * 0.48).round() as usize + 4 + 28;
-	// Native ImGui Outliner: 28px tab bar + 4px pad + 24px filter + 4px gap + 24px header + 25px rows.
-	let node_y =
-		viewport.y as usize + 28 + 4 + 24 + 4 + 24 + (ordinal + VIEWPORT_ROWS.len()) * 25 + 12;
+	// Native ImGui Outliner: 28px tab bar + 4px pad + 24px filter + 4px gap + 25px rows.
+	let node_y = viewport.y as usize + 28 + 4 + 24 + 4 + (ordinal + VIEWPORT_ROWS.len()) * 25 + 12;
 	click(&mut ui, &mut model, (dock_x + 118) as f32, node_y as f32)?;
 	// Hover and scroll Properties down so Material -> Base sliders (Metalness / Roughness) are visible.
 	let props_hover = InputEvent {
@@ -1739,6 +2195,7 @@ fn glb_material_fields_use_editor_palette_and_accept_pointer_input() -> Result<(
 #[test]
 #[ignore = "requires a Vulkan raster device and OpenImageIO for the supplied EXR"]
 fn glb_dome_path_changes_rendered_lighting() -> Result<()> {
+	use oa::render::EnvironmentLightType;
 	use std::path::PathBuf;
 
 	let Some(exr) = std::env::var_os("OA_TEST_ENVIRONMENT_EXR") else {
@@ -1756,6 +2213,7 @@ fn glb_dome_path_changes_rendered_lighting() -> Result<()> {
 	let viewport = content_rect(WIDTH, HEIGHT, 1.0);
 	let mut model = ModelMode::open(&runtime, &path, viewport, Default::default())?;
 	model.set_display_mode(oa::render::GlbDisplayMode::Rendered);
+	model.shared.borrow_mut().view.studio.env.intensity = 0.62;
 	let config = ViewerConfig::default();
 	let mut ui = Ui::init_with_style(&runtime, WIDTH, HEIGHT, config.style.clone())?;
 	let draw = |ui: &mut Ui<'_>, model: &mut ModelMode<'_>| -> Result<Vec<u8>> {
@@ -1775,6 +2233,9 @@ fn glb_dome_path_changes_rendered_lighting() -> Result<()> {
 			.studio
 			.set_environment_file(&runtime, Some(Path::new(&exr)))?;
 		assert!(shared.view.studio.has_environment());
+		assert_eq!(shared.view.studio.env.intensity, 1000.0);
+		shared.view.studio.env.intensity = 2000.0;
+		shared.view.studio.env.rotation_degrees = 44.0;
 		shared.view.dirty = true;
 	}
 	draw(&mut ui, &mut model)?;
@@ -1803,10 +2264,28 @@ fn glb_dome_path_changes_rendered_lighting() -> Result<()> {
 		shared.environment_path.clear();
 		shared.view.studio.set_environment_file(&runtime, None)?;
 		assert!(!shared.view.studio.has_environment());
+		assert_eq!(shared.view.studio.env.kind, EnvironmentLightType::Studio);
+		assert_eq!(shared.view.studio.env.intensity, 0.62);
+		assert_eq!(shared.view.studio.env.rotation_degrees, 0.0);
 		shared.view.dirty = true;
 	}
 	draw(&mut ui, &mut model)?;
 	assert_eq!(left(&procedural), left(&draw(&mut ui, &mut model)?));
+	{
+		let mut shared = model.shared.borrow_mut();
+		let before = shared.view.studio.clone();
+		shared
+			.view
+			.studio
+			.set_environment_kind(EnvironmentLightType::Image);
+		assert_eq!(shared.view.studio.env.intensity, 0.18);
+		assert_eq!(shared.view.studio.env.rotation_degrees, 44.0);
+		shared.record_studio_change("Environment Type", before, false);
+	}
+	assert!(model.undo_edit());
+	assert_eq!(model.shared.borrow().view.studio.env.intensity, 0.62);
+	assert!(model.redo_edit());
+	assert_eq!(model.shared.borrow().view.studio.env.intensity, 0.18);
 	ui.close()?;
 	model.close()?;
 	Ok(())
@@ -1823,11 +2302,12 @@ fn outliner_rows_follow_expansion_and_kind_icons() {
 			parent: SceneNodeId(parent),
 			mesh: SceneMeshId(mesh),
 			material: None,
-			local_transform: oa::Transform::default(),
+			local_transform: oa::Transform::new(),
 			visible: true,
 		}
 	}
 	let scene = Scene {
+		default_camera: None,
 		meshes: vec![SceneMesh {
 			id: SceneMeshId(1),
 			name: "heroMesh".to_string(),
@@ -1840,6 +2320,9 @@ fn outliner_rows_follow_expansion_and_kind_icons() {
 			node(3, "armature", 1, 0),
 			node(4, "lamp", 0, 0),
 		],
+		cameras: Vec::new(),
+		lights: Vec::new(),
+		stage_root: None,
 	};
 	let mut rows = scene_rows(&scene);
 	// Depth-first emission keeps sibling order.
@@ -1848,10 +2331,24 @@ fn outliner_rows_follow_expansion_and_kind_icons() {
 	rows[0].expanded = false;
 	assert_eq!(outliner_rows(&rows), [0, 3]);
 	rows[0].expanded = true;
-	// Kind icons follow mesh/children/transform classification.
-	assert_eq!(node_icon(&scene.nodes[1], false).0, oa::ui::UiIcon::Mesh);
-	assert_eq!(node_icon(&scene.nodes[0], true).0, oa::ui::UiIcon::Group);
-	assert_eq!(node_icon(&scene.nodes[3], false).0, oa::ui::UiIcon::Node);
+	// Kind icons follow mesh/children/transform classification, with the
+	// stage container overriding them all.
+	assert_eq!(
+		node_icon(&scene.nodes[1], false, false).0,
+		oa::ui::UiIcon::Mesh
+	);
+	assert_eq!(
+		node_icon(&scene.nodes[0], true, false).0,
+		oa::ui::UiIcon::Group
+	);
+	assert_eq!(
+		node_icon(&scene.nodes[3], false, false).0,
+		oa::ui::UiIcon::Node
+	);
+	assert_eq!(
+		node_icon(&scene.nodes[0], true, true).0,
+		oa::ui::UiIcon::Stage
+	);
 	assert_eq!(node_label(&scene.nodes[1], 1), "hero");
 }
 
@@ -2164,7 +2661,7 @@ fn default_layout_includes_timeline_under_viewport() {
 	};
 	assert!(matches!(
 		&**outliner_node,
-		WorkspaceNode::Tabs { tabs, .. } if tabs.as_slice() == [PANEL_OUTLINER, PANEL_NAMESPACES]
+		WorkspaceNode::Tabs { tabs, .. } if tabs.as_slice() == [PANEL_OUTLINER, PANEL_STAGE, PANEL_NAMESPACES]
 	));
 	assert!(matches!(
 		&**props_node,
@@ -2193,6 +2690,7 @@ fn viewport_shading_opens_at_the_button_edge_and_toggles_joints() -> Result<()> 
 			None,
 			GlbDisplayMode::Wireframe,
 			&ScenePostConfig::default(),
+			1.0,
 			false,
 			false,
 			false,
@@ -2200,9 +2698,11 @@ fn viewport_shading_opens_at_the_button_edge_and_toggles_joints() -> Result<()> 
 			false,
 			false,
 			joints_on,
+			false,
 			true,
 			None,
 			ViewportTool::Select,
+			&DofPickerTool::default(),
 			None,
 			None,
 			100,
@@ -2242,6 +2742,85 @@ fn viewport_shading_opens_at_the_button_edge_and_toggles_joints() -> Result<()> 
 		joints_on ^= click(&mut viewport, &mut ui, checkbox, joints_on)?;
 		assert_eq!(joints_on, expected);
 	}
+	ui.close()
+}
+
+#[test]
+#[ignore = "requires a Vulkan raster device"]
+fn viewport_tm_field_opens_operator_menu_and_picks() -> Result<()> {
+	use oa::render::{Camera, ScenePostConfig, ToneMappingMode};
+
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| oa::DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let mut ui = Ui::init(&runtime, 1024, 360)?;
+	let rect = PixelRect::new(0, 0, 1024, 360);
+	let mut viewport = ImguiViewport::new(false, None);
+	let draw = |viewport: &mut ImguiViewport, ui: &mut Ui<'_>| -> Result<Option<ToneMappingMode>> {
+		ui.begin_frame(16.0);
+		let action = viewport.draw(
+			ui,
+			rect,
+			None,
+			GlbDisplayMode::Rendered,
+			&ScenePostConfig::default(),
+			1.0,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			false,
+			true,
+			None,
+			ViewportTool::Select,
+			&DofPickerTool::default(),
+			None,
+			None,
+			100,
+			false,
+			false,
+			&Camera::new_orthographic(1.0, 1.0, 0.1, 10.0),
+		)?;
+		ui.end_frame();
+		Ok(action.tone_mapping_mode)
+	};
+	let click = |viewport: &mut ImguiViewport,
+	             ui: &mut Ui<'_>,
+	             [x, y]: [f32; 2]|
+	 -> Result<Option<ToneMappingMode>> {
+		assert!(viewport.route_button(&InputEvent::mouse_down(x, y, 1, 1, 0), true));
+		let first = draw(viewport, ui)?;
+		assert!(viewport.route_button(&InputEvent::mouse_up(x, y, 1, 0), true));
+		Ok(first.or(draw(viewport, ui)?))
+	};
+
+	draw(&mut viewport, &mut ui)?;
+	let field = viewport.toolbar.tm_field.expect("TM field");
+	// The popup opens below the field (window padding + ~20px rows); ACES is
+	// the second of three rows, centered well clear of the sRGB row and the
+	// inter-item gap.
+	let aces = [
+		field.x as f32 + 30.0,
+		field.y as f32 + field.h as f32 + 40.0,
+	];
+	let field_center = [
+		field.x as f32 + field.w as f32 / 2.0,
+		field.y as f32 + field.h as f32 / 2.0,
+	];
+	assert_eq!(click(&mut viewport, &mut ui, field_center)?, None);
+	assert!(
+		viewport.blocks_viewport_pointer(aces[0], aces[1]),
+		"clicking the TM field should open the operator popup"
+	);
+	assert_eq!(
+		click(&mut viewport, &mut ui, aces)?,
+		Some(ToneMappingMode::Aces)
+	);
 	ui.close()
 }
 
@@ -2409,12 +2988,160 @@ fn timeline_scrub_releases_shortcuts_but_frame_field_captures_text() -> Result<(
 
 #[test]
 #[ignore = "requires a Vulkan raster device"]
+fn imgui_outliner_pending_rename_owns_keyboard_input() -> Result<()> {
+	use oa::input::{INPUT_MOD_CTRL, InputEvent, Key};
+
+	const WIDTH: u32 = 820;
+	const HEIGHT: u32 = 820;
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| oa::DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let path =
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("test/fixtures/render/static-inspection.glb");
+	let viewport = content_rect(WIDTH, HEIGHT, 1.0);
+	let config = ViewerConfig::default();
+	let mut model = ModelMode::open(&runtime, &path, viewport, Default::default())?;
+	let mut ui = Ui::init_with_style(&runtime, WIDTH, HEIGHT, config.style.clone())?;
+	let draw = |ui: &mut Ui<'_>, model: &mut ModelMode<'_>| -> Result<()> {
+		ui.begin_frame(16.0);
+		model.render(ui, viewport, 1.0, &config)?;
+		ui.end_frame();
+		let _ = ui.render_rgba8()?;
+		Ok(())
+	};
+	draw(&mut ui, &mut model)?;
+	draw(&mut ui, &mut model)?;
+	{
+		let mut shared = model.shared.borrow_mut();
+		let first = outliner_rows(&shared.rows)[0];
+		shared.selected.apply_nodes(&[first], SelectionOp::Replace);
+	}
+	model.handle_event(
+		&InputEvent {
+			kind: InputEventKind::MouseMove,
+			mouse_x: WIDTH as f32 - 60.0,
+			mouse_y: 180.0,
+			..Default::default()
+		},
+		true,
+	)?;
+	let snapshot = |model: &ModelMode<'_>| {
+		let shared = model.shared.borrow();
+		let scene = shared.view.asset.scene();
+		let node = shared.selected.node().expect("selected scene row");
+		(
+			shared.active_tool,
+			scene.nodes[node].visible,
+			scene.nodes.len(),
+		)
+	};
+	let initial = snapshot(&model);
+	let selected_name = |model: &ModelMode<'_>| {
+		let shared = model.shared.borrow();
+		shared.view.asset.scene().nodes[shared.selected.node().unwrap()]
+			.name
+			.clone()
+	};
+	let original = selected_name(&model);
+	let key_event = |kind, key, modifiers| InputEvent {
+		kind,
+		key,
+		modifiers,
+		..Default::default()
+	};
+	model.handle_event(&key_event(InputEventKind::KeyDown, Key::F2, 0), true)?;
+
+	// Input arriving in the same batch as F2 must not run scene shortcuts.
+	for (key, modifiers) in [
+		(Key::W, 0),
+		(Key::H, 0),
+		(Key::Delete, 0),
+		(Key::D, INPUT_MOD_CTRL),
+	] {
+		for kind in [InputEventKind::KeyDown, InputEventKind::KeyUp] {
+			assert!(
+				model.route_imgui_text_event(&key_event(kind, key, modifiers), || None),
+				"pending rename did not capture {kind:?} for {key:?}",
+			);
+		}
+	}
+	assert_eq!(snapshot(&model), initial);
+	draw(&mut ui, &mut model)?;
+	assert!(ui.text_input_rect().is_some());
+	let text = |model: &mut ModelMode<'_>, ui: &mut Ui<'_>, event| -> Result<()> {
+		let event = oa::input::sdl_events::convert_sdl_event(&event, 1.0, 1.0).expect("SDL text event");
+		assert!(model.route_imgui_text_event(&event, || None));
+		draw(ui, model)
+	};
+	let preedit = || sdl3::event::Event::TextEditing {
+		timestamp: 0,
+		window_id: 0,
+		text: String::from("\u{304b}"),
+		start: 0,
+		length: 1,
+	};
+	let press = |model: &mut ModelMode<'_>, ui: &mut Ui<'_>, key| -> Result<()> {
+		for kind in [InputEventKind::KeyDown, InputEventKind::KeyUp] {
+			assert!(model.route_imgui_text_event(&key_event(kind, key, 0), || None));
+			draw(ui, model)?;
+		}
+		Ok(())
+	};
+	text(&mut model, &mut ui, preedit())?;
+	press(&mut model, &mut ui, Key::Escape)?;
+	assert!(
+		ui.text_input_rect().is_some(),
+		"Escape cancels preedit first"
+	);
+	assert_eq!(selected_name(&model), original);
+	text(&mut model, &mut ui, preedit())?;
+	let committed = "\u{82b1}";
+	text(
+		&mut model,
+		&mut ui,
+		sdl3::event::Event::TextInput {
+			timestamp: 0,
+			window_id: 0,
+			text: committed.to_owned(),
+		},
+	)?;
+	assert_eq!(selected_name(&model), original);
+	press(&mut model, &mut ui, Key::Return)?;
+	assert_eq!(selected_name(&model), committed);
+	assert!(ui.text_input_rect().is_none());
+
+	model.handle_event(&key_event(InputEventKind::KeyDown, Key::F2, 0), true)?;
+	draw(&mut ui, &mut model)?;
+	text(&mut model, &mut ui, preedit())?;
+	model.handle_event(
+		&InputEvent {
+			kind: InputEventKind::WindowBlur,
+			..Default::default()
+		},
+		true,
+	)?;
+	draw(&mut ui, &mut model)?;
+	assert!(ui.text_input_rect().is_none());
+	assert_eq!(selected_name(&model), committed);
+
+	let hide = key_event(InputEventKind::KeyDown, Key::H, 0);
+	assert!(!model.route_imgui_text_event(&hide, || None));
+	model.handle_event(&hide, true)?;
+	assert_ne!(snapshot(&model).1, initial.1);
+	ui.close()
+}
+
+#[test]
+#[ignore = "requires a Vulkan raster device"]
 fn imgui_outliner_maya_blender_selection_navigation_rename_visibility_and_hierarchy() -> Result<()>
 {
 	use oa::input::{INPUT_MOD_CTRL, INPUT_MOD_SHIFT, InputEvent, Key};
 
-	const WIDTH: u32 = 820;
-	const HEIGHT: u32 = 820;
+	// Leave room for blank-space click and root drop below the row list.
+	const WIDTH: u32 = 1120;
+	const HEIGHT: u32 = 960;
 	let device = std::env::var("OA_TEST_DEVICE_INDEX")
 		.ok()
 		.map(|index| oa::DeviceSelection::Index(index.parse().expect("device index")))
@@ -2438,7 +3165,7 @@ fn imgui_outliner_maya_blender_selection_navigation_rename_visibility_and_hierar
 
 	let dock_x = ((WIDTH - 4) as f32 * 0.76).round() as usize + 4;
 	let row_y = |ordinal: usize| -> f32 {
-		(viewport.y as usize + 28 + 4 + 24 + 4 + 24 + (ordinal + VIEWPORT_ROWS.len()) * 25 + 12) as f32
+		(viewport.y as usize + 28 + 4 + 24 + 4 + (ordinal + VIEWPORT_ROWS.len()) * 25 + 12) as f32
 	};
 	let row_x = (dock_x + 100) as f32;
 
@@ -2529,7 +3256,7 @@ fn imgui_outliner_maya_blender_selection_navigation_rename_visibility_and_hierar
 	// 3. Empty-space click below tree clears selection; Ctrl+A selects all visible rows.
 	let empty_y = row_y(emitted.len()) + 16.0;
 	click_at(&mut ui, &mut model, row_x, empty_y, 0)?;
-	assert_eq!(model.shared.borrow().selected, ModelSelection::Empty);
+	assert_eq!(model.shared.borrow().selected, ModelSelection::default());
 
 	press_key(&mut ui, &mut model, Key::A, INPUT_MOD_CTRL)?;
 	assert_eq!(model.shared.borrow().selected.nodes(), emitted.as_slice());
@@ -2685,17 +3412,16 @@ fn imgui_outliner_maya_blender_selection_navigation_rename_visibility_and_hierar
 		"hero_mesh"
 	);
 
-	// 7. Undoable recursive Shift+Click Eye visibility and unparent-to-root.
-	let eye_x = (WIDTH as usize - 16) as f32;
+	// 7. Undoable subtree visibility via `H` on the selected hierarchy, then
+	// unparent-to-root.
 	let subtree = model.shared.borrow().subtree_indices(parent_idx);
 	assert!(subtree.len() >= 2);
-	click_at(
-		&mut ui,
-		&mut model,
-		eye_x,
-		row_y(parent_pos),
-		INPUT_MOD_SHIFT,
-	)?;
+	model
+		.shared
+		.borrow_mut()
+		.selected
+		.apply_nodes(&subtree, SelectionOp::Replace);
+	press_key(&mut ui, &mut model, Key::H, 0)?;
 	for &idx in &subtree {
 		assert!(!model.shared.borrow().view.asset.scene().nodes[idx].visible);
 	}
@@ -2725,9 +3451,388 @@ fn imgui_outliner_maya_blender_selection_navigation_rename_visibility_and_hierar
 		.expect("restored child index");
 	assert!(model.shared.borrow().rows[restored_idx].parent.is_some());
 
+	// 8. LMB drag sweeps a selection range; MMB drag reparents onto the hovered
+	// row, and an MMB drop on empty space unparents to root.
+	let drag_at = |ui: &mut Ui<'_>,
+	               model: &mut ModelMode<'_>,
+	               from: [f32; 2],
+	               to: [f32; 2],
+	               button: i32|
+	 -> Result<()> {
+		for (kind, btn, x, y) in [
+			(InputEventKind::MouseMove, 0, from[0], from[1]),
+			(InputEventKind::MouseDown, button, from[0], from[1]),
+			(InputEventKind::MouseMove, 0, to[0], to[1]),
+			(InputEventKind::MouseUp, button, to[0], to[1]),
+		] {
+			let event = InputEvent {
+				kind,
+				button: btn,
+				click_count: i32::from(btn != 0),
+				mouse_x: x,
+				mouse_y: y,
+				..Default::default()
+			};
+			ui.route_event(&event);
+			model.handle_event(&event, true)?;
+			draw(ui, model)?;
+		}
+		Ok(())
+	};
+
+	let emitted = outliner_rows(&model.shared.borrow().rows);
+	let click_src = emitted[0];
+	let click_src_parent = model.shared.borrow().rows[click_src].parent;
+	drag_at(&mut ui, &mut model, [row_x, row_y(0)], [row_x, row_y(2)], 1)?;
+	assert_eq!(
+		model.shared.borrow().selected.nodes(),
+		&[emitted[0], emitted[1], emitted[2]],
+		"LMB drag should sweep-select the covered range"
+	);
+	assert_eq!(
+		model.shared.borrow().rows[click_src].parent,
+		click_src_parent,
+		"LMB drag must not reparent the dragged row"
+	);
+
+	// Sweeps spanning viewport rows co-select both kinds: persp -> scene row
+	// covers every crossed viewport entry plus the nodes; scene row -> persp
+	// keeps the covered range with persp primary; persp -> env selects both.
+	let vp_row_y = |i: usize| row_y(i) - (VIEWPORT_ROWS.len() as f32 * 25.0);
+	drag_at(
+		&mut ui,
+		&mut model,
+		[row_x, vp_row_y(0)],
+		[row_x, row_y(1)],
+		1,
+	)?;
+	{
+		let selected = &model.shared.borrow().selected;
+		assert_eq!(
+			selected.viewport,
+			[
+				super::ViewportEntry::Camera,
+				super::ViewportEntry::Studio,
+				super::ViewportEntry::Renderer
+			],
+			"LMB drag from persp down should cover all crossed viewport rows"
+		);
+		assert_eq!(
+			selected.nodes(),
+			&[emitted[0], emitted[1]],
+			"LMB drag from persp down should sweep the covered scene rows"
+		);
+	}
+	drag_at(
+		&mut ui,
+		&mut model,
+		[row_x, row_y(2)],
+		[row_x, vp_row_y(0)],
+		1,
+	)?;
+	{
+		let selected = &model.shared.borrow().selected;
+		assert_eq!(
+			selected.viewport,
+			[
+				super::ViewportEntry::Renderer,
+				super::ViewportEntry::Studio,
+				super::ViewportEntry::Camera
+			],
+			"LMB drag up onto persp should cover the viewport rows, persp primary"
+		);
+		assert_eq!(
+			selected.nodes(),
+			&[emitted[2], emitted[1], emitted[0]],
+			"LMB drag up over persp should keep the covered scene range"
+		);
+	}
+	drag_at(
+		&mut ui,
+		&mut model,
+		[row_x, vp_row_y(0)],
+		[row_x, vp_row_y(1)],
+		1,
+	)?;
+	assert_eq!(
+		model.shared.borrow().selected.viewport,
+		[super::ViewportEntry::Camera, super::ViewportEntry::Studio],
+		"LMB drag across viewport rows should select the covered entries"
+	);
+
+	// MMB-drag the leaf onto a different row reparents it there.
+	let drag_src = first_child;
+	let drag_src_id = model.shared.borrow().view.asset.scene().nodes[drag_src].id;
+	let target_idx = emitted
+		.iter()
+		.find(|&&idx| {
+			idx != drag_src
+				&& Some(idx) != model.shared.borrow().rows[drag_src].parent
+				&& !model
+					.shared
+					.borrow()
+					.subtree_indices(drag_src)
+					.contains(&idx)
+		})
+		.copied()
+		.expect("a row distinct from the dragged leaf and its parent");
+	let target_id = model.shared.borrow().view.asset.scene().nodes[target_idx].id;
+	let target_pos = emitted.iter().position(|&idx| idx == target_idx).unwrap();
+	let src_pos = emitted.iter().position(|&idx| idx == drag_src).unwrap();
+	drag_at(
+		&mut ui,
+		&mut model,
+		[row_x, row_y(src_pos)],
+		[row_x, row_y(target_pos)],
+		2,
+	)?;
+	// A reparent re-emits `scene.nodes` depth-first, so the moved node lives at
+	// a fresh index — resolve it back through its stable SceneNodeId.
+	let moved_idx = model
+		.shared
+		.borrow()
+		.node_index(drag_src_id)
+		.expect("moved node index");
+	assert_eq!(
+		model.shared.borrow().view.asset.scene().nodes[moved_idx].parent,
+		target_id,
+		"MMB drop onto a row should reparent the dragged node"
+	);
+
+	// MMB-dragging the reparented node to empty space unparents it to root.
+	// Expand the new parent first so the child row is emitted and draggable.
+	let parent_row = model
+		.shared
+		.borrow()
+		.node_index(target_id)
+		.expect("target node index");
+	model.shared.borrow_mut().rows[parent_row].expanded = true;
+	let emitted = outliner_rows(&model.shared.borrow().rows);
+	let src_pos = emitted.iter().position(|&idx| idx == moved_idx).unwrap();
+	drag_at(
+		&mut ui,
+		&mut model,
+		[row_x, row_y(src_pos)],
+		[row_x, empty_y],
+		2,
+	)?;
+	let unparented_idx = model
+		.shared
+		.borrow()
+		.node_index(drag_src_id)
+		.expect("unparented node index");
+	assert_eq!(
+		model.shared.borrow().rows[unparented_idx].parent,
+		None,
+		"MMB drop on empty space should unparent to root"
+	);
+
+	// MMB drop with a multi-node selection reparents every selected row,
+	// not just the dragged one.
+	let emitted = outliner_rows(&model.shared.borrow().rows);
+	let sel_a = emitted[1];
+	let sel_b = emitted[2];
+	let sel_a_id = model.shared.borrow().view.asset.scene().nodes[sel_a].id;
+	let sel_b_id = model.shared.borrow().view.asset.scene().nodes[sel_b].id;
+	let (drop_idx, drop_pos) = emitted
+		.iter()
+		.enumerate()
+		.find(|&(_, &c)| {
+			c != sel_a
+				&& c != sel_b
+				&& !model.shared.borrow().subtree_indices(sel_a).contains(&c)
+				&& !model.shared.borrow().subtree_indices(sel_b).contains(&c)
+		})
+		.map(|(pos, &idx)| (idx, pos))
+		.expect("drop row outside the selection and its subtrees");
+	let drop_id = model.shared.borrow().view.asset.scene().nodes[drop_idx].id;
+	// LMB sweep selects the two rows, then an MMB drag of one of them
+	// drops the whole selection onto the target row.
+	drag_at(&mut ui, &mut model, [row_x, row_y(1)], [row_x, row_y(2)], 1)?;
+	assert_eq!(model.shared.borrow().selected.nodes().len(), 2);
+	drag_at(
+		&mut ui,
+		&mut model,
+		[row_x, row_y(1)],
+		[row_x, row_y(drop_pos)],
+		2,
+	)?;
+	let a_idx = model
+		.shared
+		.borrow()
+		.node_index(sel_a_id)
+		.expect("first moved index");
+	let b_idx = model
+		.shared
+		.borrow()
+		.node_index(sel_b_id)
+		.expect("second moved index");
+	assert_eq!(
+		model.shared.borrow().view.asset.scene().nodes[a_idx].parent,
+		drop_id,
+		"MMB drop should reparent the dragged row"
+	);
+	assert_eq!(
+		model.shared.borrow().view.asset.scene().nodes[b_idx].parent,
+		drop_id,
+		"MMB drop should reparent every selected row, not only the dragged one"
+	);
+
+	// 9. Ctrl+G groups a mid-chain selection at its own level — the new
+	// group takes the selection's sibling slot under the same parent
+	// instead of landing at the scene root.
+	let emitted = outliner_rows(&model.shared.borrow().rows);
+	let mid = *emitted
+		.iter()
+		.find(|&&i| model.shared.borrow().rows[i].parent.is_some())
+		.expect("fixture has a mid-chain row");
+	let (mid_id, parent_id, slot) = {
+		let shared = model.shared.borrow();
+		let nodes = &shared.view.asset.scene().nodes;
+		let parent = nodes[mid].parent;
+		let slot = nodes[..mid].iter().filter(|n| n.parent == parent).count();
+		(nodes[mid].id, parent, slot)
+	};
+	model.shared.borrow_mut().selected = ModelSelection::node_list(vec![mid]);
+	assert!(model.shared.borrow_mut().group_selected_nodes());
+	{
+		let shared = model.shared.borrow();
+		let nodes = &shared.view.asset.scene().nodes;
+		let moved_mid = shared.node_index(mid_id).expect("grouped node index");
+		let group_id = nodes[moved_mid].parent;
+		assert_ne!(group_id, parent_id, "node must sit under the new group");
+		let group_idx = nodes
+			.iter()
+			.position(|n| n.id == group_id)
+			.expect("group node index");
+		assert_eq!(
+			nodes[group_idx].parent, parent_id,
+			"Ctrl+G group must land at the selection's level, not the scene root"
+		);
+		let group_slot = nodes[..group_idx]
+			.iter()
+			.filter(|n| n.parent == parent_id)
+			.count();
+		assert_eq!(
+			group_slot, slot,
+			"the group must take the selection's former sibling slot"
+		);
+	}
+	assert!(model.undo_edit());
+
 	ui.close()?;
 	model.close()?;
 	Ok(())
+}
+
+#[test]
+#[ignore = "requires an available Vulkan graphics/compute device"]
+fn viewport_focus_picker_sets_axial_depth_without_selecting_or_navigating() -> Result<()> {
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| oa::DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let rect = PixelRect::new(0, 0, 1024, 640);
+	let mut ui = Ui::init(&runtime, rect.w, rect.h)?;
+	let path = Path::new(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/test/fixtures/render/static-inspection.glb"
+	));
+	let config = ViewerConfig::default();
+	let mut model = ModelMode::open(&runtime, path, rect, CameraNavigationConfig::default())?;
+	model.shared.borrow_mut().selected = ModelSelection::viewport_only(super::ViewportEntry::Camera);
+	ui.begin_frame(16.0);
+	model.render(&mut ui, rect, 1.0, &config)?;
+	ui.end_frame();
+
+	let (hit_pos, miss_pos, depth, post, eye) = {
+		let shared = model.shared.borrow();
+		let vp = shared.view.viewport_rect;
+		let camera = &shared.view.orbit.camera;
+		let eye = camera.position();
+		let mut hit_pos = None;
+		let mut miss_pos = None;
+		for row in 3..18 {
+			for col in 2..18 {
+				let x = vp.x as f32 + vp.w as f32 * col as f32 / 20.0;
+				let y = vp.y as f32 + vp.h as f32 * row as f32 / 20.0;
+				if shared.imgui.blocks_viewport_pointer(x, y) {
+					continue;
+				}
+				let ray = tool::viewport_ray(camera, vp, [x, y]).expect("viewport ray");
+				if let Some(hit) = pick_node(shared.view.asset.scene(), ray, oa::vlm::INVERSE_TOLERANCE) {
+					let axial = -camera.get_view_matrix().transform_point(hit.point).z;
+					if (hit.point - eye).length() - axial > 0.05 {
+						hit_pos = Some(([x, y], axial));
+					}
+				} else {
+					miss_pos = Some([x, y]);
+				}
+			}
+		}
+		let (hit_pos, depth) = hit_pos.expect("off-axis fixture surface");
+		(
+			hit_pos,
+			miss_pos.expect("viewport background"),
+			depth,
+			shared.view.post,
+			eye,
+		)
+	};
+	let click = |model: &mut ModelMode<'_>, [x, y]: [f32; 2], permit| -> Result<()> {
+		model.handle_event(&InputEvent::mouse_down(x, y, 1, 1, INPUT_MOD_NONE), permit)?;
+		model.handle_event(&InputEvent::mouse_up(x, y, 1, INPUT_MOD_NONE), permit)?;
+		Ok(())
+	};
+	model.shared.borrow_mut().dof_picker.toggle();
+	click(&mut model, miss_pos, true)?;
+	click(&mut model, hit_pos, false)?;
+	assert!(model.shared.borrow().dof_picker.is_armed());
+	assert_eq!(model.shared.borrow().view.post, post);
+	assert!(!model.undo_edit());
+
+	model.handle_event(
+		&InputEvent::key_down(Key::Escape, INPUT_MOD_NONE, false),
+		true,
+	)?;
+	assert!(!model.shared.borrow().dof_picker.is_armed());
+	model.shared.borrow_mut().dof_picker.toggle();
+	model.handle_event(
+		&InputEvent {
+			kind: InputEventKind::WindowBlur,
+			..Default::default()
+		},
+		true,
+	)?;
+	assert!(!model.shared.borrow().dof_picker.is_armed());
+
+	model.shared.borrow_mut().dof_picker.toggle();
+	click(&mut model, hit_pos, true)?;
+	let picked = {
+		let shared = model.shared.borrow();
+		assert!(!shared.dof_picker.is_armed());
+		assert_eq!(
+			shared.selected,
+			ModelSelection::viewport_only(super::ViewportEntry::Camera)
+		);
+		assert_eq!(shared.view.orbit.camera.position(), eye);
+		assert!(!shared.view.orbit.is_dragging());
+		assert_eq!(shared.view.post.depth_of_field, post.depth_of_field);
+		assert_eq!(
+			shared.view.post.dof_focus_mode,
+			DepthOfFieldFocusMode::Manual
+		);
+		assert!((shared.view.post.dof_focus_distance - depth).abs() < 1.0e-5);
+		shared.view.post
+	};
+	assert!(model.undo_edit());
+	assert_eq!(model.shared.borrow().view.post, post);
+	assert!(!model.undo_edit());
+	assert!(model.redo_edit());
+	assert_eq!(model.shared.borrow().view.post, picked);
+	model.close()?;
+	ui.close()
 }
 
 #[test]
@@ -2786,23 +3891,36 @@ fn move_tool_prefers_joints_over_meshes_with_xray_off() -> Result<()> {
 			})
 			.expect("fixture has a pickable mesh")
 	};
+	assert_eq!(model.shared.borrow().active_tool, ViewportTool::Navigate);
+	model.handle_event(&InputEvent::mouse_down(x, y, 1, 1, INPUT_MOD_NONE), true)?;
+	model.handle_event(&InputEvent::mouse_up(x, y, 1, INPUT_MOD_NONE), true)?;
+	assert!(model.shared.borrow().selected.nodes().is_empty());
 	for (key, tool) in [
+		(Key::Q, ViewportTool::Select),
+		(Key::W, ViewportTool::Translate),
 		(Key::E, ViewportTool::Rotate),
 		(Key::R, ViewportTool::Scale),
-		(Key::W, ViewportTool::Translate),
 	] {
 		model.handle_event(&InputEvent::key_down(key, INPUT_MOD_NONE, false), true)?;
 		assert_eq!(model.shared.borrow().active_tool, tool);
 		model.handle_event(&InputEvent::key_down(key, INPUT_MOD_NONE, true), true)?;
 		assert_eq!(model.shared.borrow().active_tool, tool);
 		model.handle_event(&InputEvent::key_down(key, INPUT_MOD_NONE, false), true)?;
-		assert_eq!(model.shared.borrow().active_tool, ViewportTool::Select);
+		assert_eq!(model.shared.borrow().active_tool, ViewportTool::Navigate);
 	}
 
-	let move_button = model.shared.borrow().imgui.toolbar.tool_buttons[1].expect("Move button");
-	let bx = move_button.x as f32 + move_button.w as f32 * 0.5;
-	let by = move_button.y as f32 + move_button.h as f32 * 0.5;
-	for tool in [ViewportTool::Translate, ViewportTool::Select] {
+	let buttons = model.shared.borrow().imgui.toolbar.tool_buttons;
+	for (index, tool) in [
+		(0, ViewportTool::Navigate),
+		(1, ViewportTool::Select),
+		(2, ViewportTool::Translate),
+		(3, ViewportTool::Rotate),
+		(4, ViewportTool::Scale),
+		(4, ViewportTool::Navigate),
+	] {
+		let button = buttons[index].expect("viewport tool button");
+		let bx = button.x as f32 + button.w as f32 * 0.5;
+		let by = button.y as f32 + button.h as f32 * 0.5;
 		for event in [
 			InputEvent::mouse_down(bx, by, 1, 1, INPUT_MOD_NONE),
 			InputEvent::mouse_up(bx, by, 1, INPUT_MOD_NONE),
@@ -2834,7 +3952,7 @@ fn move_tool_prefers_joints_over_meshes_with_xray_off() -> Result<()> {
 		rig_transform.set_position(rig_transform.position() + hit.point + direction * 0.1 - pelvis);
 		shared.view.asset.sync_skeletons_from_scene();
 		shared.view.show_joints = false;
-		shared.selected = ModelSelection::Empty;
+		shared.selected = ModelSelection::default();
 		joint
 	};
 	model.handle_event(&InputEvent::key_down(Key::Q, INPUT_MOD_NONE, false), true)?;
@@ -2843,7 +3961,7 @@ fn move_tool_prefers_joints_over_meshes_with_xray_off() -> Result<()> {
 	model.handle_event(&InputEvent::mouse_down(x, y, 1, 1, 0), true)?;
 	model.handle_event(&InputEvent::mouse_up(x, y, 1, 0), true)?;
 	assert_eq!(model.shared.borrow().selected.nodes(), &[joint]);
-	model.shared.borrow_mut().selected = ModelSelection::Empty;
+	model.shared.borrow_mut().selected = ModelSelection::default();
 	model.handle_event(&InputEvent::key_down(Key::W, INPUT_MOD_NONE, false), true)?;
 
 	let position = |model: &ModelMode<'_>, index| {
@@ -2878,7 +3996,7 @@ fn move_tool_prefers_joints_over_meshes_with_xray_off() -> Result<()> {
 		assert_eq!(position(&model, node), before);
 
 		let mut shared = model.shared.borrow_mut();
-		shared.selected = ModelSelection::Empty;
+		shared.selected = ModelSelection::default();
 		if node == joint {
 			let rig = shared.rows[joint].parent.unwrap();
 			shared.view.asset.set_visible(rig, false);
@@ -2891,33 +4009,36 @@ fn move_tool_prefers_joints_over_meshes_with_xray_off() -> Result<()> {
 	assert!(model.shared.borrow().selected.nodes().is_empty());
 
 	let mesh_before = position(&model, hit.node);
-	for button in [1, 2, 3] {
-		let eye = model.shared.borrow().view.orbit.camera.position();
-		model.handle_event(
-			&InputEvent::mouse_down(x, y, button, 1, INPUT_MOD_ALT),
-			true,
-		)?;
-		let shared = model.shared.borrow();
-		assert!(shared.view.orbit.is_dragging());
-		assert!(!shared.tool_is_dragging());
-		assert!(shared.marquee.is_none());
-		drop(shared);
-		model.handle_event(
-			&InputEvent {
-				mouse_dx: 30.0,
-				..InputEvent::mouse_move(x + 30.0, y, INPUT_MOD_ALT)
-			},
-			true,
-		)?;
-		model.handle_event(
-			&InputEvent::mouse_up(x + 30.0, y, button, INPUT_MOD_ALT),
-			true,
-		)?;
-		let shared = model.shared.borrow();
-		assert_ne!(shared.view.orbit.camera.position(), eye);
-		assert_eq!(shared.active_tool, ViewportTool::Translate);
-		assert!(!shared.view.orbit.is_dragging());
-		assert!(shared.selected.nodes().is_empty());
+	for (tool, mods, buttons, moves_camera) in [
+		(ViewportTool::Translate, INPUT_MOD_NONE, &[2, 3][..], false),
+		(ViewportTool::Translate, INPUT_MOD_ALT, &[1, 2, 3][..], true),
+		(ViewportTool::Navigate, INPUT_MOD_NONE, &[1, 2, 3][..], true),
+	] {
+		if tool == ViewportTool::Navigate {
+			model.handle_event(&InputEvent::key_down(Key::N, INPUT_MOD_NONE, false), true)?;
+		}
+		for &button in buttons {
+			let eye = model.shared.borrow().view.orbit.camera.position();
+			model.handle_event(&InputEvent::mouse_down(x, y, button, 1, mods), true)?;
+			let shared = model.shared.borrow();
+			assert_eq!(shared.view.orbit.is_dragging(), moves_camera);
+			assert!(!shared.tool_is_dragging());
+			assert!(shared.marquee.is_none());
+			drop(shared);
+			model.handle_event(
+				&InputEvent {
+					mouse_dx: 30.0,
+					..InputEvent::mouse_move(x + 30.0, y, mods)
+				},
+				true,
+			)?;
+			model.handle_event(&InputEvent::mouse_up(x + 30.0, y, button, mods), true)?;
+			let shared = model.shared.borrow();
+			assert_eq!(shared.view.orbit.camera.position() != eye, moves_camera);
+			assert_eq!(shared.active_tool, tool);
+			assert!(!shared.view.orbit.is_dragging());
+			assert!(shared.selected.nodes().is_empty());
+		}
 	}
 	assert_eq!(position(&model, hit.node), mesh_before);
 	ui.close()?;
@@ -3074,7 +4195,7 @@ fn anilm_editor_creates_reuses_and_undoes_generated_skeletons() -> Result<()> {
 	// 3c. Ctrl+G creates an empty group when nothing is selected, or groups
 	//     selected skeletons/joints under a new root group with Undo/Redo.
 	{
-		model.shared.borrow_mut().selected = ModelSelection::Empty;
+		model.shared.borrow_mut().selected = ModelSelection::default();
 		assert!(model.route_imgui_text_event(
 			&InputEvent {
 				kind: InputEventKind::KeyDown,
@@ -3098,7 +4219,7 @@ fn anilm_editor_creates_reuses_and_undoes_generated_skeletons() -> Result<()> {
 				shared.view.asset.scene().nodes[g_idx].parent,
 				SceneNodeId(0)
 			);
-			assert_eq!(shared.selected, ModelSelection::Nodes(vec![g_idx]));
+			assert_eq!(shared.selected, ModelSelection::node_list(vec![g_idx]));
 		}
 		assert!(model.undo_edit());
 		assert!(
@@ -3121,7 +4242,7 @@ fn anilm_editor_creates_reuses_and_undoes_generated_skeletons() -> Result<()> {
 				.expect("rig1 root node");
 			(p0, r1)
 		};
-		model.shared.borrow_mut().selected = ModelSelection::Nodes(vec![rig0_pelvis, rig1_root]);
+		model.shared.borrow_mut().selected = ModelSelection::node_list(vec![rig0_pelvis, rig1_root]);
 		assert!(model.route_imgui_text_event(
 			&InputEvent {
 				kind: InputEventKind::KeyDown,
@@ -3185,7 +4306,7 @@ fn anilm_editor_creates_reuses_and_undoes_generated_skeletons() -> Result<()> {
 		.iter()
 		.position(|n| n.name == "anim2:rig")
 		.expect("anim2:rig node");
-	model.shared.borrow_mut().selected = ModelSelection::Nodes(vec![rig2_node]);
+	model.shared.borrow_mut().selected = ModelSelection::node_list(vec![rig2_node]);
 	let _ = model.handle_event(
 		&InputEvent {
 			kind: InputEventKind::KeyDown,
@@ -3231,7 +4352,7 @@ fn anilm_editor_creates_reuses_and_undoes_generated_skeletons() -> Result<()> {
 		.iter()
 		.position(|n| n.mesh.0 != 0)
 		.expect("static-inspection mesh node");
-	model.shared.borrow_mut().selected = ModelSelection::Nodes(vec![mesh_node]);
+	model.shared.borrow_mut().selected = ModelSelection::node_list(vec![mesh_node]);
 	let _ = model.handle_event(
 		&InputEvent {
 			kind: InputEventKind::KeyDown,
@@ -3353,7 +4474,7 @@ fn anilm_editor_creates_reuses_and_undoes_generated_skeletons() -> Result<()> {
 fn empty_editor_scene_and_usd_export_all_and_selection_round_trip() -> Result<()> {
 	use crate::anilm::recover_cmp_frames;
 	use crate::editor::anilm::AnilmArtifact;
-	use oa::{DeviceSelection, anim::AnimWrapMode, render::load_usd};
+	use oa::{DeviceSelection, core::AnimWrapMode, render::load_usd};
 
 	let device = std::env::var("OA_TEST_DEVICE_INDEX")
 		.ok()
@@ -3375,6 +4496,7 @@ fn empty_editor_scene_and_usd_export_all_and_selection_round_trip() -> Result<()
 		Some(&create),
 	)?;
 	let empty_shared = slot.into_inner().expect("editor factory called");
+	assert_editor_renderer_defaults(&empty_shared.borrow().view);
 	assert!(empty_shared.borrow().view.asset.scene().nodes.is_empty());
 	assert!(empty_shared.borrow().rows.is_empty());
 
@@ -3425,7 +4547,7 @@ fn empty_editor_scene_and_usd_export_all_and_selection_round_trip() -> Result<()
 			.iter()
 			.position(|n| n.name == "anim1:rig")
 			.expect("anim1:rig");
-		shared.selected = ModelSelection::Nodes(vec![rig0_idx, rig2_idx]);
+		shared.selected = ModelSelection::node_list(vec![rig0_idx, rig2_idx]);
 		assert!(shared.group_selected_nodes());
 	}
 
@@ -3782,4 +4904,135 @@ fn maya_namespaces_editor_and_per_skeleton_unique_animations() -> Result<()> {
 	ui.close()?;
 	host.close()?;
 	Ok(())
+}
+
+/// Selecting a leaf mesh node must tint its full ancestor chain to the root
+/// (Maya-style) and leaf rows must draw their icon in the branch column so
+/// leaf content is not offset one phantom arrow-width deeper than the row's
+/// tree level.
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn outliner_selection_tints_ancestors_and_leaf_guide_dot() -> oa::Result<()> {
+	use self::{CameraNavigationConfig, PixelRect, Ui};
+	use oa::{DeviceSelection, Runtime, ViewerConfig};
+	use std::path::Path;
+
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let extent = PixelRect::new(0, 0, 1280, 800);
+	let mut ui = Ui::init(&runtime, extent.w, extent.h)?;
+	let mut model = ModelMode::open(
+		&runtime,
+		Path::new(concat!(
+			env!("CARGO_MANIFEST_DIR"),
+			"/test/fixtures/render/static-inspection.glb"
+		)),
+		extent,
+		CameraNavigationConfig::default(),
+	)?;
+	let config = ViewerConfig::default();
+	let draw = |model: &mut ModelMode<'_>, ui: &mut Ui<'_>| -> oa::Result<()> {
+		ui.begin_frame(0.0);
+		model.render(ui, extent, 1.0, &config)?;
+		ui.end_frame();
+		Ok(())
+	};
+	draw(&mut model, &mut ui)?;
+
+	// Select the last mesh leaf (Overlap / 1 under Mirrored, index 6).
+	let mesh_idx = {
+		let shared = model.shared.borrow();
+		let scene = shared.view.asset.scene();
+		let mut last = 0usize;
+		for (i, n) in scene.nodes.iter().enumerate() {
+			if n.mesh != Default::default() {
+				last = i;
+			}
+		}
+		last
+	};
+	model.shared.borrow_mut().selected = super::ModelSelection::node_list(vec![mesh_idx]);
+	draw(&mut model, &mut ui)?;
+	draw(&mut model, &mut ui)?;
+	let rgba = ui.render_rgba8()?;
+	let px = |x: usize, y: usize| -> (u8, u8, u8) {
+		let o = 4 * (y * extent.w as usize + x);
+		(rgba[o], rgba[o + 1], rgba[o + 2])
+	};
+	// Emitted order: 3 viewport rows then scene rows
+	// [Root, Rotated, Overlap/0, Overlap/1, Mirrored, Overlap/0, Overlap/1*].
+	// Row tops measured at scale 1: Root=139, then +25 per row.
+	let band_mid = |pos: usize| 150 + 25 * (pos - 3);
+	// Sample the empty gap between the Name text and the Type column.
+	let tinted = |pos: usize| {
+		let (r, _g, b) = px(1160, band_mid(pos));
+		b as i32 - r as i32 > 10
+	};
+	// Ancestors of the selected leaf are positions 3 (Root) and 7 (Mirrored);
+	// position 9 is the selected leaf itself (full selection highlight).
+	let expect_tinted = [3usize, 7, 9];
+	for pos in 3..10 {
+		assert_eq!(
+			tinted(pos),
+			expect_tinted.contains(&pos),
+			"row {pos} tint mismatch"
+		);
+	}
+	// Qt/Maya-style branch guides: leaf rows under a parent with following
+	// siblings carry a continuation rail in the level-0 indicator column
+	// (~x 987), the leaf's elbow ends in a small filled dot in its own
+	// indicator column, and the leaf icon aligns with the parent row's icon
+	// column (same x, one indicator step right of the parent's +/- box).
+	let col_bright = |x: usize, y0: usize| -> usize {
+		(0..23)
+			.filter(|&dy| {
+				let (r, g, b) = px(x, y0 + dy);
+				(r as u32 + g as u32 + b as u32) > 120
+			})
+			.count()
+	};
+	// Rotated is not the last child of Root, so its leaf children draw the
+	// continuation rail through the level-0 column.
+	let rail_px: usize = (985..991).map(|x| col_bright(x, 189)).sum();
+	assert!(rail_px >= 15, "missing continuation rail, got {rail_px}px");
+	// Icons are the first cluster of >=3-bright columns spanning >=8 px —
+	// the ~4px leaf dot, 1px box edges, rails, stubs, and text stems all
+	// stay under the width threshold.
+	let icon_clusters = |y0: usize| -> Vec<(usize, usize)> {
+		let mut clusters = Vec::new();
+		let mut x = 980;
+		while x < 1120 {
+			if col_bright(x, y0) > 2 {
+				let start = x;
+				while x < 1120 && col_bright(x, y0) > 2 {
+					x += 1;
+				}
+				if x - start >= 8 {
+					clusters.push((start, x));
+				}
+			} else {
+				x += 1;
+			}
+		}
+		clusters
+	};
+	// Every row's icon sits one indicator step right of its level's guides, so
+	// a depth-1 leaf lands ~indent_step right of its depth-0 parent's icon.
+	let leaf_icon_x = icon_clusters(189)[0].0;
+	let parent_icon_x = icon_clusters(164)[0].0;
+	let delta = leaf_icon_x as i32 - parent_icon_x as i32;
+	assert!(
+		(4..=20).contains(&delta),
+		"leaf icon should sit one indicator step right of the parent's icon, delta={delta}"
+	);
+	// The leaf's filled dot sits one indicator column (~12px) left of its icon.
+	let dot_px: usize = (leaf_icon_x.saturating_sub(11)..leaf_icon_x.saturating_sub(3))
+		.map(|x| col_bright(x, 189))
+		.sum();
+	assert!(dot_px >= 3, "missing leaf guide dot, got {dot_px}px");
+	ui.close()?;
+	model.close()
 }

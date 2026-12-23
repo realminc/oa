@@ -5,7 +5,10 @@
 //! snapshots with the existing device-scoped .vkcache commit. Publication still
 //! occurs only at a new recording boundary; in-flight generations are unchanged.
 
-use super::{pipeline::ComputePipeline, vkcache::VkCacheScope};
+use super::{
+	pipeline::{ComputePipeline, GraphicsPipeline, GraphicsPipelineDesc},
+	vkcache::VkCacheScope,
+};
 use crate::runtime::{
 	Device,
 	device::logical::{
@@ -14,8 +17,8 @@ use crate::runtime::{
 	},
 	dna::{
 		compiler::{
-			JitArtifacts, SlangCompiler,
-			worker::{CompileRequest, CompileWorker},
+			JitArtifacts, SlangCompiler, SlangStage,
+			worker::{CompileArtifact, CompileRequest, CompileTask, CompileWorker},
 		},
 		fusion::census::{FusionCensus, JitOutcome},
 		ir::elementwise::Program,
@@ -35,6 +38,30 @@ const MAX_PIPELINE_ENTRIES: usize = 64;
 /// Version 2 records the minimum qualified sample count across both routes.
 /// Version 1 summed counts and could promote an under-sampled restored route.
 const OBSERVATION_VERSION: u32 = 2;
+
+/// Live closed-loop GPU autotuning summary for one route signature.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RouteObservationSummary {
+	pub specialized_selected: bool,
+	pub specialized_p50_ns: Option<u64>,
+	pub tape_p50_ns: Option<u64>,
+	pub specialized_samples: usize,
+	pub tape_samples: usize,
+}
+
+/// Admission decision for an autotuned DNA render-compute specialization.
+pub(crate) enum RenderComputeAdmission {
+	/// Execute the DNA halo-tiled single-dispatch fused compute kernel.
+	Fused {
+		pipeline: Arc<ComputePipeline>,
+		workgroup: [u32; 3],
+		signature: u64,
+	},
+	/// Execute the source split compute passes (collecting baseline timing or
+	/// while background compilation is in flight).
+	Split { signature: u64 },
+}
 
 pub(in crate::runtime::device) struct JitFusion {
 	/// `true` once `.vkcache` JIT sections have been replayed (successfully or
@@ -67,6 +94,21 @@ pub(in crate::runtime::device) struct JitFusion {
 	/// miss, and the artifact keys it has not finished yet.
 	worker: Option<CompileWorker>,
 	in_flight: BTreeSet<Vec<u8>>,
+	/// Background-compiled graphics stage SPIR-V artifacts awaiting publication
+	/// on the next frame recording boundary.
+	graphics_artifacts: BTreeMap<Vec<u8>, Vec<u32>>,
+	/// Published specialized graphics pipelines keyed by specialization key;
+	/// `None` marks a negative admission so failed compiles are never retried.
+	graphics_pipelines: HashMap<Vec<u8>, Option<Arc<GraphicsPipeline>>>,
+	/// Graphics specialization keys currently queued on `worker`.
+	graphics_in_flight: BTreeSet<Vec<u8>>,
+	/// Background-compiled render-compute SPIR-V artifacts (e.g. halo-tiled fused
+	/// SSAO/SSGI+blur) awaiting publication on the next frame recording boundary.
+	render_compute_artifacts: BTreeMap<Vec<u8>, Vec<u32>>,
+	/// Published render-compute specialized pipelines keyed by artifact key.
+	render_compute_pipelines: HashMap<Vec<u8>, Option<Arc<ComputePipeline>>>,
+	/// Render-compute specialization keys currently queued on `worker`.
+	render_compute_in_flight: BTreeSet<Vec<u8>>,
 }
 
 impl JitFusion {
@@ -83,6 +125,12 @@ impl JitFusion {
 			pending: VecDeque::new(),
 			worker: None,
 			in_flight: BTreeSet::new(),
+			graphics_artifacts: BTreeMap::new(),
+			graphics_pipelines: HashMap::new(),
+			graphics_in_flight: BTreeSet::new(),
+			render_compute_artifacts: BTreeMap::new(),
+			render_compute_pipelines: HashMap::new(),
+			render_compute_in_flight: BTreeSet::new(),
 		}
 	}
 
@@ -304,7 +352,7 @@ impl JitFusion {
 			}
 		}
 		let request = CompileRequest {
-			program: program.clone(),
+			task: CompileTask::Elementwise(program.clone()),
 			bounded,
 		};
 		match self
@@ -352,6 +400,320 @@ impl JitFusion {
 		}
 	}
 
+	/// Zero-hitch background admission for a specialized graphics fragment
+	/// pipeline.
+	///
+	/// Frame 0 returns `None` immediately (keeping the precompiled uber-shader
+	/// active with zero hitch) while queuing Slang compilation and `spirv-val`
+	/// validation on the detached `oa-jit-compile` thread. Once compiled, the
+	/// next frame publishes and swaps in the dead-code-eliminated
+	/// [`GraphicsPipeline`] cleanly at the recording boundary.
+	pub(in crate::runtime::device) fn admit_graphics_fragment(
+		&mut self,
+		device: &Device,
+		key: Vec<u8>,
+		source: impl FnOnce() -> String,
+		desc: &GraphicsPipelineDesc,
+	) -> Option<Arc<GraphicsPipeline>> {
+		let census = device.fusion_census();
+		if matches!(
+			jit_route_override(),
+			Some(JitRouteOverride::Tape) | Some(JitRouteOverride::Unfused)
+		) {
+			return None;
+		}
+		self.drain_compiles(census);
+		if let Some(slot) = self.graphics_pipelines.get(&key) {
+			return slot.clone();
+		}
+		if let Some(words) = self.graphics_artifacts.remove(&key) {
+			let started = Instant::now();
+			let created = device.pipeline_cache().and_then(|cache| {
+				GraphicsPipeline::create_with_fragment_words(
+					&device.raw_arc(),
+					Some(device.physical().limits.max_push_constants_size),
+					cache.raw(),
+					desc,
+					&words,
+				)
+			});
+			census.jit_pipeline(started.elapsed());
+			return match created {
+				Ok(pipeline) => {
+					let arc = Arc::new(pipeline);
+					census.jit(JitOutcome::Admitted);
+					if self.graphics_pipelines.len() < MAX_PIPELINE_ENTRIES {
+						self.graphics_pipelines.insert(key, Some(arc.clone()));
+					}
+					Some(arc)
+				}
+				Err(error) => {
+					crate::log_warn!(
+						crate::LogComponent::RUNTIME,
+						"JIT graphics pipeline creation rejected: {error:?}"
+					);
+					census.jit(JitOutcome::PipelineRejected);
+					self.negative_graphics_admission(key);
+					None
+				}
+			};
+		}
+		if self.graphics_in_flight.contains(&key) {
+			census.jit(JitOutcome::Pending);
+			return None;
+		}
+		if self.graphics_pipelines.len() + self.graphics_in_flight.len() >= MAX_PIPELINE_ENTRIES {
+			census.jit(JitOutcome::Bound);
+			return None;
+		}
+		if self.worker.is_none() {
+			let Some(compiler) = self.worker_compiler() else {
+				census.jit(JitOutcome::CompilerUnavailable);
+				self.negative_graphics_admission(key);
+				return None;
+			};
+			match CompileWorker::spawn(compiler) {
+				Ok(worker) => self.worker = Some(worker),
+				Err(error) => {
+					crate::log_warn!(
+						crate::LogComponent::RUNTIME,
+						"JIT specialization worker unavailable: {error}"
+					);
+					census.jit(JitOutcome::CompilerUnavailable);
+					self.negative_graphics_admission(key);
+					return None;
+				}
+			}
+		}
+		let bounded = cfg!(oa_profile = "compatibility");
+		let request = CompileRequest {
+			task: CompileTask::ShaderStage {
+				key: key.clone(),
+				source: source(),
+				entry: "main",
+				stage: SlangStage::Fragment,
+			},
+			bounded,
+		};
+		match self
+			.worker
+			.as_ref()
+			.map(|worker| worker.requests.try_send(request))
+		{
+			Some(Ok(())) => {
+				self.graphics_in_flight.insert(key);
+				census.jit(JitOutcome::Queued);
+			}
+			Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+				census.jit(JitOutcome::Bound);
+			}
+			_ => {
+				census.jit(JitOutcome::CompilerUnavailable);
+				self.negative_graphics_admission(key);
+				self.worker = None;
+			}
+		}
+		None
+	}
+
+	/// Number of published specialized graphics pipelines on this device.
+	pub(in crate::runtime::device) fn graphics_pipeline_count(&self) -> usize {
+		self
+			.graphics_pipelines
+			.values()
+			.filter(|slot| slot.is_some())
+			.count()
+	}
+
+	/// Closed-loop autotuned admission for a DNA render-compute specialization
+	/// (such as halo-tiled `groupshared` SSAO/SSGI + H/V bilateral blur).
+	///
+	/// Uses `dna::tuning::select_route` (32-sample rolling GPU median + 10%
+	/// hysteresis, persisted in `.vkcache`) to compare the DNA fused kernel
+	/// against the source split passes on the live GPU. Compilation happens
+	/// off-thread on `oa-jit-compile` with zero frame hitch.
+	pub(in crate::runtime::device) fn admit_render_compute(
+		&mut self,
+		device: &Device,
+		signature: u64,
+		key: Vec<u8>,
+		workgroup: [u32; 3],
+		layouts: &[vk::DescriptorSetLayout],
+		source: impl FnOnce() -> String,
+	) -> RenderComputeAdmission {
+		let census = device.fusion_census();
+		self.restore_once(device);
+		self.drain_pending();
+		self.drain_compiles(census);
+
+		if matches!(
+			jit_route_override(),
+			Some(JitRouteOverride::Tape) | Some(JitRouteOverride::Unfused)
+		) {
+			return RenderComputeAdmission::Split { signature };
+		}
+
+		// Closed-loop measured route selection (unless explicitly forced).
+		let want_fused = if jit_route_override() == Some(JitRouteOverride::Specialized) {
+			true
+		} else if let Some(observation) = self.observation_mut(signature) {
+			observation.records = observation.records.saturating_add(1);
+			select_route(observation, true)
+		} else {
+			true
+		};
+		if !want_fused {
+			census.jit(JitOutcome::PolicyTape);
+			return RenderComputeAdmission::Split { signature };
+		}
+
+		if let Some(slot) = self.render_compute_pipelines.get(&key) {
+			return match slot {
+				Some(pipeline) => {
+					census.jit(JitOutcome::Reused);
+					RenderComputeAdmission::Fused {
+						pipeline: Arc::clone(pipeline),
+						workgroup,
+						signature,
+					}
+				}
+				None => {
+					census.jit(JitOutcome::CachedNegative);
+					RenderComputeAdmission::Split { signature }
+				}
+			};
+		}
+
+		if let Some(words) = self.render_compute_artifacts.remove(&key) {
+			let started = Instant::now();
+			let created = device.pipeline_cache().and_then(|cache| {
+				ComputePipeline::from_words_with_layouts(
+					device.raw_arc(),
+					layouts,
+					&words,
+					workgroup,
+					device.physical().limits,
+					cache.raw(),
+				)
+			});
+			census.jit_pipeline(started.elapsed());
+			return match created {
+				Ok(pipeline) => {
+					let arc = Arc::new(pipeline);
+					census.jit(JitOutcome::Admitted);
+					if self.render_compute_pipelines.len() < MAX_PIPELINE_ENTRIES {
+						self
+							.render_compute_pipelines
+							.insert(key, Some(Arc::clone(&arc)));
+					}
+					RenderComputeAdmission::Fused {
+						pipeline: arc,
+						workgroup,
+						signature,
+					}
+				}
+				Err(error) => {
+					crate::log_warn!(
+						crate::LogComponent::RUNTIME,
+						"JIT render-compute pipeline creation rejected: {error:?}"
+					);
+					census.jit(JitOutcome::PipelineRejected);
+					self.negative_render_compute_admission(key);
+					RenderComputeAdmission::Split { signature }
+				}
+			};
+		}
+
+		if self.render_compute_in_flight.contains(&key) {
+			census.jit(JitOutcome::Pending);
+			return RenderComputeAdmission::Split { signature };
+		}
+		if self.render_compute_pipelines.len() + self.render_compute_in_flight.len()
+			>= MAX_PIPELINE_ENTRIES
+		{
+			census.jit(JitOutcome::Bound);
+			return RenderComputeAdmission::Split { signature };
+		}
+		if self.worker.is_none() {
+			let Some(compiler) = self.worker_compiler() else {
+				census.jit(JitOutcome::CompilerUnavailable);
+				self.negative_render_compute_admission(key);
+				return RenderComputeAdmission::Split { signature };
+			};
+			match CompileWorker::spawn(compiler) {
+				Ok(worker) => self.worker = Some(worker),
+				Err(error) => {
+					crate::log_warn!(
+						crate::LogComponent::RUNTIME,
+						"JIT specialization worker unavailable: {error}"
+					);
+					census.jit(JitOutcome::CompilerUnavailable);
+					self.negative_render_compute_admission(key);
+					return RenderComputeAdmission::Split { signature };
+				}
+			}
+		}
+		let bounded = cfg!(oa_profile = "compatibility");
+		let request = CompileRequest {
+			task: CompileTask::ShaderStage {
+				key: key.clone(),
+				source: source(),
+				entry: "main",
+				stage: SlangStage::Compute,
+			},
+			bounded,
+		};
+		match self
+			.worker
+			.as_ref()
+			.map(|worker| worker.requests.try_send(request))
+		{
+			Some(Ok(())) => {
+				self.render_compute_in_flight.insert(key);
+				census.jit(JitOutcome::Queued);
+			}
+			Some(Err(std::sync::mpsc::TrySendError::Full(_))) => {
+				census.jit(JitOutcome::Bound);
+			}
+			_ => {
+				census.jit(JitOutcome::CompilerUnavailable);
+				self.negative_render_compute_admission(key);
+				self.worker = None;
+			}
+		}
+		RenderComputeAdmission::Split { signature }
+	}
+
+	/// Drain pending GPU timestamps and summarize the live autotuning observation
+	/// for `signature`.
+	pub(in crate::runtime::device) fn route_observation_summary(
+		&mut self,
+		signature: u64,
+	) -> Option<RouteObservationSummary> {
+		self.drain_pending();
+		let obs = self.observations.get(&signature)?;
+		Some(RouteObservationSummary {
+			specialized_selected: obs.specialized,
+			specialized_p50_ns: obs.specialized_p50(),
+			tape_p50_ns: obs.tape_p50(),
+			specialized_samples: obs.specialized_ns.len(),
+			tape_samples: obs.tape_ns.len(),
+		})
+	}
+
+	fn negative_render_compute_admission(&mut self, key: Vec<u8>) {
+		if self.render_compute_pipelines.len() < MAX_PIPELINE_ENTRIES {
+			self.render_compute_pipelines.insert(key, None);
+		}
+	}
+
+	/// Remember a failed graphics specialization so recurring frames never retry it.
+	fn negative_graphics_admission(&mut self, key: Vec<u8>) {
+		if self.graphics_pipelines.len() < MAX_PIPELINE_ENTRIES {
+			self.graphics_pipelines.insert(key, None);
+		}
+	}
+
 	/// Remember a failed admission so recurring submissions never retry it.
 	fn negative_admission(&mut self, key: Vec<u8>) {
 		if self.pipelines.len() < MAX_PIPELINE_ENTRIES {
@@ -373,9 +735,11 @@ impl JitFusion {
 				}
 				_ => break,
 			};
+			let was_graphics = self.graphics_in_flight.remove(&result.key);
+			let was_render_compute = self.render_compute_in_flight.remove(&result.key);
 			self.in_flight.remove(&result.key);
 			match result.result {
-				Ok(chain) => {
+				Ok(CompileArtifact::Chain(chain)) => {
 					census.jit_compile(chain.compile_time);
 					if let Err(error) = self.artifacts.insert(&result.compiler_version, chain) {
 						crate::log_warn!(
@@ -386,9 +750,34 @@ impl JitFusion {
 						self.negative_admission(result.key);
 					}
 				}
+				Ok(CompileArtifact::StageWords {
+					words,
+					compile_time,
+				}) => {
+					census.jit_compile(compile_time);
+					if was_render_compute {
+						if self.render_compute_artifacts.len() < MAX_PIPELINE_ENTRIES {
+							self.render_compute_artifacts.insert(result.key, words);
+						} else {
+							census.jit(JitOutcome::Bound);
+							self.negative_render_compute_admission(result.key);
+						}
+					} else if self.graphics_artifacts.len() < MAX_PIPELINE_ENTRIES {
+						self.graphics_artifacts.insert(result.key, words);
+					} else {
+						census.jit(JitOutcome::Bound);
+						self.negative_graphics_admission(result.key);
+					}
+				}
 				Err(outcome) => {
 					census.jit(outcome);
-					self.negative_admission(result.key);
+					if was_render_compute {
+						self.negative_render_compute_admission(result.key);
+					} else if was_graphics {
+						self.negative_graphics_admission(result.key);
+					} else {
+						self.negative_admission(result.key);
+					}
 				}
 			}
 		}
@@ -397,6 +786,14 @@ impl JitFusion {
 			for key in std::mem::take(&mut self.in_flight) {
 				census.jit(JitOutcome::CompilerUnavailable);
 				self.negative_admission(key);
+			}
+			for key in std::mem::take(&mut self.graphics_in_flight) {
+				census.jit(JitOutcome::CompilerUnavailable);
+				self.negative_graphics_admission(key);
+			}
+			for key in std::mem::take(&mut self.render_compute_in_flight) {
+				census.jit(JitOutcome::CompilerUnavailable);
+				self.negative_render_compute_admission(key);
 			}
 		}
 	}

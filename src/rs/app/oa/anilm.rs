@@ -652,7 +652,7 @@ fn validate_config(config: AnilmTokenizerConfig) -> Result<()> {
 pub(crate) struct AnilmArgs {
 	/// Operation: `generate`, `train`, or `import-clip`.
 	pub op: String,
-	/// Named architecture/training preset (`tiny`, `small`/`demo-4m`, `medium`/`medium-9m`, `large`).
+	/// Named architecture/training preset (`tiny`, `small`/`cmp-4m`, `medium`/`medium-8m`, `large`).
 	pub preset: String,
 	/// Optional JSON config file whose fields override preset defaults.
 	pub config: String,
@@ -708,8 +708,8 @@ pub(crate) struct AnilmArgs {
 	pub max_clips: usize,
 	pub tokenizer_epochs: u64,
 	pub prior_epochs: u64,
-	/// `train`: cap on optimizer steps per epoch (0 = full corpus pass).
-	pub steps_per_epoch: u64,
+	/// `train`: cap on optimizer steps per epoch (`None`/`0` = full corpus pass).
+	pub steps_per_epoch: Option<u64>,
 	pub batch_size: usize,
 	pub sequence_len: usize,
 	pub prior_sequence_len: usize,
@@ -788,7 +788,7 @@ impl Default for AnilmArgs {
 			max_clips: 0,
 			tokenizer_epochs: 50,
 			prior_epochs: 50,
-			steps_per_epoch: 0,
+			steps_per_epoch: None,
 			batch_size: 32,
 			sequence_len: 64,
 			prior_sequence_len: 64,

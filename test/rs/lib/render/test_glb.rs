@@ -481,18 +481,165 @@ test_vk!(
 		);
 		assert_ne!(textured, rendered);
 
-		let (mut document, bin) = fixture_document();
-		document["materials"][0]["normalTexture"] = json!({"index":1});
-		document["materials"][0]["occlusionTexture"] = json!({"index":1});
-		document["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] =
-			json!({"index":1});
-		document["materials"][0]["emissiveFactor"] = json!([0.6, 0.1, 0.0]);
-		let mapped = decode_glb(&make_glb(&document, bin))?.upload(&runtime)?;
-		assert_eq!(render(&mapped, GlbDisplayMode::Shaded)?, shaded);
-		assert_eq!(render(&mapped, GlbDisplayMode::Textured)?, textured);
-		assert_ne!(render(&mapped, GlbDisplayMode::Rendered)?, rendered);
+		for (pointer, value) in [
+			("/materials/0/normalTexture", json!({"index":1})),
+			("/materials/0/occlusionTexture", json!({"index":1})),
+			(
+				"/materials/0/pbrMetallicRoughness/metallicRoughnessTexture",
+				json!({"index":1}),
+			),
+			("/materials/0/emissiveFactor", json!([0.6, 0.1, 0.0])),
+		] {
+			let mapped = decode_glb(&fixture_with(pointer, value))?.upload(&runtime)?;
+			assert_eq!(render(&mapped, GlbDisplayMode::Shaded)?, shaded);
+			assert!(
+				render(&mapped, GlbDisplayMode::Textured)? != textured,
+				"{pointer} in Textured"
+			);
+			assert!(
+				render(&mapped, GlbDisplayMode::Rendered)? != rendered,
+				"{pointer} in Rendered"
+			);
+		}
 		renderer.close()?;
 		Ok(())
+	}
+);
+
+test_vk!(
+	glb_and_usd_render_equivalent_pbr_maps,
+	runtime,
+	"requires a Vulkan raster device",
+	{
+		use image_codec::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+		use oa::render::{GlbDisplayMode, load_usd};
+
+		let (mut document, mut bin) = fixture_document();
+		document["scene"] = json!(1);
+		document["meshes"][0]["primitives"]
+			.as_array_mut()
+			.unwrap()
+			.truncate(1);
+		document["materials"][0] = json!({
+			"pbrMetallicRoughness": {
+				"baseColorFactor": [0.35, 0.21, 0.09, 1.0],
+				"metallicRoughnessTexture": {"index": 2}
+			},
+			"occlusionTexture": {"index": 2},
+			"normalTexture": {"index": 3}
+		});
+		let png = |texel: [u8; 3]| {
+			let mut bytes = Vec::new();
+			PngEncoder::new(&mut bytes)
+				.write_image(&texel, 1, 1, ExtendedColorType::Rgb8)
+				.unwrap();
+			bytes
+		};
+		for (image, texel) in [(2, [96, 105, 150]), (3, [128, 55, 234])] {
+			let data = png(texel);
+			let views = document["bufferViews"].as_array_mut().unwrap();
+			let view = views.len();
+			bin.resize(bin.len().next_multiple_of(4), 0);
+			views.push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": data.len()}));
+			bin.extend_from_slice(&data);
+			document["images"].as_array_mut().unwrap().push(json!({
+				"bufferView": view, "mimeType": "image/png"
+			}));
+			document["textures"]
+				.as_array_mut()
+				.unwrap()
+				.push(json!({"source": image}));
+		}
+		document["buffers"][0]["byteLength"] = json!(bin.len());
+		let glb = decode_glb(&make_glb(&document, bin))?.upload(&runtime)?;
+
+		// In USD the texture output replaces the authored input value. The
+		// selected channels use different scales and its tangent frame is V-up.
+		let usd = r#"#usda 1.0
+def Material "Mat"
+{
+    token outputs:surface.connect = </Mat/Surface.outputs:surface>
+    def Shader "Surface"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        token outputs:surface
+        color3f inputs:diffuseColor = (0.35, 0.21, 0.09)
+        float inputs:metallic = 0.0
+        float inputs:metallic.connect = </Mat/Scalars.outputs:b>
+        float inputs:roughness = 1.0
+        float inputs:roughness.connect = </Mat/Scalars.outputs:g>
+        float inputs:occlusion.connect = </Mat/Scalars.outputs:r>
+        normal3f inputs:normal.connect = </Mat/Normal.outputs:rgb>
+    }
+    def Shader "Scalars"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @scalars.png@
+        token inputs:sourceColorSpace = "raw"
+        float4 inputs:scale = (0.5, 0.5, 2, 1)
+        float outputs:r
+        float outputs:g
+        float outputs:b
+    }
+    def Shader "Normal"
+    {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @normal.png@
+        token inputs:sourceColorSpace = "raw"
+        float4 inputs:scale = (2, 2, 2, 1)
+        float4 inputs:bias = (-1, -1, -1, 0)
+        float3 outputs:rgb
+    }
+}
+def Mesh "Quad"
+{
+    int[] faceVertexCounts = [3, 3]
+    int[] faceVertexIndices = [0, 1, 2, 0, 2, 3]
+    point3f[] points = [(-0.8, -0.7, 0.25), (0.4, -0.7, 0.25), (0.4, 0.7, 0.25), (-0.8, 0.7, 0.25)]
+    normal3f[] normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)] (interpolation = "vertex")
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (interpolation = "vertex")
+    rel material:binding = </Mat>
+}
+"#;
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("scene.usda");
+		std::fs::write(&path, usd).unwrap();
+		std::fs::write(dir.path().join("scalars.png"), png([192, 210, 75])).unwrap();
+		std::fs::write(dir.path().join("normal.png"), png([128, 200, 234])).unwrap();
+		let usd = load_usd(path)?.upload(&runtime)?;
+
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width: WIDTH as u32,
+				height: HEIGHT as u32,
+				target_slot_count: 1,
+				clear_color: Color::new(0.0, 0.0, 0.0, 0.0),
+				..Default::default()
+			},
+		)?;
+		let camera = Camera::new_orthographic(3.0, 2.0, 0.1, 10.0);
+		let render = |asset, mode| -> Result<_> {
+			renderer.collect()?;
+			renderer.begin_frame_glb_with_mode(asset, &camera, mode, None, None)?;
+			renderer.submit_frame()?.consume_readback()
+		};
+		for mode in [GlbDisplayMode::Textured, GlbDisplayMode::Rendered] {
+			let from_glb = render(&glb, mode)?;
+			let from_usd = render(&usd, mode)?;
+			let center = (HEIGHT / 2 * WIDTH + WIDTH / 2) * 4;
+			assert!(from_glb[center] > 30 && from_glb[center + 3] == 255);
+			let max_delta = from_glb
+				.iter()
+				.zip(&from_usd)
+				.map(|(a, b)| a.abs_diff(*b))
+				.max();
+			assert!(
+				max_delta <= Some(1),
+				"{mode:?} GLB/USD readback differs by {max_delta:?}"
+			);
+		}
+		renderer.close()
 	}
 );
 
@@ -724,7 +871,19 @@ fn glb_accepts_sketchfab_style_lighting_metadata_for_base_color() -> Result<()> 
 	document["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({"index":1});
 	document["samplers"][0]["minFilter"] = json!(9987);
 	let asset = decode_glb(&make_glb(&document, bin.clone()))?;
-	assert_eq!(asset.scene(), decode_glb(FIXTURE)?.scene());
+	oa::render::validate_scene(asset.scene())?;
+	let baseline = decode_glb(FIXTURE)?;
+	let Material::Surface(mat) = &asset.scene().materials[0].data else {
+		panic!("expected Surface material");
+	};
+	let Material::Surface(base_mat) = &baseline.scene().materials[0].data else {
+		panic!("expected Surface material");
+	};
+	assert_eq!(mat.base_color, base_mat.base_color);
+	assert_eq!(mat.base_color_texture, base_mat.base_color_texture);
+	// The added maps land on the second image (index 1 → handle 2).
+	assert_eq!(mat.orm_texture, Some(oa::render::TextureHandle(2)));
+	assert_eq!(mat.normal_texture, Some(oa::render::TextureHandle(2)));
 
 	document["materials"][0]["normalTexture"]["index"] = json!(1000);
 	assert_rejected(
@@ -1247,7 +1406,7 @@ test_vk!(
 	runtime,
 	"requires a hardware Vulkan graphics device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{GlbDisplayMode, ScenePostConfig, ToneMappingMode};
 
 		let srgb_decode = |byte: u8| -> f32 {
 			let value = f32::from(byte) / 255.0;
@@ -1288,6 +1447,37 @@ test_vk!(
 					*channel * (mapped_peak / peak) * (1.0 - gray_weight) + mapped_peak * gray_weight;
 			}
 			color
+		};
+		// Host mirror of the shader's ACES filmic approximation (Hill RRT/ODT
+		// fit on linear sRGB in/out).
+		let aces_filmic = |rgb: [f32; 3]| -> [f32; 3] {
+			const ACES_INPUT: [[f32; 3]; 3] = [
+				[0.59719, 0.35458, 0.04823],
+				[0.07600, 0.90834, 0.01566],
+				[0.02840, 0.13383, 0.83777],
+			];
+			const ACES_OUTPUT: [[f32; 3]; 3] = [
+				[1.60475, -0.53108, -0.07367],
+				[-0.10208, 1.10813, -0.00605],
+				[-0.00327, -0.07276, 1.07602],
+			];
+			let mul = |m: [[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] {
+				[
+					m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+					m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+					m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+				]
+			};
+			let fitted = mul(ACES_INPUT, rgb)
+				.map(|x| (x * (x + 0.0245786) - 0.000090537) / (x * (0.983729 * x + 0.432_951) + 0.238081));
+			mul(ACES_OUTPUT, fitted)
+		};
+		let tone_map = |mode: ToneMappingMode, linear: [f32; 3]| -> [f32; 3] {
+			match mode {
+				ToneMappingMode::Srgb => linear,
+				ToneMappingMode::Aces => aces_filmic(linear),
+				ToneMappingMode::KhronosNeutral => pbr_neutral(linear),
+			}
 		};
 
 		let fixture = decode_glb(FIXTURE)?;
@@ -1367,7 +1557,7 @@ test_vk!(
 		}
 
 		// Per-pixel oracle: each non-clipped covered pixel of the tone-mapped
-		// frame must equal encode(pbr_neutral(decode(plain))) within f16/UNORM
+		// frame must equal encode(tone_map(decode(plain))) within f16/UNORM
 		// quantization.
 		let mut checked = 0_usize;
 		for (linear_px, mapped_px) in plain
@@ -1384,7 +1574,8 @@ test_vk!(
 				srgb_decode(linear_px[1]),
 				srgb_decode(linear_px[2]),
 			];
-			let expected = pbr_neutral(linear).map(|c| srgb_encode(c.clamp(0.0, 1.0)));
+			let expected =
+				tone_map(tone_only.tone_mapping_mode, linear).map(|c| srgb_encode(c.clamp(0.0, 1.0)));
 			for channel in 0..3 {
 				assert!(
 					mapped_px[channel].abs_diff(expected[channel]) <= 5,
@@ -1751,36 +1942,48 @@ test_vk!(
 		let opaque = decode_glb(&make_glb(&document, bin.clone()))?.upload(&runtime)?;
 		document["materials"][0]["alphaMode"] = json!("MASK");
 		document["materials"][0]["alphaCutoff"] = json!(0.5);
-		let cutout = decode_glb(&make_glb(&document, bin))?.upload(&runtime)?;
+		let cutout = decode_glb(&make_glb(&document, bin.clone()))?.upload(&runtime)?;
+		document["nodes"][3]["translation"] = json!([-1.4, 0.0, -3.0]);
+		document["nodes"]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"mesh": 0, "translation": [1.6, 0.0, -12.0]}));
+		document["scenes"][1]["nodes"] = json!([3, 4]);
+		let cascaded_cutout = decode_glb(&make_glb(&document, bin.clone()))?.upload(&runtime)?;
+		document["materials"][0]["alphaMode"] = json!("OPAQUE");
+		let cascaded_opaque = decode_glb(&make_glb(&document, bin))?.upload(&runtime)?;
 
 		let renderer = Renderer::new(
 			&runtime,
 			RendererConfig {
 				width: 192,
 				height: 128,
-				max_vertex_count: 8,
-				max_index_count: 12,
+				max_vertex_count: 16,
+				max_index_count: 24,
 				max_materials_per_scene: 2,
 				target_slot_count: 1,
 				..Default::default()
 			},
 		)?;
 		let camera = Camera::new_orthographic(3.0, 2.0, 0.1, 10.0);
-		let render = |asset: &oa::render::GlbScene, anti_aliasing| -> Result<Vec<u8>> {
-			renderer.collect()?;
-			renderer.begin_frame_glb_with_mode(
-				asset,
-				&camera,
-				GlbDisplayMode::Rendered,
-				None,
-				Some(&ScenePostConfig {
-					enabled: false,
-					msaa_samples: if anti_aliasing { 4 } else { 1 },
-					..Default::default()
-				}),
-			)?;
-			renderer.submit_frame()?.consume_readback()
-		};
+		let render =
+			|asset: &oa::render::GlbScene, camera: &Camera, anti_aliasing| -> Result<Vec<u8>> {
+				renderer.collect()?;
+				renderer.begin_frame_glb_with_mode(
+					asset,
+					camera,
+					GlbDisplayMode::Rendered,
+					None,
+					Some(&ScenePostConfig {
+						enabled: false,
+						exposure_auto: false,
+						exposure: 11.0,
+						msaa_samples: if anti_aliasing { 4 } else { 1 },
+						..Default::default()
+					}),
+				)?;
+				renderer.submit_frame()?.consume_readback()
+			};
 
 		// The directional key points along (-0.65, 0.8, 1). The caster is
 		// at z = 0.25, so the right edge of its shadow moves from x = 0.4
@@ -1788,8 +1991,8 @@ test_vk!(
 		let shadow_pixel = (64 * 192 + 127) * 4;
 		let lit_pixel = (64 * 192 + 144) * 4;
 		for anti_aliasing in [false, true] {
-			let shadow = render(&opaque, anti_aliasing)?;
-			let open = render(&cutout, anti_aliasing)?;
+			let shadow = render(&opaque, &camera, anti_aliasing)?;
+			let open = render(&cutout, &camera, anti_aliasing)?;
 			assert_eq!(shadow[shadow_pixel + 3], 255);
 			assert_eq!(open[shadow_pixel + 3], 255);
 			assert!(
@@ -1802,6 +2005,39 @@ test_vk!(
 				&shadow[lit_pixel..lit_pixel + 4],
 				&open[lit_pixel..lit_pixel + 4]
 			);
+		}
+		let perspective = Camera::new_perspective(
+			Vec3::default(),
+			Vec3 {
+				x: 0.0,
+				y: 0.0,
+				z: -1.0,
+			},
+			55.0,
+			1.5,
+			0.1,
+			40.0,
+		);
+		let shadow = render(&cascaded_opaque, &perspective, false)?;
+		let open = render(&cascaded_cutout, &perspective, false)?;
+		let projection = perspective.get_projection_matrix();
+		for (origin_x, depth) in [(-1.4_f32, 3.0_f32), (1.6, 12.0)] {
+			// The two receivers fall in opposite corners of the shadow atlas.
+			let pixel = |x: f32| {
+				let ndc_x = (origin_x + x) * projection.m[0][0] / depth;
+				(64 * 192 + ((ndc_x * 0.5 + 0.5) * 192.0) as usize) * 4
+			};
+			let blocked = pixel(0.49);
+			let lit = pixel(0.75);
+			assert_eq!(shadow[blocked + 3], 255);
+			assert_eq!(open[blocked + 3], 255);
+			assert!(
+				shadow[blocked] + 20 < open[blocked],
+				"receiver depth {depth}: shadow {} vs open {}",
+				shadow[blocked],
+				open[blocked]
+			);
+			assert_eq!(&shadow[lit..lit + 4], &open[lit..lit + 4]);
 		}
 		renderer.close()?;
 		Ok(())
@@ -2700,6 +2936,8 @@ test_vk!(
 			[0.0, 0.0, -1.0],
 		);
 		let scene = Scene {
+			stage_root: None,
+			default_camera: None,
 			meshes: vec![
 				SceneMesh {
 					id: SceneMeshId(1),
@@ -2741,7 +2979,7 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(1),
 					material: Some(MaterialId(1)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 				SceneNode {
@@ -2750,10 +2988,12 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(2),
 					material: Some(MaterialId(2)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 			],
+			cameras: Vec::new(),
+			lights: Vec::new(),
 		};
 		let renderer = Renderer::new(
 			&runtime,
@@ -2837,6 +3077,8 @@ test_vk!(
 			[0.0, 0.0, 1.0],
 		);
 		let scene = Scene {
+			stage_root: None,
+			default_camera: None,
 			meshes: vec![
 				SceneMesh {
 					id: SceneMeshId(1),
@@ -2878,7 +3120,7 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(1),
 					material: Some(MaterialId(1)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 				SceneNode {
@@ -2887,10 +3129,12 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(2),
 					material: Some(MaterialId(2)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 			],
+			cameras: Vec::new(),
+			lights: Vec::new(),
 		};
 		let renderer = Renderer::new(
 			&runtime,
@@ -3049,6 +3293,8 @@ test_vk!(
 		// Green strip sits right on the focal plane (z = 0, distance 4m).
 		// Red strip sits far behind the focal plane (z = -12, distance 16m).
 		let scene = Scene {
+			stage_root: None,
+			default_camera: None,
 			meshes: vec![
 				SceneMesh {
 					id: SceneMeshId(1),
@@ -3090,7 +3336,7 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(1),
 					material: Some(MaterialId(1)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 				SceneNode {
@@ -3099,10 +3345,12 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(2),
 					material: Some(MaterialId(2)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 			],
+			cameras: Vec::new(),
+			lights: Vec::new(),
 		};
 		let renderer = Renderer::new(
 			&runtime,
@@ -3269,6 +3517,8 @@ test_vk!(
 		// Without translucent DoF depth, its pixels would inherit background depth = 1.0
 		// and smear heavily under shallow depth of field.
 		let scene = Scene {
+			stage_root: None,
+			default_camera: None,
 			meshes: vec![
 				SceneMesh {
 					id: SceneMeshId(1),
@@ -3312,7 +3562,7 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(1),
 					material: Some(MaterialId(1)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 				SceneNode {
@@ -3321,10 +3571,12 @@ test_vk!(
 					parent: SceneNodeId(0),
 					mesh: SceneMeshId(2),
 					material: Some(MaterialId(2)),
-					local_transform: oa::Transform::default(),
+					local_transform: oa::Transform::new(),
 					visible: true,
 				},
 			],
+			cameras: Vec::new(),
+			lights: Vec::new(),
 		};
 		let renderer = Renderer::new(
 			&runtime,
@@ -3406,8 +3658,7 @@ test_vk!(
 	}
 );
 
-#[test]
-fn glb_decodes_skin_and_animation_and_deforms_skinned_vertices() -> Result<()> {
+fn skinned_glb_bytes() -> Vec<u8> {
 	let mut bin = Vec::<u8>::new();
 	let push_bytes = |bin: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
 		while !bin.len().is_multiple_of(4) {
@@ -3504,7 +3755,12 @@ fn glb_decodes_skin_and_animation_and_deforms_skinned_vertices() -> Result<()> {
 		]
 	});
 
-	let bytes = make_glb(&doc, bin);
+	make_glb(&doc, bin)
+}
+
+#[test]
+fn glb_decodes_skin_and_animation_and_deforms_skinned_vertices() -> Result<()> {
+	let bytes = skinned_glb_bytes();
 	let mut asset = decode_glb(&bytes)?;
 	let anim = asset.animation();
 	assert_eq!(anim.skeletons.len(), 1);
@@ -3514,7 +3770,7 @@ fn glb_decodes_skin_and_animation_and_deforms_skinned_vertices() -> Result<()> {
 	assert_eq!(anim.skins.len(), 1);
 
 	// At t = 0.5s, TipJoint moves to (0, 2, 0), so vertex 2 moves from (0, 1, 0) -> (0, 2, 0).
-	let changed = asset.evaluate_animation(0, 0.5, oa::anim::AnimWrapMode::Clamp);
+	let changed = asset.evaluate_animation(0, 0.5, oa::core::AnimWrapMode::Clamp);
 	assert!(changed);
 	let verts = &asset.scene().meshes[0].data.vertices;
 	assert!((verts[0].position.y - 0.0).abs() < 1e-4);
@@ -3529,3 +3785,790 @@ fn glb_decodes_skin_and_animation_and_deforms_skinned_vertices() -> Result<()> {
 	assert!((asset.scene().meshes[0].data.vertices[2].position.y - 1.0).abs() < 1e-4);
 	Ok(())
 }
+
+test_vk!(
+	glb_headless_gpu_skinning_deforms_without_cpu_vertex_updates,
+	runtime,
+	"requires a hardware Vulkan graphics device",
+	{
+		let width = 64u32;
+		let height = 64u32;
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width,
+				height,
+				target_slot_count: 2,
+				max_vertex_count: 32,
+				max_index_count: 32,
+				max_materials_per_scene: 2,
+				clear_color: Color::new(0.0, 0.0, 0.0, 1.0),
+				..Default::default()
+			},
+		)?;
+		let mut asset = decode_glb(&skinned_glb_bytes())?.upload(&runtime)?;
+		let mut camera = Camera::new_orthographic(4.0, 4.0, 0.1, 10.0);
+		camera.set_position(Vec3 {
+			x: 0.5,
+			y: 1.0,
+			z: 4.0,
+		});
+		camera.look_at(Vec3 {
+			x: 0.5,
+			y: 1.0,
+			z: 0.0,
+		});
+
+		// Probe point (0.15, 1.5, 0) lies ABOVE the rest triangle (tip y=1.0),
+		// and INSIDE the t=0.5s GPU-skinned triangle (tip y=2.0).
+		let probe_x = ((0.15 - (0.5 - 2.0)) / 4.0 * width as f32).round() as usize;
+		let probe_y = ((1.0 - (1.5 - (1.0 - 2.0)) / 4.0) * height as f32).round() as usize;
+		let pixel_at = |rgba: &[u8]| -> [u8; 4] {
+			let idx = (probe_y * width as usize + probe_x) * 4;
+			[rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+		};
+
+		// 1. Rest pose: probe pixel must be black background.
+		renderer.begin_frame_glb(&asset, &camera, None)?;
+		let rest_rgba = renderer.submit_frame()?.consume_readback()?;
+		let rest_px = pixel_at(&rest_rgba);
+		assert!(
+			rest_px[0] < 10 && rest_px[1] < 10 && rest_px[2] < 10,
+			"expected background at probe ({probe_x}, {probe_y}) in rest pose, got {rest_px:?}"
+		);
+
+		// 2. Live scene playback: updates GPU bone palette ONLY (CPU vertex 2 stays at y=1.0).
+		assert!(asset.evaluate_scene_animation(0, 0.5, oa::core::AnimWrapMode::Clamp));
+		assert!(
+			(asset.scene().meshes[0].data.vertices[2].position.y - 1.0).abs() < 1e-4,
+			"live scene playback must leave CPU vertices untouched in bind pose"
+		);
+
+		// 3. GPU skinning must stretch the triangle over the probe pixel.
+		renderer.begin_frame_glb(&asset, &camera, None)?;
+		let posed_rgba = renderer.submit_frame()?.consume_readback()?;
+		let posed_px = pixel_at(&posed_rgba);
+		assert!(
+			posed_px[0] > 20 || posed_px[1] > 20 || posed_px[2] > 20,
+			"expected GPU-skinned geometry at probe ({probe_x}, {probe_y}), got {posed_px:?}"
+		);
+
+		// 4. Subsequent frame with identical pose reuses cached GPU-skinned buffer identically.
+		renderer.begin_frame_glb(&asset, &camera, None)?;
+		let cached_rgba = renderer.submit_frame()?.consume_readback()?;
+		assert_eq!(posed_rgba, cached_rgba);
+
+		renderer.close()?;
+		Ok(())
+	}
+);
+
+#[test]
+fn glb_asset_import_appends_models_under_namespaces() -> Result<()> {
+	let mut asset = decode_glb(FIXTURE)?;
+	let (nodes, meshes, materials) = (
+		asset.scene().nodes.len(),
+		asset.scene().meshes.len(),
+		asset.scene().materials.len(),
+	);
+	let (skels, clips) = (
+		asset.animation().skeletons.len(),
+		asset.animation().clips.len(),
+	);
+
+	let base_max_id = asset
+		.scene()
+		.nodes
+		.iter()
+		.map(|n| n.id.0)
+		.max()
+		.unwrap_or(0);
+	// A second copy of the same file lands under its own namespace.
+	asset.import(decode_glb(FIXTURE)?, "two")?;
+	// A skinned, animated model remaps its skeleton, skin, and clip references.
+	asset.import(decode_glb(&skinned_glb_bytes())?, "rig")?;
+
+	let scene = asset.scene();
+	validate_scene(scene)?;
+	let rig_nodes = scene.nodes.len() - nodes * 2;
+	assert!(
+		rig_nodes >= 3,
+		"the skinned model contributes its nodes: {rig_nodes}"
+	);
+	assert_eq!(scene.meshes.len(), meshes * 2 + 1);
+	assert_eq!(scene.materials.len(), materials * 2);
+
+	// Imported identities are fresh and unique (ids are not positional).
+	let mut ids = std::collections::HashSet::new();
+	for node in &scene.nodes {
+		assert!(node.id.0 != 0 && ids.insert(node.id.0));
+	}
+	for (i, node) in scene.nodes[nodes..].iter().enumerate() {
+		assert!(node.id.0 > base_max_id, "imported node {i} id collides");
+	}
+	for node in &scene.nodes[nodes..] {
+		assert!(node.parent.0 == 0 || ids.contains(&node.parent.0));
+	}
+	let mut mesh_ids = std::collections::HashSet::new();
+	for mesh in &scene.meshes {
+		assert!(mesh.id.0 != 0 && mesh_ids.insert(mesh.id.0));
+	}
+	for node in &scene.nodes[nodes..nodes * 2] {
+		assert!(node.name.starts_with("two:"), "{}", node.name);
+	}
+	for node in &scene.nodes[nodes * 2..] {
+		assert!(node.name.starts_with("rig:"), "{}", node.name);
+	}
+
+	let anim = asset.animation();
+	assert_eq!(anim.skeletons.len(), skels + 1);
+	assert_eq!(anim.skins.len(), 1);
+	let skel = &anim.skeletons[skels];
+	if let Some(root) = skel.root_node {
+		assert!(root >= nodes * 2, "{root}");
+	}
+	for joint in &skel.joint_nodes {
+		assert!(joint.is_some_and(|j| j >= nodes * 2), "{joint:?}");
+	}
+	let skin = &anim.skins[0];
+	assert_eq!(skin.mesh_index, meshes * 2);
+	assert!(skin.node_index >= nodes * 2, "{}", skin.node_index);
+	assert_eq!(skin.binding.skeleton_index, skels);
+	assert_eq!(anim.clips.len(), clips + 1);
+	for clip in &anim.clips[clips..] {
+		match &clip.data {
+			oa::core::AnimationClipData::DenseSkeletal(d) => {
+				assert_eq!(d.skeleton_index, skels)
+			}
+			oa::core::AnimationClipData::NodeTracks(tracks) => {
+				for track in tracks {
+					assert!(track.target_index >= nodes * 2, "{}", track.target_index);
+				}
+			}
+		}
+	}
+	if let Some(clip) = skel.active_clip {
+		assert!(clip >= clips, "{clip}");
+	}
+	assert!(
+		anim.joint_node_map.values().any(|(s, _)| *s == skels),
+		"imported joints are not in the joint map"
+	);
+	assert_eq!(anim.rest_node_transforms.len(), scene.nodes.len());
+	Ok(())
+}
+
+test_vk!(
+	glb_scene_copy_paste_duplicates_subtrees_with_fresh_ids,
+	runtime,
+	"requires a hardware Vulkan graphics device",
+	{
+		let mut scene = decode_glb(FIXTURE)?.upload(&runtime)?;
+		let nodes = scene.scene().nodes.clone();
+		let index_of = |id: u64| nodes.iter().position(|n| n.id.0 == id).unwrap();
+		// The fixture hierarchy: id 3 is the root with children 1 and 2;
+		// 1 owns 5 and 6; 2 owns 7 and 8.
+		let id1 = index_of(1);
+		let id5 = index_of(5);
+
+		// Selecting a node together with its ancestor copies the subtree once.
+		let forest = scene.copy_nodes(&[id1, id5]);
+		assert_eq!(forest.len(), 3, "subtree of id 1: nodes 1, 5, 6");
+		assert_eq!(
+			forest[0].id.0, 1,
+			"the top-level selection leads the forest"
+		);
+
+		let base_max = nodes.iter().map(|n| n.id.0).max().unwrap();
+		let base_names: std::collections::HashSet<String> =
+			nodes.iter().map(|n| n.name.clone()).collect();
+		let roots = scene.paste_nodes(&forest);
+		assert_eq!(roots.len(), 1);
+		let merged = &scene.scene().nodes;
+		assert_eq!(merged.len(), nodes.len() + 3);
+		let copy = &merged[roots[0]];
+		let (copy_id, copy_name) = (copy.id.0, copy.name.clone());
+		assert!(copy_id > base_max);
+		assert_eq!(
+			copy.parent.0, 3,
+			"the copy re-attaches under the original parent"
+		);
+		assert!(
+			!base_names.contains(&copy_name),
+			"copy got a fresh trailing-number name: {}",
+			copy_name
+		);
+		// The subtree's intra-forest links rebind to fresh ids; meshes stay shared.
+		let child_ids: std::collections::HashSet<u64> = merged
+			.iter()
+			.filter(|n| n.parent.0 == copy_id)
+			.map(|n| n.id.0)
+			.collect();
+		assert_eq!(child_ids.len(), 2);
+		let copy_meshes: std::collections::HashSet<u64> =
+			merged[nodes.len()..].iter().map(|n| n.mesh.0).collect();
+		let src_meshes: std::collections::HashSet<u64> = forest.iter().map(|n| n.mesh.0).collect();
+		assert_eq!(
+			copy_meshes, src_meshes,
+			"duplicates instance the same meshes"
+		);
+		validate_scene(scene.scene())?;
+
+		// A second paste still produces fresh ids and names.
+		let roots2 = scene.paste_nodes(&forest);
+		assert_eq!(roots2.len(), 1);
+		assert!(
+			scene.scene().nodes[roots2[0]].id.0 > copy_id,
+			"second paste continues past the first copy"
+		);
+		assert_ne!(
+			scene.scene().nodes[roots2[0]].name,
+			copy_name,
+			"second paste gets the next free name"
+		);
+		validate_scene(scene.scene())?;
+
+		// Pasting after the recorded parent is gone falls back to scene roots.
+		let orphan_forest = {
+			let mut f = forest.clone();
+			for node in &mut f {
+				if node.parent.0 == 3 {
+					node.parent = SceneNodeId(999);
+				}
+			}
+			f
+		};
+		let roots3 = scene.paste_nodes(&orphan_forest);
+		assert_eq!(scene.scene().nodes[roots3[0]].parent.0, 0);
+		Ok(())
+	}
+);
+
+/// Saving a scene to USDA and decoding it back must restore the hierarchy:
+/// node names (including `ns:` namespaces via `oa:nodeName`), parent links,
+/// world placement, and mesh/material/rig structure survive a save → open.
+#[test]
+fn usda_export_reimport_round_trips_scene_hierarchy_and_rig() -> Result<()> {
+	use oa::render::{decode_usda, export_usda_string};
+
+	let asset = decode_glb(FIXTURE)?;
+	let usda = export_usda_string(asset.scene(), asset.animation(), None)?;
+	let back = decode_usda(usda.as_bytes())?;
+	let (a, b) = (asset.scene(), back.scene());
+	assert_eq!(b.nodes.len(), a.nodes.len(), "node count survives the save");
+	assert_eq!(
+		b.meshes.len(),
+		a.meshes.len(),
+		"mesh count survives the save"
+	);
+	assert!(
+		b.materials.len() <= a.materials.len() && !b.materials.is_empty(),
+		"materials survive the save"
+	);
+
+	// Node ids are reassigned on import, so match by name and compare
+	// parent-by-name plus world-space translation.
+	fn world_of(scene: &oa::render::Scene, node: &oa::render::SceneNode) -> oa::vlm::Mat4 {
+		let mut world = node.local_transform.get_matrix();
+		let mut parent = node.parent.0;
+		while parent != 0 {
+			let p = scene
+				.nodes
+				.iter()
+				.find(|n| n.id.0 == parent)
+				.expect("parent");
+			world = p.local_transform.get_matrix() * world;
+			parent = p.parent.0;
+		}
+		world
+	}
+	fn parent_name(scene: &oa::render::Scene, node: &oa::render::SceneNode) -> String {
+		if node.parent.0 == 0 {
+			String::new()
+		} else {
+			scene
+				.nodes
+				.iter()
+				.find(|n| n.id == node.parent)
+				.map(|p| p.name.clone())
+				.unwrap_or_default()
+		}
+	}
+	// Pair positionally: export walks nodes in scene order and import reads
+	// prims in file order, so the DFS sequence should be identical.
+	for (i, node) in a.nodes.iter().enumerate() {
+		let twin = &b.nodes[i];
+		assert_eq!(twin.name, node.name, "node #{i} renamed on reimport");
+		assert_eq!(
+			parent_name(b, twin),
+			parent_name(a, node),
+			"parent of '{}' changed on reimport",
+			node.name
+		);
+		for probe in [
+			Vec3::default(),
+			Vec3 {
+				x: 1.0,
+				y: 2.0,
+				z: 3.0,
+			},
+		] {
+			let (wa, wb) = (
+				world_of(a, node).transform_point(probe),
+				world_of(b, twin).transform_point(probe),
+			);
+			assert!(
+				(wa.x - wb.x).abs() < 1e-4 && (wa.y - wb.y).abs() < 1e-4 && (wa.z - wb.z).abs() < 1e-4,
+				"world transform of '{}' drifted: {wa:?} vs {wb:?}",
+				node.name
+			);
+		}
+	}
+
+	// A rigged asset keeps its skeleton, skin binding, and animation clip.
+	// (USD authors joints inside a Skeleton prim, so reimport gains a
+	// container node — compare rig structure, not raw node count.)
+	let rig = decode_glb(&skinned_glb_bytes())?;
+	let usda = export_usda_string(rig.scene(), rig.animation(), None)?;
+	let back = decode_usda(usda.as_bytes())?;
+	let (sa, sb) = (
+		&rig.animation().skeletons[0],
+		&back.animation().skeletons[0],
+	);
+	assert_eq!(back.animation().skeletons.len(), 1);
+	assert_eq!(back.animation().skins.len(), 1);
+	assert_eq!(
+		sb.skeleton.joint_count(),
+		sa.skeleton.joint_count(),
+		"joint count survives the save"
+	);
+	assert_eq!(
+		back.animation().clips.len(),
+		rig.animation().clips.len(),
+		"clip count survives the save"
+	);
+	Ok(())
+}
+
+/// glTF `cameras` and `KHR_lights_punctual` populate the same authored
+/// `Scene::cameras`/`Scene::lights` surface the USD evaluator feeds.
+#[test]
+fn gltf_cameras_and_punctual_lights_populate_scene_records() -> Result<()> {
+	let (mut document, bin) = fixture_document();
+	document["cameras"] = json!([
+		{
+			"type": "perspective",
+			"name": "ShotCam",
+			"perspective": {
+				"yfov": 0.8,
+				"aspectRatio": 1.7778,
+				"znear": 0.5,
+				"zfar": 200.0
+			}
+		},
+		{
+			"type": "orthographic",
+			"name": "TopCam",
+			"orthographic": { "xmag": 2.0, "ymag": 1.5, "znear": 0.1, "zfar": 50.0 }
+		}
+	]);
+	document["extensions"] = json!({
+		"KHR_lights_punctual": {
+			"lights": [
+				{ "type": "directional", "name": "KeyLight", "color": [1.0, 0.9, 0.8], "intensity": 2800.0 },
+				{ "type": "point", "name": "Bulb", "intensity": 500.0, "range": 8.0 },
+				{ "type": "spot", "name": "Spot", "intensity": 900.0, "spot": { "innerConeAngle": 0.2, "outerConeAngle": 0.6 } }
+			]
+		}
+	});
+	document["nodes"][0]["camera"] = json!(0);
+	document["nodes"][0]["extensions"] = json!({ "KHR_lights_punctual": { "light": 0 } });
+	document["nodes"][1]["camera"] = json!(1);
+	document["nodes"][1]["extensions"] = json!({ "KHR_lights_punctual": { "light": 1 } });
+	document["nodes"][2]["extensions"] = json!({ "KHR_lights_punctual": { "light": 2 } });
+	let asset = decode_glb(&make_glb(&document, bin))?;
+	let scene = asset.scene();
+
+	assert_eq!(scene.cameras.len(), 2);
+	let cam = &scene.cameras[0];
+	assert_eq!(cam.name, "ShotCam");
+	assert_eq!(cam.projection, oa::render::SceneProjection::Perspective);
+	// yfov 0.8 rad → focal = 24 / (2·tan(0.4)) ≈ 28.38 mm on a 24 mm gate.
+	assert!((cam.focal_length_mm - 28.3816).abs() < 0.01);
+	assert!((cam.sensor_width_mm - 42.667).abs() < 0.01);
+	assert_eq!(cam.sensor_height_mm, 24.0);
+	assert_eq!(cam.clip_near, 0.5);
+	assert_eq!(cam.clip_far, 200.0);
+	let ortho = &scene.cameras[1];
+	assert_eq!(ortho.projection, oa::render::SceneProjection::Orthographic);
+	assert_eq!(ortho.sensor_width_mm, 4.0);
+	assert_eq!(ortho.sensor_height_mm, 3.0);
+	assert_eq!(ortho.clip_far, 50.0);
+
+	assert_eq!(scene.lights.len(), 3);
+	match &scene.lights[0] {
+		oa::render::SceneLight::Distant {
+			name,
+			color,
+			intensity,
+			node,
+		} => {
+			assert_eq!(name, "KeyLight");
+			assert_eq!(color, &[1.0, 0.9, 0.8]);
+			// glTF intensity is absolute lux — the record carries it raw.
+			assert_eq!(intensity, &2800.0);
+			assert!(scene.nodes.iter().any(|n| n.id == *node));
+		}
+		other => panic!("expected Distant, got {other:?}"),
+	}
+	match &scene.lights[1] {
+		oa::render::SceneLight::Point {
+			name,
+			intensity,
+			radius,
+			..
+		} => {
+			assert_eq!(name, "Bulb");
+			// glTF punctual intensity is candela — passed through raw.
+			assert_eq!(intensity, &500.0);
+			// glTF `range` is the influence falloff window.
+			assert_eq!(radius, &8.0);
+		}
+		other => panic!("expected Point, got {other:?}"),
+	}
+	match &scene.lights[2] {
+		oa::render::SceneLight::Spot {
+			name,
+			intensity,
+			cone_inner_rad,
+			cone_outer_rad,
+			..
+		} => {
+			assert_eq!(name, "Spot");
+			assert_eq!(intensity, &900.0);
+			assert_eq!(cone_inner_rad, &0.2);
+			assert_eq!(cone_outer_rad, &0.6);
+		}
+		other => panic!("expected Spot, got {other:?}"),
+	}
+	Ok(())
+}
+
+/// A camera/light-only glTF scene (no geometry) loads — same gate as USD.
+#[test]
+fn gltf_camera_only_scene_loads_without_geometry() -> Result<()> {
+	let document = json!({
+		"asset": { "version": "2.0" },
+		"scenes": [{ "nodes": [0] }],
+		"nodes": [{ "name": "Cam", "camera": 0 }],
+		"cameras": [{
+			"type": "perspective",
+			"perspective": { "yfov": 1.0, "znear": 0.1 }
+		}],
+		"meshes": [],
+		"materials": [],
+		"buffers": [],
+		"bufferViews": [],
+		"accessors": [],
+		"images": [],
+		"textures": [],
+		"samplers": [],
+		"skins": [],
+		"animations": []
+	});
+	let asset = decode_gltf(&serde_json::to_vec(&document).unwrap())?;
+	assert_eq!(asset.scene().cameras.len(), 1);
+	assert!(asset.scene().meshes.is_empty());
+	Ok(())
+}
+
+test_vk!(
+	gpu_pick_buffer_identifies_nodes_at_pixel_and_rect,
+	runtime,
+	"requires a Vulkan raster device",
+	{
+		let (document, bin) = fixture_document();
+		let asset = decode_glb(&make_glb(&document, bin))?.upload(&runtime)?;
+		let (mesh, _) = compile_scene_packets(asset.scene())?;
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width: WIDTH as u32,
+				height: HEIGHT as u32,
+				target_slot_count: 1,
+				max_vertex_count: mesh.vertices.len() as u32,
+				max_index_count: mesh.indices.len() as u32,
+				max_materials_per_scene: 4,
+				clear_color: Color::new(0.0, 0.0, 0.0, 0.0),
+				..Default::default()
+			},
+		)?;
+		renderer.set_pick_buffer_enabled(true);
+		let camera = Camera::new_orthographic(6.0, 4.0, 0.1, 10.0);
+		renderer.begin_frame_glb(&asset, &camera, None)?;
+		let frame = renderer.submit_frame()?;
+
+		// Fixture places node 0 on the left half and node 1 on the right half.
+		let left = frame.pick_node_at(0.25, 0.5)?;
+		let right = frame.pick_node_at(0.75, 0.5)?;
+		let corner = frame.pick_node_at(0.02, 0.02)?;
+		assert!(left.is_some(), "expected left quad node hit");
+		assert!(right.is_some(), "expected right quad node hit");
+		assert_ne!(
+			left, right,
+			"left and right quads must carry distinct node IDs"
+		);
+		assert_eq!(corner, None, "background corner must read 0 -> None");
+
+		let boxed = frame.pick_nodes_in_rect(0.1, 0.2, 0.9, 0.8)?;
+		assert!(
+			boxed.contains(&left.unwrap()) && boxed.contains(&right.unwrap()),
+			"full-viewport marquee must collect both visible nodes, got {boxed:?}"
+		);
+		let _ = frame.consume_readback()?;
+		renderer.close()?;
+		Ok(())
+	}
+);
+
+fn build_test_ktx2(width: u32, height: u32, vk_format_raw: u32, mips: &[&[u8]]) -> Vec<u8> {
+	let mut out = Vec::new();
+	out.extend_from_slice(&oa::render::KTX2_MAGIC);
+	out.extend_from_slice(&vk_format_raw.to_le_bytes());
+	out.extend_from_slice(&1u32.to_le_bytes());
+	out.extend_from_slice(&width.to_le_bytes());
+	out.extend_from_slice(&height.to_le_bytes());
+	out.extend_from_slice(&0u32.to_le_bytes());
+	out.extend_from_slice(&0u32.to_le_bytes());
+	out.extend_from_slice(&1u32.to_le_bytes());
+	out.extend_from_slice(&(mips.len() as u32).to_le_bytes());
+	out.extend_from_slice(&0u32.to_le_bytes());
+	out.extend_from_slice(&[0u8; 32]);
+	let index_start = out.len();
+	out.resize(index_start + mips.len() * 24, 0);
+	for (level, data) in mips.iter().enumerate() {
+		while !out.len().is_multiple_of(16) {
+			out.push(0);
+		}
+		let off = out.len() as u64;
+		let len = data.len() as u64;
+		let entry = index_start + level * 24;
+		out[entry..entry + 8].copy_from_slice(&off.to_le_bytes());
+		out[entry + 8..entry + 16].copy_from_slice(&len.to_le_bytes());
+		out[entry + 16..entry + 24].copy_from_slice(&len.to_le_bytes());
+		out.extend_from_slice(data);
+	}
+	out
+}
+
+test_vk!(
+	ktx2_bc7_and_bc5_compressed_textures_upload_and_render,
+	runtime,
+	"requires a Vulkan raster device with BC texture compression",
+	{
+		// Valid BC7 mode-6 solid bright warm-orange block (16 bytes):
+		// mode 6 = bit 6 set (0x40), endpoints near max, all indices 0.
+		let bc7_block: [u8; 16] = [
+			0x40, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0x3F, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00,
+		];
+		let m0 = bc7_block.repeat(4); // 8x8 -> 2x2 blocks = 64B
+		let m1 = bc7_block.to_vec(); // 4x4 -> 1 block = 16B
+		let m2 = bc7_block.to_vec(); // 2x2 -> 1 block = 16B
+		let m3 = bc7_block.to_vec(); // 1x1 -> 1 block = 16B
+		let bc7_ktx2 = build_test_ktx2(8, 8, 146, &[&m0, &m1, &m2, &m3]); // BC7_SRGB_BLOCK
+		let tex_bc7 = oa::render::texture_from_ktx2_on(&runtime, &bc7_ktx2)?;
+		assert_eq!((tex_bc7.width(), tex_bc7.height()), (8, 8));
+		assert!(
+			tex_bc7.read_rgba8().is_err(),
+			"compressed BC7 texture must reject RGBA8 host readback"
+		);
+
+		// BC5 UNORM 4x4 normal block (16 bytes).
+		let bc5_block = [0x80u8; 16];
+		let bc5_ktx2 = build_test_ktx2(4, 4, 141, &[&bc5_block]); // BC5_UNORM_BLOCK
+		let tex_bc5 = oa::render::texture_from_ktx2_on(&runtime, &bc5_ktx2)?;
+		assert_eq!((tex_bc5.width(), tex_bc5.height()), (4, 4));
+
+		// Sample the uploaded BC7 texture on a real GPU Unlit quad.
+		let quad = oa::render::create_quad(2.0, 2.0)?;
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width: 64,
+				height: 64,
+				target_slot_count: 1,
+				max_vertex_count: 16,
+				max_index_count: 32,
+				max_materials_per_scene: 2,
+				clear_color: Color::new(0.0, 0.0, 0.0, 1.0),
+				..Default::default()
+			},
+		)?;
+		let camera = Camera::new_orthographic(2.0, 2.0, 0.1, 10.0);
+		let tex_handle = oa::render::TextureHandle(1);
+		renderer.register_texture(tex_handle, &tex_bc7)?;
+		let mat = oa::render::UnlitMaterial {
+			base_color_texture: Some(tex_handle),
+			..Default::default()
+		};
+		renderer.begin_frame_unlit(&quad, &camera, &mat)?;
+		let pixels = renderer.submit_frame()?.consume_readback()?;
+		let non_black = pixels
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
+			.count();
+		assert!(
+			non_black > 500,
+			"expected sampled BC7 quad pixels, got {non_black}"
+		);
+		renderer.close()?;
+		Ok(())
+	}
+);
+
+test_vk!(
+	mip_streamer_promotes_placeholder_to_full_resolution_under_budget,
+	runtime,
+	"requires a Vulkan raster device",
+	{
+		let width = 256u32;
+		let height = 256u32;
+		let mut rgba = vec![0u8; (width * height * 4) as usize];
+		for y in 0..height {
+			for x in 0..width {
+				let off = ((y * width + x) * 4) as usize;
+				rgba[off] = x as u8;
+				rgba[off + 1] = y as u8;
+				rgba[off + 2] = 200;
+				rgba[off + 3] = 255;
+			}
+		}
+		// Tight 32 KiB/frame budget forces multi-tick progressive streaming:
+		// placeholder = 32x32 (mip 3), then mip 2 (64x64 = 16 KiB), mip 1 (128x128 = 64 KiB), mip 0 (256x256 = 256 KiB).
+		let mut streamer = oa::render::MipStreamer::new(&runtime, 32 * 1024);
+		let streamed = streamer.enqueue_rgba8(&rgba, width, height, false, 32)?;
+		assert_eq!(streamed.resident_extent(), [32, 32]);
+		assert_eq!(streamed.full_extent(), [256, 256]);
+		assert!(!streamed.is_fully_resident());
+		assert!(streamer.pending_bytes() > 0);
+
+		let mut extents = vec![streamed.resident_extent()];
+		let mut ticks = 0usize;
+		while !streamer.is_idle() && ticks < 16 {
+			let _ = streamer.wait_next()?;
+			extents.push(streamed.resident_extent());
+			ticks += 1;
+		}
+		assert!(streamer.is_idle(), "streamer should drain within 16 ticks");
+		assert!(
+			streamed.is_fully_resident(),
+			"expected mip 0 resident, extents={extents:?}"
+		);
+		assert_eq!(streamed.resident_extent(), [256, 256]);
+		assert!(
+			ticks >= 3,
+			"tight budget must stream across multiple frames, got {ticks}"
+		);
+
+		// Verify the promoted full-res Texture renders cleanly through Renderer.
+		let tex = streamed.texture()?;
+		let quad = oa::render::create_quad(2.0, 2.0)?;
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width: 64,
+				height: 64,
+				target_slot_count: 1,
+				max_vertex_count: 16,
+				max_index_count: 32,
+				max_materials_per_scene: 2,
+				clear_color: Color::new(0.0, 0.0, 0.0, 1.0),
+				..Default::default()
+			},
+		)?;
+		let camera = Camera::new_orthographic(2.0, 2.0, 0.1, 10.0);
+		let tex_handle = oa::render::TextureHandle(1);
+		renderer.register_texture(tex_handle, &tex)?;
+		let mat = oa::render::UnlitMaterial {
+			base_color_texture: Some(tex_handle),
+			..Default::default()
+		};
+		renderer.begin_frame_unlit(&quad, &camera, &mat)?;
+		let pixels = renderer.submit_frame()?.consume_readback()?;
+		assert!(
+			pixels.as_chunks::<4>().0.iter().any(|px| px[2] > 150),
+			"expected streamed blue channel in rendered frame"
+		);
+		renderer.close()?;
+		Ok(())
+	}
+);
+
+test_vk!(
+	scene_post_jit_specialization_matches_uber_pixels,
+	runtime,
+	"requires a Vulkan raster device",
+	{
+		let asset = decode_glb(FIXTURE)?;
+		let scene = asset.scene();
+		let camera = Camera::new_perspective(
+			Vec3 {
+				x: 0.0,
+				y: 0.0,
+				z: 3.0,
+			},
+			Vec3::default(),
+			50.0,
+			1.0,
+			0.1,
+			20.0,
+		);
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width: 128,
+				height: 128,
+				target_slot_count: 1,
+				max_vertex_count: 16384,
+				max_index_count: 32768,
+				max_materials_per_scene: 8,
+				clear_color: Color::new(0.05, 0.06, 0.08, 1.0),
+				..Default::default()
+			},
+		)?;
+		let post = oa::render::ScenePostConfig {
+			enabled: true,
+			tone_mapping: true,
+			vignette: 0.25,
+			chromatic_aberration: 0.0,
+			..Default::default()
+		};
+		// Frame 0 uses the precompiled uber-shader immediately (zero hitch) while
+		// queuing background Slang JIT specialization for this exact flag bitmask.
+		renderer.begin_frame_scene_with_post(scene, &camera, Some(&post))?;
+		let uber_pixels = renderer.submit_frame()?.consume_readback()?;
+
+		// Wait briefly for the detached `oa-jit-compile` thread to publish the
+		// specialized pipeline, then render again and verify exact pixel parity.
+		std::thread::sleep(std::time::Duration::from_millis(700));
+		renderer.collect()?;
+		renderer.begin_frame_scene_with_post(scene, &camera, Some(&post))?;
+		let jit_pixels = renderer.submit_frame()?.consume_readback()?;
+		assert_eq!(uber_pixels.len(), jit_pixels.len());
+		let max_diff = uber_pixels
+			.iter()
+			.zip(jit_pixels.iter())
+			.map(|(&a, &b)| a.abs_diff(b))
+			.max()
+			.unwrap_or(0);
+		assert!(
+			max_diff <= 1,
+			"specialized scene_post pixels must match uber-shader output (max_diff={max_diff})"
+		);
+		renderer.close()?;
+		Ok(())
+	}
+);

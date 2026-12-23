@@ -19,6 +19,7 @@
  "Node": "0xE2E5",
  "Camera": "0xE1A5",
  "Light": "0xE1C2",
+ "Stage": "0xE529",
  "Eye": "0xE0BA",
  "EyeOff": "0xE0BB"
 }

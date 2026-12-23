@@ -90,29 +90,43 @@ impl Ui<'_> {
 			return Ok(());
 		}
 
-		let mut vertices = Vec::with_capacity(vertex_bytes);
+		state.imgui_vertex_scratch.clear();
+		state.imgui_vertex_scratch.reserve(vertex_bytes);
 		for vertex in &draw.vertices {
 			for component in vertex.position.into_iter().chain(vertex.uv) {
 				if !component.is_finite() {
 					return Err(Error::invalid_argument("non-finite ImGui vertex"));
 				}
-				vertices.extend_from_slice(&component.to_ne_bytes());
+				state
+					.imgui_vertex_scratch
+					.extend_from_slice(&component.to_ne_bytes());
 			}
-			vertices.extend_from_slice(&vertex.color.to_le_bytes());
+			state
+				.imgui_vertex_scratch
+				.extend_from_slice(&vertex.color.to_le_bytes());
 		}
-		let mut indices = Vec::with_capacity(index_bytes);
+		state.imgui_index_scratch.clear();
+		state.imgui_index_scratch.reserve(index_bytes);
 		for index in &draw.indices {
-			indices.extend_from_slice(&index.to_ne_bytes());
+			state
+				.imgui_index_scratch
+				.extend_from_slice(&index.to_ne_bytes());
 		}
 
-		let vertex_buffer = state
-			.runtime
-			.allocate_mesh_buffer(vertices.len(), vk::BufferUsageFlagBits::VERTEX_BUFFER_BIT)?;
-		let index_buffer = state
-			.runtime
-			.allocate_mesh_buffer(indices.len(), vk::BufferUsageFlagBits::INDEX_BUFFER_BIT)?;
-		vertex_buffer.write_and_flush(&vertices)?;
-		index_buffer.write_and_flush(&indices)?;
+		let vertex_buffer = acquire_pooled_mesh_buffer(
+			&state.runtime,
+			&mut state.imgui_vertex_pool,
+			state.imgui_vertex_scratch.len(),
+			vk::BufferUsageFlagBits::VERTEX_BUFFER_BIT,
+		)?;
+		let index_buffer = acquire_pooled_mesh_buffer(
+			&state.runtime,
+			&mut state.imgui_index_pool,
+			state.imgui_index_scratch.len(),
+			vk::BufferUsageFlagBits::INDEX_BUFFER_BIT,
+		)?;
+		vertex_buffer.write_and_flush(&state.imgui_vertex_scratch)?;
+		index_buffer.write_and_flush(&state.imgui_index_scratch)?;
 
 		for (cmd, clip, texture, premultiplied, view) in draws {
 			let mut push = [0_u8; 20];
@@ -132,11 +146,44 @@ impl Ui<'_> {
 			});
 			state.frame_textures.push(texture.clone());
 		}
-		state
-			.frame_geometry
-			.extend([Rc::new(vertex_buffer), Rc::new(index_buffer)]);
+		state.frame_geometry.extend([vertex_buffer, index_buffer]);
 		Ok(())
 	}
+}
+
+/// Reuse a GPU-retired pooled `MeshBuffer` (`Rc::strong_count == 1`, meaning
+/// neither `frame_geometry` nor any in-flight `Presenter` retention tuple holds
+/// it) or allocate a power-of-two bucketed buffer to eliminate per-frame VMA churn.
+fn acquire_pooled_mesh_buffer(
+	runtime: &crate::runtime::RuntimeHandle,
+	pool: &mut Vec<Rc<crate::runtime::MeshBuffer>>,
+	needed: usize,
+	usage: vk::BufferUsageFlags,
+) -> Result<Rc<crate::runtime::MeshBuffer>> {
+	const MAX_POOL_ENTRIES: usize = 64;
+	let max_fit = needed.saturating_mul(4).max(65_536);
+	let mut best: Option<(usize, usize)> = None;
+	for (idx, buf) in pool.iter().enumerate() {
+		if Rc::strong_count(buf) == 1
+			&& buf.capacity >= needed
+			&& buf.capacity <= max_fit
+			&& best.is_none_or(|(_, cap)| buf.capacity < cap)
+		{
+			best = Some((idx, buf.capacity));
+		}
+	}
+	if let Some((idx, _)) = best {
+		return Ok(pool[idx].clone());
+	}
+	let alloc_bytes = needed.max(4096).next_power_of_two();
+	let buf = Rc::new(runtime.allocate_mesh_buffer(alloc_bytes, usage)?);
+	if pool.len() >= MAX_POOL_ENTRIES
+		&& let Some(evict) = pool.iter().position(|entry| Rc::strong_count(entry) == 1)
+	{
+		pool.swap_remove(evict);
+	}
+	pool.push(buf.clone());
+	Ok(buf)
 }
 
 fn scissor(display: Display, extent: [u32; 2], rect: Rect) -> Result<Option<PixelRect>> {

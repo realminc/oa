@@ -26,6 +26,7 @@ fn next_baked_texture_id() -> Result<TextureId> {
 }
 
 /// Sampled atlas and glyph metrics for an OA baked font strike.
+#[derive(Clone)]
 pub struct BakedFont {
 	pub(crate) font: Font,
 	pub(crate) texture: Texture,
@@ -62,13 +63,16 @@ impl crate::Ui<'_> {
 			.as_ref()
 			.is_none_or(|font| font.strike != strike || !font.texture.runtime().same_as(&state.runtime))
 		{
-			let texture_id = next_baked_texture_id()?;
-			*cache = Some(BakedFont::upload(
-				self.runtime,
-				FontId::Sans,
-				strike,
-				texture_id,
-			)?);
+			let key = (0_u8, strike);
+			let shared = if let Some(existing) = state.baked_fonts.borrow().get(&key) {
+				existing.clone()
+			} else {
+				let texture_id = next_baked_texture_id()?;
+				let uploaded = BakedFont::upload(self.runtime, FontId::Sans, strike, texture_id)?;
+				state.baked_fonts.borrow_mut().insert(key, uploaded.clone());
+				uploaded
+			};
+			*cache = Some(shared);
 		}
 		Ok(cache.as_ref().expect("selected atlas strike has an owner"))
 	}
@@ -99,13 +103,16 @@ impl crate::Ui<'_> {
 			.as_ref()
 			.is_none_or(|font| font.strike != strike || !font.texture.runtime().same_as(&state.runtime))
 		{
-			let texture_id = next_baked_texture_id()?;
-			*cache = Some(BakedFont::upload(
-				self.runtime,
-				FontId::Icons,
-				strike,
-				texture_id,
-			)?);
+			let key = (1_u8, strike);
+			let shared = if let Some(existing) = state.baked_fonts.borrow().get(&key) {
+				existing.clone()
+			} else {
+				let texture_id = next_baked_texture_id()?;
+				let uploaded = BakedFont::upload(self.runtime, FontId::Icons, strike, texture_id)?;
+				state.baked_fonts.borrow_mut().insert(key, uploaded.clone());
+				uploaded
+			};
+			*cache = Some(shared);
 		}
 		Ok(cache.as_ref().expect("selected icon strike has an owner"))
 	}

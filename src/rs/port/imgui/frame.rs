@@ -805,13 +805,18 @@ impl Context {
 
 		let nav_active = self.nav_enable_keyboard || self.nav_enable_gamepad;
 
-		// Donor `NavUpdateCancelRequest`: Escape (or GamepadFaceRight) clears
-		// the active item, then nav focus.
-		let cancel_pressed = (self.nav_enable_keyboard && self.key_pressed(Key::Escape))
+		// `NavUpdateCancelRequest`: one action per press. Pointer-only contexts
+		// also allow Escape to dismiss their popups.
+		let cancel_pressed = ((self.nav_enable_keyboard || self.has_open_popup())
+			&& self.key_pressed(Key::Escape))
 			|| (self.nav_enable_gamepad && self.key_pressed(Key::GamepadFaceRight));
 		if self.text_edit.is_none() && cancel_pressed {
 			if self.active.is_some() {
 				self.active = None;
+			} else if self.open_popups.pop().is_some() {
+				if self.open_popups.is_empty() {
+					self.color_picker_ref = None;
+				}
 			} else {
 				self.nav_id = 0;
 			}
@@ -2341,30 +2346,21 @@ impl Context {
 		self.tooltip_draw.clear();
 		self.windows.begin_frame();
 		self.dismissed_popup_id = None;
-		// Close popups on Escape (when not editing text) or click outside all popups.
-		if !self.open_popups.is_empty() {
-			if self.text_edit.is_none() && self.key_pressed(Key::Escape) {
-				self.open_popups.pop();
-				if self.open_popups.is_empty() {
-					self.color_picker_ref = None;
-				}
-			} else if self.mouse_clicked[0] || self.mouse_clicked[1] || self.mouse_clicked[2] {
-				let pos = self.position;
-				// Keep popups up to the deepest one containing the click; close deeper
-				// popups, or close all if outside every open popup rect.
-				let hit = self
-					.open_popups
-					.iter()
-					.rposition(|p| p.has_rect && p.rect.contains(pos));
-				match hit {
-					Some(level) => self.open_popups.truncate(level + 1),
-					None => {
-						// Only dismiss popups that were already laid out on a prior frame.
-						if self.open_popups.iter().any(|p| p.has_rect) {
-							self.dismissed_popup_id = self.open_popups.first().map(|p| p.id);
-							self.open_popups.clear();
-							self.color_picker_ref = None;
-						}
+		if !self.open_popups.is_empty() && self.mouse_clicked.iter().any(|&clicked| clicked) {
+			let pos = self.position;
+			// Keep the deepest popup containing the click and its ancestors.
+			let hit = self
+				.open_popups
+				.iter()
+				.rposition(|p| p.has_rect && p.rect.contains(pos));
+			match hit {
+				Some(level) => self.open_popups.truncate(level + 1),
+				None => {
+					// Only dismiss popups that were already laid out on a prior frame.
+					if self.open_popups.iter().any(|p| p.has_rect) {
+						self.dismissed_popup_id = self.open_popups.first().map(|p| p.id);
+						self.open_popups.clear();
+						self.color_picker_ref = None;
 					}
 				}
 			}
@@ -3450,7 +3446,8 @@ impl Frame<'_> {
 	}
 
 	#[allow(dead_code)]
-	pub(crate) fn is_mouse_dragging(&self, button: MouseButton, lock_threshold: f32) -> bool {
+	#[doc(hidden)]
+	pub fn is_mouse_dragging(&self, button: MouseButton, lock_threshold: f32) -> bool {
 		let Some(b) = self.mouse_button_idx(button) else {
 			return false;
 		};

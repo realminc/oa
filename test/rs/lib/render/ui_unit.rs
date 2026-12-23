@@ -4,6 +4,67 @@
 use super::*;
 use crate::{DeviceSelection, Runtime};
 
+#[test]
+fn imgui_popup_captures_platform_keys_until_release() {
+	use crate::ui::imgui::{Context, Display, Rect, WidgetTextInput};
+
+	let mut context = Context::new("popup input");
+	let mut input = WidgetTextInput::default();
+	let display = Display {
+		origin: [0.0; 2],
+		size: [320.0, 240.0],
+		framebuffer_scale: [1.0; 2],
+	};
+	let clip = Rect::new(display.origin, display.size);
+	let event = |kind, key| InputEvent {
+		kind,
+		key,
+		..Default::default()
+	};
+	assert!(!input.handle(
+		&mut context,
+		&event(InputEventKind::KeyDown, Key::Delete),
+		true,
+		|| None
+	));
+	{
+		let mut frame = context.frame(display, clip);
+		frame.open_popup("menu");
+		frame.finish();
+	}
+	assert!(input.handle(
+		&mut context,
+		&event(InputEventKind::KeyDown, Key::Delete),
+		true,
+		|| None
+	));
+	assert!(input.handle(
+		&mut context,
+		&event(InputEventKind::KeyDown, Key::Escape),
+		true,
+		|| None
+	));
+	{
+		let mut frame = context.frame(display, clip);
+		assert!(!frame.is_popup_open("menu"));
+		frame.finish();
+	}
+	for key in [Key::Delete, Key::Escape] {
+		assert!(input.handle(
+			&mut context,
+			&event(InputEventKind::KeyUp, key),
+			true,
+			|| None
+		));
+	}
+	assert!(!input.handle(
+		&mut context,
+		&event(InputEventKind::KeyDown, Key::Delete),
+		true,
+		|| None
+	));
+}
+
 impl Ui<'_> {
 	fn slider_f32_field(&mut self, id: &str, rect: PixelRect, value: &mut f32) -> bool {
 		self.slider_f32_impl(id, Some(rect), value, Some((0.0, 1.0)), 0.0, None)

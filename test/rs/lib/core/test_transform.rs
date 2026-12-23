@@ -69,7 +69,7 @@ fn look_at_orients_negative_z_toward_target() {
 			},
 		),
 	] {
-		let mut transform = Transform::default();
+		let mut transform = Transform::new();
 		transform.set_position(eye);
 		transform.look_at(target, world_up);
 		let expected_forward = (target - eye).try_normalized().expect("non-zero direction");

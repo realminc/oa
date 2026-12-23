@@ -196,9 +196,15 @@ impl DeviceConfiguration {
 			.set_shader_storage_buffer_array_dynamic_indexing(u32::from(
 				features.shader_storage_buffer_array_dynamic_indexing,
 			))
+			.set_shader_sampled_image_array_dynamic_indexing(u32::from(
+				features.shader_sampled_image_array_dynamic_indexing,
+			))
+			.set_multi_draw_indirect(u32::from(features.multi_draw_indirect))
+			.set_draw_indirect_first_instance(u32::from(features.draw_indirect_first_instance))
 			.set_shader_int64(u32::from(features.shader_int64))
 			.set_shader_float64(u32::from(features.shader_float64))
 			.set_sample_rate_shading(u32::from(features.sample_rate_shading))
+			.set_texture_compression_bc(u32::from(features.texture_compression_bc))
 	}
 
 	fn features11(&self) -> vk::PhysicalDeviceVulkan11Features<'static> {
@@ -215,6 +221,13 @@ impl DeviceConfiguration {
 		let features = self.features;
 		vk::PhysicalDeviceVulkan12Features::new()
 			.set_shader_float16(u32::from(features.shader_float16))
+			.set_draw_indirect_count(u32::from(features.draw_indirect_count))
+			.set_shader_sampled_image_array_non_uniform_indexing(u32::from(
+				features.shader_sampled_image_array_non_uniform_indexing,
+			))
+			.set_descriptor_binding_sampled_image_update_after_bind(u32::from(
+				features.descriptor_binding_sampled_image_update_after_bind,
+			))
 			.set_vulkan_memory_model(u32::from(features.vulkan_memory_model))
 			.set_vulkan_memory_model_device_scope(u32::from(features.vulkan_memory_model_device_scope))
 			.set_vulkan_memory_model_availability_visibility_chains(u32::from(

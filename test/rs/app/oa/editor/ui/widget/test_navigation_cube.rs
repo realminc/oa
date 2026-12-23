@@ -138,7 +138,7 @@ fn navigation_cube_draws_in_the_compositor() -> oa::Result<()> {
 	let runtime = oa::Runtime::builder().build()?;
 	let rect = PixelRect::new(0, 0, 480, 320);
 	let mut ui = oa::Ui::init(&runtime, rect.w, rect.h)?;
-	let camera = Camera::default();
+	let camera = Camera::new();
 	let mut cache = None;
 	let atlas = ui.imgui_font(&mut cache, 12.0)?;
 	let mut context = Context::new("navigation-cube-test");

@@ -57,7 +57,7 @@ mod live_source;
 #[path = "viewer/type.gen.rs"]
 mod types;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::input::{
 	InputEventKind, Key, Navigation,
@@ -262,15 +262,20 @@ impl<'src> Viewer<'src> {
 		self.run_owned()
 	}
 
-	fn run_owned(mut self) -> Result<()> {
-		// Create the SDL3 window first — its extensions are required before
-		// the Vulkan instance is created inside Runtime::builder().build().
-		let window = SdlWindow::with_client_frame(
+	fn create_window(&self, client_frame: bool) -> Result<SdlWindow> {
+		// OA draws preedit text; the input method still owns the candidate list.
+		sdl3::hint::set("SDL_IME_IMPLEMENTED_UI", "composition");
+		SdlWindow::with_client_frame(
 			&self.config.title,
 			self.config.width,
 			self.config.height,
-			true,
-		)?;
+			client_frame,
+		)
+	}
+
+	fn run_owned(mut self) -> Result<()> {
+		// The SDL window supplies the required Vulkan instance extensions.
+		let window = self.create_window(true)?;
 		let extensions = window.required_instance_extensions()?;
 		let runtime = Runtime::builder()
 			.requirements(crate::RuntimeRequirements::default().presentation())
@@ -281,23 +286,13 @@ impl<'src> Viewer<'src> {
 
 	/// Run on a borrowed runtime (creates its own window).
 	fn run_borrowed(mut self, runtime: &Runtime) -> Result<()> {
-		let window = SdlWindow::with_client_frame(
-			&self.config.title,
-			self.config.width,
-			self.config.height,
-			true,
-		)?;
+		let window = self.create_window(true)?;
 		self.application_loop(runtime, window, None)
 	}
 
 	/// Run displaying a borrowed GPU texture.
 	fn run_with_texture(mut self, runtime: &Runtime, texture: &Texture) -> Result<()> {
-		let window = SdlWindow::with_client_frame(
-			&self.config.title,
-			self.config.width,
-			self.config.height,
-			texture.render_target_image().is_none(),
-		)?;
+		let window = self.create_window(texture.render_target_image().is_none())?;
 		self.application_loop(runtime, window, Some(texture))
 	}
 
@@ -380,6 +375,7 @@ impl<'src> Viewer<'src> {
 			let mut timeline_state = timeline::TransportState::default();
 			let mut hud_state = overlay::HudState::default();
 			let (mut open_files, open_rx) = OpenFileRequest::new();
+			let (mut import_files, import_rx) = OpenFileRequest::new();
 			let (mut env_files, env_rx) = OpenFileRequest::new();
 			let (mut save_usd, save_usd_rx) = SaveFileRequest::new();
 			// Connected gamepads — handles stay alive until removal.
@@ -393,11 +389,44 @@ impl<'src> Viewer<'src> {
 			let mut controls_idle_ms = 0.0_f32;
 			let mut last_instant = Instant::now();
 			let mut minimized = false;
+			let mut idle_frames: u32 = 0;
 			let mut queued_input = (self.model_workspace.is_some()
 				&& crate::EnvFlag::is_set("OA_VIEW_QUEUED_INPUT"))
 			.then(widget_input::WidgetInput::new);
 
 			while running {
+				// When the UI and scene have been completely idle for several
+				// frames (no input, playback, live source, or queued test input),
+				// sleep up to 16 ms waiting for an SDL event so static windows
+				// stop spinning the CPU/GPU while still waking with 0 ms latency
+				// on the first input event.
+				let allow_idle_wait = idle_frames >= 8
+					&& self.live_source.is_none()
+					&& queued_input.is_none()
+					&& !media.is_playing()
+					&& !open_files.active
+					&& !import_files.active
+					&& !env_files.active
+					&& !save_usd.active
+					&& match &media {
+						MediaState::Model(model) => model.is_idle(),
+						_ => true,
+					};
+				let mut sdl_events: Vec<sdl3::event::Event> = Vec::new();
+				if allow_idle_wait {
+					if let Some(ev) = event_pump.wait_event_timeout(Duration::from_millis(16)) {
+						sdl_events.push(ev);
+					}
+				} else {
+					event_pump.pump_events();
+				}
+				sdl_events.extend(event_pump.poll_iter());
+				if sdl_events.is_empty() {
+					idle_frames = idle_frames.saturating_add(1);
+				} else {
+					idle_frames = 0;
+				}
+
 				let now = Instant::now();
 				let delta_ms = now.duration_since(last_instant).as_secs_f32() * 1000.0;
 				last_instant = now;
@@ -405,13 +434,12 @@ impl<'src> Viewer<'src> {
 
 				// SDL's display scale controls UI metrics. The pixel density alone
 				// converts pointer coordinates and can stay unchanged on a DPI change.
-				event_pump.pump_events();
 				let mut content_scale = window.content_scale();
 				let (mut sx, mut sy) = window_pixel_scale(&window.window);
 
 				// Handle SDL events.
 				let mut close_detached_ids: Vec<String> = Vec::new();
-				for sdl_ev in event_pump.poll_iter() {
+				for sdl_ev in sdl_events {
 					if matches!(&sdl_ev, sdl3::event::Event::Quit { .. }) {
 						running = false;
 						continue;
@@ -490,7 +518,11 @@ impl<'src> Viewer<'src> {
 									continue;
 								}
 								if ui_ev.key == Key::O && ui_ev.ctrl() && self.live_source.is_none() {
-									open_files.request(&window, media.open_filters())?;
+									open_files.request(&window, media.open_filters(), false)?;
+									continue;
+								}
+								if ui_ev.key == Key::I && ui_ev.ctrl() && media.is_model_editor() {
+									import_files.request(&window, MODEL_FILTERS, true)?;
 									continue;
 								}
 							}
@@ -631,7 +663,34 @@ impl<'src> Viewer<'src> {
 								continue;
 							}
 							if ui_ev.key == Key::O && ui_ev.ctrl() && self.live_source.is_none() {
-								open_files.request(&window, media.open_filters())?;
+								open_files.request(&window, media.open_filters(), false)?;
+								continue;
+							}
+							if ui_ev.key == Key::I
+								&& ui_ev.ctrl()
+								&& !ui_ev.shift()
+								&& !ui_ev.alt()
+								&& !ui.wants_text_input()
+								&& media.is_model_editor()
+							{
+								import_files.request(&window, MODEL_FILTERS, true)?;
+								continue;
+							}
+							if ui_ev.key == Key::S
+								&& ui_ev.ctrl()
+								&& !ui_ev.alt()
+								&& !ui.wants_text_input()
+								&& let MediaState::Model(model) = &mut media
+							{
+								let authored = model.has_authored_save_path();
+								if authored && ui_ev.shift() {
+									continue;
+								}
+								if !authored && (ui_ev.shift() || model.scene_save_path().is_none()) {
+									save_usd.request(&window, USD_EXPORT_FILTERS, UsdSaveKind::SaveAs)?;
+								} else {
+									report_scene_save(runtime, model.save_scene())?;
+								}
 								continue;
 							}
 							if ui_ev.key == Key::N
@@ -832,6 +891,38 @@ impl<'src> Viewer<'src> {
 					}
 				}
 
+				// Apply the import-dialog result (`File → Import`, multi-select):
+				// every picked model is merged into the live scene.
+				while let Ok(result) = import_rx.try_recv() {
+					import_files.active = false;
+					match result {
+						Ok(paths) => {
+							for path in paths {
+								let imported = if let MediaState::Model(model) = &mut media {
+									model.import_model(&path).map_err(|error| error.to_string())
+								} else {
+									Err("no model scene is open".to_owned())
+								};
+								if let Err(error) = imported {
+									runtime.log(
+										crate::LogLevel::Warn,
+										crate::LogComponent::UI,
+										format!("Viewer: could not import {}: {error}", path.display()),
+									)?;
+								}
+							}
+						}
+						Err(sdl3::dialog::DialogError::Canceled) => {}
+						Err(error) => {
+							runtime.log(
+								crate::LogLevel::Warn,
+								crate::LogComponent::UI,
+								format!("Viewer: import dialog failed: {error}"),
+							)?;
+						}
+					}
+				}
+
 				// Environment-map browse result — the properties pane's `[…]`
 				// affix requested the dialog; the row field picks the path up.
 				while let Ok(result) = env_rx.try_recv() {
@@ -857,23 +948,36 @@ impl<'src> Viewer<'src> {
 					}
 				}
 
-				// USD export save-dialog result (File -> Export All / Export Selection).
-				while let Ok((selection_only, result)) = save_usd_rx.try_recv() {
+				// USD save-dialog result (File -> Save As / Export All / Export Selection).
+				while let Ok((kind, result)) = save_usd_rx.try_recv() {
 					save_usd.active = false;
 					match result {
 						Ok(paths) => {
 							if let Some(mut path) = paths.into_iter().next() {
 								if path.extension().is_none() {
-									path.set_extension("usdz");
+									path.set_extension(if kind == UsdSaveKind::SaveAs {
+										"usda"
+									} else {
+										"usdz"
+									});
 								}
 								if let MediaState::Model(model) = &mut media {
+									let selection_only = kind == UsdSaveKind::ExportSelection;
 									match model.export_workspace_scene(&path, selection_only) {
 										Ok(()) => {
+											if kind == UsdSaveKind::SaveAs {
+												model.set_scene_save_path(&path);
+											}
 											runtime.log(
 												crate::LogLevel::Info,
 												crate::LogComponent::UI,
 												format!(
-													"Editor: exported {} to {}",
+													"Editor: {} {} to {}",
+													if kind == UsdSaveKind::SaveAs {
+														"saved"
+													} else {
+														"exported"
+													},
 													if selection_only { "selection" } else { "scene" },
 													path.display()
 												),
@@ -976,19 +1080,36 @@ impl<'src> Viewer<'src> {
 									request_new_scene = true;
 								}
 								if ws_actions.open_file {
-									open_files.request(&window, media.open_filters())?;
+									open_files.request(&window, media.open_filters(), false)?;
+								}
+								if ws_actions.import_file {
+									import_files.request(&window, MODEL_FILTERS, true)?;
+								}
+								if (ws_actions.save_scene || ws_actions.save_scene_as)
+									&& let MediaState::Model(model) = &mut media
+								{
+									if !model.has_authored_save_path()
+										&& (ws_actions.save_scene_as || model.scene_save_path().is_none())
+									{
+										save_usd.request(&window, USD_EXPORT_FILTERS, UsdSaveKind::SaveAs)?;
+									} else {
+										report_scene_save(runtime, model.save_scene())?;
+									}
 								}
 								if ws_actions.export_all {
-									save_usd.request(&window, USD_EXPORT_FILTERS, false)?;
+									save_usd.request(&window, USD_EXPORT_FILTERS, UsdSaveKind::ExportAll)?;
 								}
 								if ws_actions.export_selection {
-									save_usd.request(&window, USD_EXPORT_FILTERS, true)?;
+									save_usd.request(&window, USD_EXPORT_FILTERS, UsdSaveKind::ExportSelection)?;
 								}
 								return Ok(!ws_actions.exit);
 							}
 							let actions = menu::draw(frame, font, size, &mut media, &mut nav, &mut self.config);
 							if actions.open_file {
-								open_files.request(&window, media.open_filters())?;
+								open_files.request(&window, media.open_filters(), false)?;
+							}
+							if actions.import_file {
+								import_files.request(&window, MODEL_FILTERS, true)?;
 							}
 							if actions.fit_to_window {
 								nav.fit_to_window_animated(true)?;
@@ -1076,7 +1197,10 @@ impl<'src> Viewer<'src> {
 				// A widget requested an OS file dialog (the environment
 				// row's `[…]` browse affix).
 				if ui.take_file_dialog_request() {
-					env_files.request(&window, ENV_FILTERS)?;
+					env_files.request(&window, ENV_FILTERS, false)?;
+				}
+				if let Some(picker) = ui.take_open_file_picker() {
+					show_widget_open_file_picker(picker, &window);
 				}
 
 				// IME: enable platform text input and anchor the candidate
@@ -1215,7 +1339,10 @@ impl<'src> Viewer<'src> {
 							det.ui.provide_clipboard(text);
 						}
 						if det.ui.take_file_dialog_request() {
-							env_files.request(det.window(), ENV_FILTERS)?;
+							env_files.request(det.window(), ENV_FILTERS, false)?;
+						}
+						if let Some(picker) = det.ui.take_open_file_picker() {
+							show_widget_open_file_picker(picker, det.window());
 						}
 						match det.ui.text_input_rect() {
 							Some(rect) => {
@@ -1438,6 +1565,55 @@ fn close_detached_window(windows: &mut Vec<DetachedWindow<'_>>, panel_id: &str) 
 
 type OpenFileResult = std::result::Result<Vec<std::path::PathBuf>, sdl3::dialog::DialogError>;
 
+fn show_widget_open_file_picker(picker: crate::ui::OpenFilePicker, window: &SdlWindow) {
+	let filters = [sdl3::dialog::DialogFileFilter {
+		name: picker.label,
+		pattern: picker.extensions,
+	}];
+	let reply = picker.reply.clone();
+	let directory = picker
+		.directory
+		.as_deref()
+		.filter(|path| path.to_str().is_some_and(|path| !path.contains('\0')));
+	let result = show_open_file_dialog(
+		window,
+		&filters,
+		directory,
+		false,
+		Box::new(move |result, _| {
+			let result = match result {
+				// The SDL Zenity backend can report cancellation as a single empty path.
+				Ok(paths) => Ok(paths.into_iter().find(|path| !path.as_os_str().is_empty())),
+				Err(sdl3::dialog::DialogError::Canceled) => Ok(None),
+				Err(error) => Err(open_dialog_error(error)),
+			};
+			let _ = reply.send(result);
+		}),
+	);
+	if let Err(error) = result {
+		let _ = picker.reply.send(Err(error));
+	}
+}
+
+fn open_dialog_error(error: sdl3::dialog::DialogError) -> Error {
+	Error::backend_failure(
+		"SDL3",
+		"open file dialog",
+		std::io::Error::other(error.to_string()),
+	)
+}
+
+fn show_open_file_dialog(
+	window: &SdlWindow,
+	filters: &[sdl3::dialog::DialogFileFilter<'_>],
+	directory: Option<&std::path::Path>,
+	many: bool,
+	callback: sdl3::dialog::DialogCallback,
+) -> Result<()> {
+	sdl3::dialog::show_open_file_dialog(filters, directory, many, &window.window, callback)
+		.map_err(open_dialog_error)
+}
+
 /// Filters for the File > Open media dialog.
 const OPEN_FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
 	sdl3::dialog::DialogFileFilter {
@@ -1508,45 +1684,68 @@ impl OpenFileRequest {
 		(Self { tx, active: false }, rx)
 	}
 
-	/// Show the OS open-file dialog unless one is already pending.
+	/// Show the OS open-file dialog unless one is already pending. `many`
+	/// enables multi-select (`File → Import`); the receiver gets every path.
 	pub(super) fn request(
 		&mut self,
 		window: &SdlWindow,
 		filters: &[sdl3::dialog::DialogFileFilter<'_>],
+		many: bool,
 	) -> Result<()> {
 		if self.active {
 			return Ok(());
 		}
 		let tx = self.tx.clone();
-		sdl3::dialog::show_open_file_dialog(
+		show_open_file_dialog(
+			window,
 			filters,
-			None::<&std::path::Path>,
-			false,
-			&window.window,
+			None,
+			many,
 			Box::new(move |result, _filter| {
 				let _ = tx.send(result);
 			}),
-		)
-		.map_err(|e| {
-			Error::backend_failure(
-				"SDL3",
-				"open file dialog",
-				std::io::Error::other(e.to_string()),
-			)
-		})?;
+		)?;
 		self.active = true;
 		Ok(())
 	}
 }
 
 /// Pending OS save-file dialog request for USD scene/selection export.
+/// Why a USD save-file dialog was opened: a one-off export or `Save As`,
+/// which also records the picked path as the scene's save target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsdSaveKind {
+	ExportAll,
+	ExportSelection,
+	SaveAs,
+}
+
+/// Log the outcome of a direct `Ctrl+S` scene save (no dialog involved).
+fn report_scene_save(runtime: &Runtime, result: Result<std::path::PathBuf>) -> Result<()> {
+	match result {
+		Ok(path) => runtime.log(
+			crate::LogLevel::Info,
+			crate::LogComponent::UI,
+			format!("Editor: saved scene to {}", path.display()),
+		),
+		Err(error) => runtime.log(
+			crate::LogLevel::Warn,
+			crate::LogComponent::UI,
+			format!("Editor: save failed: {error}"),
+		),
+	}
+}
+
 struct SaveFileRequest {
-	tx: std::sync::mpsc::Sender<(bool, OpenFileResult)>,
+	tx: std::sync::mpsc::Sender<(UsdSaveKind, OpenFileResult)>,
 	active: bool,
 }
 
 impl SaveFileRequest {
-	fn new() -> (Self, std::sync::mpsc::Receiver<(bool, OpenFileResult)>) {
+	fn new() -> (
+		Self,
+		std::sync::mpsc::Receiver<(UsdSaveKind, OpenFileResult)>,
+	) {
 		let (tx, rx) = std::sync::mpsc::channel();
 		(Self { tx, active: false }, rx)
 	}
@@ -1555,7 +1754,7 @@ impl SaveFileRequest {
 		&mut self,
 		window: &SdlWindow,
 		filters: &[sdl3::dialog::DialogFileFilter<'_>],
-		selection_only: bool,
+		kind: UsdSaveKind,
 	) -> Result<()> {
 		if self.active {
 			return Ok(());
@@ -1566,7 +1765,7 @@ impl SaveFileRequest {
 			None::<&std::path::Path>,
 			&window.window,
 			Box::new(move |result, _filter| {
-				let _ = tx.send((selection_only, result));
+				let _ = tx.send((kind, result));
 			}),
 		)
 		.map_err(|e| {

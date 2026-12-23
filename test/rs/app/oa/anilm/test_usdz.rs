@@ -1,6 +1,6 @@
 use std::{fs, io::Cursor};
 
-use oa::{anim::AnimWrapMode, render::load_usd};
+use oa::{core::AnimWrapMode, render::load_usd};
 use zip::{CompressionMethod, ZipArchive};
 
 use super::usdz::{
