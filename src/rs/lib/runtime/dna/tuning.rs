@@ -211,6 +211,34 @@ pub(in crate::runtime) fn select_route(
 	}
 }
 
+/// Execution placement chosen by DNA's adaptive CPU/GPU grain autotuner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) enum ExecutionRoute {
+	/// Run inline on the calling CPU thread (minimal wakeup/dispatch latency).
+	InlineCpu,
+	/// Fan out across the topology-aware CPU pool or offload to Vulkan GPU.
+	ParallelOrGpu,
+}
+
+/// Decision returned by [`crate::runtime::Device::choose_grain_route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::runtime) struct GrainDecision {
+	pub(in crate::runtime) route: ExecutionRoute,
+	pub(in crate::runtime) signature: u64,
+}
+
+/// Stable `.vkcache` signature key for a `(op_name, log2_bucket(problem_size))`
+/// CPU-inline vs parallel/GPU placement observation.
+pub(in crate::runtime) fn host_placement_signature(op_name: &str, problem_size: usize) -> u64 {
+	let bucket = problem_size.max(1).ilog2();
+	let mut key = Vec::with_capacity(20 + op_name.len());
+	key.extend_from_slice(b"oa.dna.grain.v1:");
+	key.extend_from_slice(op_name.as_bytes());
+	key.push(b':');
+	key.extend_from_slice(&bucket.to_le_bytes());
+	jit::signature_key(&key)
+}
+
 #[cfg(test)]
 #[path = "../../../../../test/rs/lib/runtime/fusion_tuning_unit.rs"]
 mod tests;

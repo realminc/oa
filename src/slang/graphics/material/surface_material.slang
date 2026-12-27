@@ -1,12 +1,13 @@
 // ── Material parameters storage buffer ───────────────────────────────────────
 // Descriptor set 0, binding 10 (`StructuredBuffer<MaterialParams> materials`).
-// 256-byte stride: 208 bytes of material scalars followed by 10 bindless
-// texture indices (slot 0 = white fallback) packed into 3× uint4.
+// 288-byte stride: 208 bytes of material scalars followed by 20 bindless
+// texture indices (slot 0 = white fallback) packed into 5× uint4 (10 stock
+// PBR slots + 10 material-graph slots).
 struct MaterialParams {
 	float3 base_color;        float  metalness;
 	float  roughness;         float  normal_scale;
 	float  specular_ior;      float  emission_scale;
-	float3 specular_tint;     float  opacity;
+	float3 specular_color;     float  opacity;
 	float3 emission_color;    uint   inspection_mode;
 	float2 uv_scale;          float2 uv_offset;
 	float  occlusion_strength; float uv_rotation;
@@ -27,15 +28,32 @@ struct MaterialParams {
 	// Bindless texture table indices into `material_textures[]`:
 	//   tex_idx0: (base_color, orm, normal, occlusion)
 	//   tex_idx1: (emission, transmission, coat_weight, coat_roughness)
-	//   tex_idx2: (coat_normal, thickness, pad, pad)
+	//   tex_idx2: (coat_normal, thickness, graph0, graph1)
+	//   tex_idx3: (graph2, graph3, graph4, graph5)
+	//   tex_idx4: (graph6, graph7, graph8, graph9)
 	uint4 tex_idx0;
 	uint4 tex_idx1;
 	uint4 tex_idx2;
+	uint4 tex_idx3;
+	uint4 tex_idx4;
 };
 
 static const uint BINDLESS_TEXTURE_CAPACITY = 1024;
 
-// Shader ABI for render::GlbDisplayMode and the per-material flags.
+// Per-lobe override bits set by `OA_MATERIAL_GRAPH` statements so graph-driven
+// channels cleanly replace legacy imported ORM/coat/transmission/normal maps
+// instead of double-multiplying them.
+static const uint OA_GRAPH_ROUGHNESS      = 1 << 0;
+static const uint OA_GRAPH_METALNESS      = 1 << 1;
+static const uint OA_GRAPH_EMISSION       = 1 << 2;
+static const uint OA_GRAPH_TRANSMISSION   = 1 << 3;
+static const uint OA_GRAPH_THICKNESS      = 1 << 4;
+static const uint OA_GRAPH_COAT_WEIGHT    = 1 << 5;
+static const uint OA_GRAPH_COAT_ROUGHNESS = 1 << 6;
+static const uint OA_GRAPH_NORMAL         = 1 << 7;
+static const uint OA_GRAPH_OCCLUSION      = 1 << 8;
+
+// Shader ABI for render::SceneDisplayMode and the per-material flags.
 static const uint GLB_BASE_COLOR = 1;
 static const uint GLB_WIREFRAME = 2;
 static const uint GLB_SHADED = 3;

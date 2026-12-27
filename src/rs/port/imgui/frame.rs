@@ -3132,10 +3132,18 @@ impl Frame<'_> {
 			return false;
 		}
 		let context = &self.context;
+		// A mouse-held active (button press, drag) blocks other hovers; a
+		// persistent non-held active like a focused text field does not —
+		// otherwise items can never hover while a field keeps focus.
+		let held_active = context.active.is_some_and(|active| {
+			active != id
+				&& context.active_mouse_button >= 0
+				&& context.mouse_down[context.active_mouse_button as usize]
+		});
 		if !self.clip.contains(context.position)
 			|| !rect.contains(context.position)
 			|| (!self.hovered_allows_overlap && self.hovered.is_some_and(|hovered| hovered != id))
-			|| context.active.is_some_and(|active| active != id)
+			|| held_active
 		{
 			return false;
 		}
@@ -3787,8 +3795,8 @@ impl Frame<'_> {
 			.circle_filled(center, radius, color, segments, white, clip);
 	}
 
-	#[allow(dead_code)]
-	pub(crate) fn circle_stroke(
+	/// Append a circle outline using the atlas's solid-color texel.
+	pub fn circle_stroke(
 		&mut self,
 		center: [f32; 2],
 		radius: f32,

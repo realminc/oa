@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use super::texture::{TextureRect, TextureStatus};
 use super::{
 	ColorEditFlags, Cond, Context, Dir, Display, DockNodeFlags, DragDropFlags, DynamicFontAtlas,
-	Font, Glyph, Key, ListClipper, MouseButton, MouseCursor, Rect, RoundCorners, SelectableFlags,
-	SliderFlags, SortDirection, SplitAxis, Style, TabBarFlags, TableColumnFlags, TableFlags, Texel,
-	TextFieldStyle, TextureId, TreeNodeFlags, WindowFlags, hex_rgba, hsv_to_rgb, rgb_to_hsv,
+	Font, Frame, Glyph, Key, ListClipper, MouseButton, MouseCursor, Rect, RoundCorners,
+	SelectableFlags, SliderFlags, SortDirection, SplitAxis, Style, TabBarFlags, TableColumnFlags,
+	TableFlags, Texel, TextFieldStyle, TextureId, TreeNodeFlags, WindowFlags, hex_rgba, hsv_to_rgb,
+	rgb_to_hsv,
 };
 
 const DISPLAY: Display = Display {
@@ -2342,4 +2343,124 @@ fn dynamic_font_atlas_packs_glyphs_and_queues_subrect_uploads() {
 	assert!((glyph.uv.min[0] - 3.0 / 64.0).abs() < 1e-6);
 	assert!((glyph.uv.max[0] - 9.0 / 64.0).abs() < 1e-6);
 	assert!((glyph.uv.max[1] - 8.0 / 64.0).abs() < 1e-6);
+}
+
+/// Reproduces the node canvas palette: `open_popup` anchored at the
+/// pointer position, `with_popup` + `menu_item`, then a click that
+/// presses an item on the click-release frame.
+#[test]
+fn position_anchored_popup_menu_item_presses() {
+	let mut ctx = Context::new("NodeCanvas");
+	let font = test_font();
+	let size = 13.0;
+	let mut item_rect = None;
+	let mut pressed = false;
+
+	// Frame 1: open the palette at the pointer and lay out one item.
+	ctx.pointer_position([100.0, 100.0]);
+	{
+		let mut frame = ctx.frame(DISPLAY, CLIP);
+		frame.open_popup("##palette");
+		frame.with_popup("##palette", [240.0, 20.0], &font, |frame| {
+			let fr = frame.item_rect([224.0, size * 1.4]);
+			frame.label("filter", &font, size, fr, [0.0, 0.5], 0xffffffff);
+			frame.menu_item("Surface Shader", "Surface", false, true, &font, size);
+			item_rect = Some(true);
+		});
+		assert!(item_rect.is_some());
+		let _ = frame.finish();
+	}
+	let _ = item_rect;
+
+	// Sweep candidate click rows inside the popup until the item fires.
+	let mut y = 105.0;
+	while !pressed && y < 175.0 {
+		let click = [150.0, y];
+		ctx.pointer_position(click);
+		ctx.mouse_button(MouseButton::Left, true);
+		{
+			let mut frame = ctx.frame(DISPLAY, CLIP);
+			frame.with_popup("##palette", [240.0, 20.0], &font, |frame| {
+				let fr = frame.item_rect([224.0, size * 1.4]);
+				frame.label("filter", &font, size, fr, [0.0, 0.5], 0xffffffff);
+				pressed |= frame.menu_item("Surface Shader", "Surface", false, true, &font, size);
+			});
+			let _ = frame.finish();
+		}
+		if !ctx.has_open_popup() {
+			break;
+		}
+		ctx.pointer_position(click);
+		ctx.mouse_button(MouseButton::Left, false);
+		{
+			let mut frame = ctx.frame(DISPLAY, CLIP);
+			frame.with_popup("##palette", [240.0, 20.0], &font, |frame| {
+				let fr = frame.item_rect([224.0, size * 1.4]);
+				frame.label("filter", &font, size, fr, [0.0, 0.5], 0xffffffff);
+				pressed |= frame.menu_item("Surface Shader", "Surface", false, true, &font, size);
+			});
+			let _ = frame.finish();
+		}
+		y += 6.0;
+	}
+	assert!(
+		pressed,
+		"click-release inside the item must press it (swept y up to {y})"
+	);
+}
+
+/// A focused text field keeps `Context::active` while editing. It must
+/// not block hover on other items: the palette's auto-focused filter
+/// held `active`, so `item_hoverable` rejected every menu item until a
+/// click deactivated the field ("hover works only after clicking").
+#[test]
+fn focused_text_field_does_not_block_popup_item_hover() {
+	let mut ctx = Context::new("NodeCanvas");
+	let font = test_font();
+	let size = 13.0;
+	let style = TextFieldStyle {
+		size,
+		padding: [6.0, 3.0],
+		background: hex_rgba(0x1818_18FF),
+		text: 0xffffffff,
+		hint: 0x888888ff,
+		selection: 0x0078d459,
+		auto_select_all: false,
+	};
+	let mut value = String::new();
+	let draw = |frame: &mut Frame, value: &mut String, force: bool, hovered: &mut bool| {
+		frame.with_popup("##palette", [240.0, 20.0], &font, |frame| {
+			let fr = frame.item_rect([224.0, size * 1.4]);
+			let id = frame.id("##filter");
+			frame.input_text_in_rect(id, fr, "Type", value, &font, &style, force);
+			frame.menu_item("Surface Shader", "Surface", false, true, &font, size);
+			*hovered = frame.is_item_hovered();
+		});
+	};
+
+	// Frame 1: open the palette; the filter force-activates like the canvas.
+	ctx.pointer_position([100.0, 100.0]);
+	{
+		let mut hovered = false;
+		let mut frame = ctx.frame(DISPLAY, CLIP);
+		frame.open_popup("##palette");
+		draw(&mut frame, &mut value, true, &mut hovered);
+		let _ = frame.finish();
+	}
+
+	// Sweep pointer rows inside the popup with no click: the item under
+	// the pointer must report hovered while the filter still edits.
+	let mut hovered = false;
+	let mut y = 105.0;
+	while !hovered && y < 175.0 {
+		ctx.pointer_position([150.0, y]);
+		let mut frame = ctx.frame(DISPLAY, CLIP);
+		draw(&mut frame, &mut value, false, &mut hovered);
+		let _ = frame.finish();
+		y += 4.0;
+	}
+	assert!(
+		hovered,
+		"item under the pointer must hover while the filter holds active (swept y up to {y})"
+	);
 }

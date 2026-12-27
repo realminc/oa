@@ -3,10 +3,10 @@ use crate::{
 	vlm::{Mat4, Vec3},
 };
 
-use super::{Aabb, Camera, CameraProjection};
+use super::super::{Aabb, Camera, CameraProjection};
 
 #[cfg(test)]
-#[path = "../../../../test/rs/lib/render/shadow_cascade_unit.rs"]
+#[path = "../../../../../test/rs/lib/render/shadow_cascade_unit.rs"]
 mod tests;
 
 pub(super) struct ShadowCascades {

@@ -51,7 +51,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 	int2 center_full = min(half_px * 2, full_size - 1);
 	float center_d = scene_depth.Load(int3(center_full, 0));
 	float4 center_val = read_src(half_px);
-	if (center_d >= 1.0 || pc.softness <= 0.0) {
+	if (center_d <= 0.0 || pc.softness <= 0.0) {
 		write_dst(half_px, center_val);
 		return;
 	}
@@ -69,7 +69,7 @@ void main(uint3 tid : SV_DispatchThreadID) {
 			int2 tap_half = clamp(half_px + axis * (k * step_px * s), int2(0, 0), half_size - 1);
 			int2 tap_full = min(tap_half * 2, full_size - 1);
 			float tap_d = scene_depth.Load(int3(tap_full, 0));
-			if (tap_d < 1.0) {
+			if (tap_d > 0.0) {
 				float dz = abs(linear_z(tap_d) - center_z);
 				float w = kernel_w[k] * saturate(pc.softness) * exp(-dz * dz / (2.0 * depth_sigma * depth_sigma));
 				sum += read_src(tap_half) * w;

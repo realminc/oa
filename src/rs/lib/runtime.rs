@@ -17,6 +17,7 @@ mod presentation;
 mod presenter;
 #[allow(clippy::module_inception)]
 mod runtime;
+pub(crate) mod scheduler;
 mod session;
 mod storage;
 mod timer;
@@ -105,10 +106,11 @@ pub(crate) use device::logical::video::NativeDecodedFrame;
 #[cfg(feature = "video")]
 pub(in crate::runtime) use device::logical::video::{DecodeSession, EncodeSession};
 pub(crate) use device::logical::{
-	SceneBloomStep, SceneCullPass, SceneDrawCmd, SceneExposurePass, SceneGridDraw, SceneHizMipStep,
-	SceneHizPass, SceneIndirectBucket, SceneOverlayDraw, ScenePostComputePass, ScenePostDraw,
-	SceneSelectionMaskDraw, SceneShadowDraw, SceneShadowLayout, SceneSkinningDispatch,
-	SceneTransformDispatch,
+	SceneBloomStep, SceneCullPass, SceneDrawCmd, SceneExposurePass, SceneGridDraw, SceneHdrMipsPass,
+	SceneHizMipStep, SceneHizPass, SceneIndirectBucket, SceneLightGridPass, SceneOverlayDraw,
+	ScenePostComputePass, ScenePostDraw, SceneSelectionMaskDraw, SceneShadowDraw, SceneShadowLayout,
+	SceneSkinningDispatch, SceneTaaPass, SceneTemporalPass, SceneTransformDispatch,
+	SceneVelocityPass, SceneVelocityRender,
 };
 pub(in crate::runtime) use device::{DevicePhysical, TimelineWait};
 pub(crate) use dna::tuning::ObservedRoute;
@@ -117,11 +119,13 @@ pub(in crate::runtime) use instance::Instance;
 pub use presentation::PresentationSurface;
 
 pub(crate) use device::logical::pipeline::render::{
-	BINDLESS_TEXTURE_CAPACITY, MaterialMipFilter, SCENE_CULL_PARAMS_STRIDE, SCENE_CULL_WORKGROUP,
+	BINDLESS_TEXTURE_CAPACITY, CLUSTER_GRID_BYTES, CLUSTER_INDICES_BYTES, CLUSTERED_LIGHT_STRIDE,
+	MAX_CLUSTERED_LIGHTS, MaterialMipFilter, SCENE_CULL_PARAMS_STRIDE, SCENE_CULL_WORKGROUP,
 	SCENE_SKINNING_WORKGROUP, SCENE_TRANSFORM_WORKGROUP, SceneCullDescriptors,
-	SceneExposureDescriptors, SceneHizDescriptors, ScenePostComputeDescriptors,
-	ScenePostComputePipelines, SceneSkinningDescriptors, SceneTransformDescriptors,
-	SurfaceDescriptorArena, SurfaceDescriptorLayouts, UnlitDescriptorArena, UnlitDescriptorLayouts,
+	SceneExposureDescriptors, SceneHizDescriptors, SceneLightGridDescriptors,
+	ScenePostComputeDescriptors, ScenePostComputePipelines, SceneSkinningDescriptors,
+	SceneTaaDescriptors, SceneTemporalDescriptors, SceneTransformDescriptors, SurfaceDescriptorArena,
+	SurfaceDescriptorLayouts, UnlitDescriptorArena, UnlitDescriptorLayouts,
 };
 #[allow(unused_imports)]
 pub(crate) use device::logical::pipeline::ui::{UiLayouts, UiPipelines};
@@ -131,7 +135,8 @@ pub(crate) use device::logical::pipeline::{
 };
 
 pub(crate) use device::logical::image::{
-	NativeRgbaImage, PrefilteredDome, RenderAttachment, RenderTarget,
+	NativeRgbaImage, PrefilteredDome, RenderAttachment, RenderTarget, TaaHistoryTargets,
+	TemporalHistoryTargets,
 };
 #[allow(unused_imports)]
 pub(in crate::runtime) use device::logical::image::{TransientAttachmentPool, TransientImageSpec};
@@ -149,6 +154,10 @@ mod compatibility_runtime_unit;
 #[cfg(test)]
 #[path = "../../../test/rs/lib/runtime/render_graph_unit.rs"]
 mod render_graph_unit;
+
+#[cfg(test)]
+#[path = "../../../test/rs/lib/runtime/scheduler_unit.rs"]
+mod scheduler_unit;
 
 #[cfg(feature = "window")]
 #[path = "runtime/parity.gen.rs"]

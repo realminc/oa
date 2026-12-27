@@ -86,8 +86,10 @@ float active_exposure() {
 	return pc.exposure;
 }
 
-float linear_to_srgb(float value) {
-	return value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
+// Vectorized branchless linear-to-sRGB OETF (matching UE GammaCorrectionCommon.ush).
+float3 linear_to_srgb3(float3 v) {
+	float3 hi = exp2(log2(max(v, float3(0.0031308))) * (1.0 / 2.4)) * 1.055 - 0.055;
+	return min(v * 12.92, hi);
 }
 
 // Khronos PBR Neutral tone mapping, adapted from GLSL to Slang.
@@ -151,13 +153,13 @@ float linear_view_z(float depth) {
 
 float dof_depth_at(int2 pixel, int2 size) {
 	int2 p = clamp(pixel, int2(0, 0), size - 1);
-	return min(scene_depth.Load(int3(p, 0)), translucent_depth.Load(int3(p, 0)));
+	return max(scene_depth.Load(int3(p, 0)), translucent_depth.Load(int3(p, 0)));
 }
 
 float dof_signed_coc(float depth) {
 	float coc_scale = scene_lights.dof_params.y;
 	float max_blur = scene_lights.dof_params.z;
-	if (depth >= 1.0) {
+	if (depth <= 0.0) {
 		return clamp(coc_scale, 0.0, max_blur);
 	}
 	float z = fma(-depth, pc.projection_tw, pc.projection_tz)
@@ -167,15 +169,35 @@ float dof_signed_coc(float depth) {
 	return clamp(coc_scale * (1.0 - focus / dist), -max_blur, max_blur);
 }
 
-// 4-tap depth-aware bilateral upsample from half-res SSAO/SSGI buffer.
-float4 upsample_ss_lighting(int2 pixel, int2 size, float2 uv) {
-	float center_d = scene_depth.Load(int3(pixel, 0));
-	if (center_d >= 1.0) {
-		return float4(0.0, 0.0, 0.0, 1.0);
+// Shared 2x2 half-res depth-aware bilateral quad computed ONCE per pixel and
+// reused by both `upsample_ss_lighting` and `resolve_ssr` (eliminating 4
+// duplicate full-res `scene_depth` loads, linearizations, and `exp()` calls
+// when AO/GI and SSR are active together).
+struct BilateralQuad {
+	float center_d;
+	float w_depth[4];
+	int2 full_coord[4];
+	float2 half_uv[4];
+	bool valid[4];
+};
+
+BilateralQuad build_bilateral_quad(int2 pixel, int2 size) {
+	BilateralQuad q;
+	q.center_d = scene_depth.Load(int3(pixel, 0));
+	[unroll] for (int i = 0; i < 4; ++i) {
+		q.w_depth[i] = 0.0;
+		q.full_coord[i] = int2(0, 0);
+		q.half_uv[i] = float2(0.0, 0.0);
+		q.valid[i] = false;
 	}
-	float center_z = linear_view_z(center_d);
+	if (q.center_d <= 0.0) {
+		return q;
+	}
+	float center_z = linear_view_z(q.center_d);
 	float depth_sigma = max(center_z * 0.04, 0.02);
+	float inv_2sigma2_log2e = -0.72134752 / (depth_sigma * depth_sigma);
 	int2 half_size = max((size + 1) / 2, int2(1, 1));
+	float2 inv_half = rcp(float2(half_size));
 	float2 half_coord = (float2(pixel) + 0.5) * 0.5 - 0.5;
 	int2 base = int2(floor(half_coord));
 	float2 frac_uv = saturate(half_coord - float2(base));
@@ -188,23 +210,95 @@ float4 upsample_ss_lighting(int2 pixel, int2 size, float2 uv) {
 		frac_uv.x * frac_uv.y,
 	};
 
-	float4 sum = float4(0.0);
-	float w_sum = 0.0;
 	[unroll] for (int i = 0; i < 4; ++i) {
 		int2 h = clamp(base + offs[i], int2(0, 0), half_size - 1);
 		int2 f = min(h * 2, size - 1);
 		float d = scene_depth.Load(int3(f, 0));
-		if (d < 1.0) {
-			float dz = abs(linear_view_z(d) - center_z);
-			float w = bw[i] * exp(-dz * dz / (2.0 * depth_sigma * depth_sigma));
-			float2 h_uv = (float2(h) + 0.5) / float2(half_size);
-			sum += ss_lighting_texture.SampleLevel(h_uv, 0.0) * w;
-			w_sum += w;
+		q.full_coord[i] = f;
+		q.half_uv[i] = (float2(h) + 0.5) * inv_half;
+		if (d > 0.0) {
+			float dz = linear_view_z(d) - center_z;
+			q.w_depth[i] = bw[i] * exp2(dz * dz * inv_2sigma2_log2e);
+			q.valid[i] = true;
+		}
+	}
+	return q;
+}
+
+// 4-tap depth-aware bilateral upsample from half-res SSAO/SSGI buffer.
+float4 upsample_ss_lighting(BilateralQuad q, float2 uv) {
+	if (q.center_d <= 0.0) {
+		return float4(0.0, 0.0, 0.0, 1.0);
+	}
+	float4 sum = float4(0.0);
+	float w_sum = 0.0;
+	[unroll] for (int i = 0; i < 4; ++i) {
+		if (q.valid[i]) {
+			sum += ss_lighting_texture.SampleLevel(q.half_uv[i], 0.0) * q.w_depth[i];
+			w_sum += q.w_depth[i];
 		}
 	}
 	float4 accum = w_sum > 1e-5 ? (sum / w_sum) : ss_lighting_texture.SampleLevel(uv, 0.0);
 	float visibility = 1.0 - saturate(pc.occlusion * accum.a);
 	return float4(accum.rgb, visibility);
+}
+
+// 4-tap depth- and normal-aware bilateral upsample from the half-res SSR buffer.
+void resolve_ssr(
+	BilateralQuad q,
+	int2 pixel,
+	float2 uv,
+	float exp_gain,
+	out float3 out_add,
+	out float3 out_replace
+) {
+	out_add = float3(0.0);
+	out_replace = float3(0.0);
+	if (q.center_d <= 0.0) {
+		return;
+	}
+	float4 center_nr = gbuffer_normal_roughness.Load(int3(pixel, 0));
+	float n_len_sq = dot(center_nr.xyz, center_nr.xyz);
+	if (!(n_len_sq > 1e-6)) {
+		return;
+	}
+	float3 center_n = center_nr.xyz * rsqrt(n_len_sq);
+
+	float3 sum_add = float3(0.0);
+	float3 sum_replace = float3(0.0);
+	float sum_w = 0.0;
+
+	[unroll] for (int i = 0; i < 4; ++i) {
+		if (!q.valid[i]) {
+			continue;
+		}
+		float4 tap_nr = gbuffer_normal_roughness.Load(int3(q.full_coord[i], 0));
+		float tn_len_sq = dot(tap_nr.xyz, tap_nr.xyz);
+		if (!(tn_len_sq > 1e-6)) {
+			continue;
+		}
+		float3 tap_n = tap_nr.xyz * rsqrt(tn_len_sq);
+		float ndot = saturate(dot(center_n, tap_n));
+		float n2 = ndot * ndot;
+		float n4 = n2 * n2;
+		float n8 = n4 * n4;
+		float w_normal = n8 * n8; // exact pow(ndot, 16) without transcendental log/exp
+		float3 tap_add = ssr_add_texture.SampleLevel(q.half_uv[i], 0.0).rgb;
+		float3 tap_rep = ssr_replace_texture.SampleLevel(q.half_uv[i], 0.0).rgb;
+		float luma = dot(max(tap_add, 0.0) * exp_gain, float3(0.2126, 0.7152, 0.0722));
+		float w_karis = rcp(1.0 + max(luma, 0.0) * 0.25);
+		float w = q.w_depth[i] * w_normal * w_karis;
+		sum_add += tap_add * w;
+		sum_replace += tap_rep * w;
+		sum_w += w;
+	}
+	if (sum_w > 1e-5) {
+		out_add = sum_add / sum_w;
+		out_replace = sum_replace / sum_w;
+	} else {
+		out_add = ssr_add_texture.SampleLevel(uv, 0.0).rgb;
+		out_replace = ssr_replace_texture.SampleLevel(uv, 0.0).rgb;
+	}
 }
 
 // Shared equirect lookup honoring the dome's yaw rotation and blur prefilter.
@@ -263,12 +357,28 @@ float3 physical_sun_flare(float2 uv, int2 size) {
 	return strength * flare;
 }
 
+// Rebuilds the pixel's view ray from the inverse view-projection's camera
+// basis rows and the stored camera forward. Unprojecting two clip points and
+// subtracting their world positions loses fp32 precision once the camera sits
+// far from the world origin: both points are dominated by the camera
+// translation, and the direction error is amplified by the travel distance.
+void view_ray(float2 ndc, out float3 origin, out float3 dir) {
+	float3 dx = pc.inverse_view_projection[0].xyz;
+	float3 dy = pc.inverse_view_projection[1].xyz;
+	if (scene_lights.orthographic_view.w != 0.0) {
+		// Ortho: the same rows carry the parallel-ray origin offsets.
+		origin = scene_lights.camera_position + ndc.x * dx + ndc.y * dy;
+		dir = scene_lights.camera_forward.xyz;
+	} else {
+		origin = scene_lights.camera_position;
+		dir = normalize(scene_lights.camera_forward.xyz + ndc.x * dx + ndc.y * dy);
+	}
+}
+
 float ground_shadow(float2 uv) {
 	float2 ndc = uv * 2.0 - 1.0;
-	float4 near_point = mul(float4(ndc, 0.0, 1.0), pc.inverse_view_projection);
-	float4 mid_point = mul(float4(ndc, 0.5, 1.0), pc.inverse_view_projection);
-	float3 start = near_point.xyz / near_point.w;
-	float3 ray = mid_point.xyz / mid_point.w - start;
+	float3 start, ray;
+	view_ray(ndc, start, ray);
 	if (ray.y >= 0.0 || start.y <= pc.ground.x) {
 		return 0.0;
 	}
@@ -314,29 +424,38 @@ float4 grid_over(float4 dst, float4 rgba, float coverage) {
 	return src + dst * (1.0 - src.a);
 }
 
-float4 evaluate_merged_grid(float2 uv, int2 pixel) {
+float2 grid_plane_pt(float2 uv, float plane_y) {
 	float2 ndc = uv * 2.0 - 1.0;
-	float4 near_p = mul(float4(ndc, 0.0, 1.0), pc.inverse_view_projection);
-	float4 mid_p = mul(float4(ndc, 0.5, 1.0), pc.inverse_view_projection);
-	float3 start = near_p.xyz / near_p.w;
-	float3 ray = mid_p.xyz / mid_p.w - start;
+	float3 start, ray;
+	view_ray(ndc, start, ray);
+	float safe_ry = abs(ray.y) > 1e-6 ? ray.y : (ray.y >= 0.0 ? 1e-6 : -1e-6);
+	float t = (plane_y - start.y) / safe_ry;
+	return (start + ray * clamp(t, 0.0, 1e9)).xz;
+}
+
+float4 evaluate_merged_grid(float2 uv, int2 pixel, int2 size) {
+	float2 ndc = uv * 2.0 - 1.0;
+	float3 start, ray;
+	view_ray(ndc, start, ray);
 	float plane_y = scene_lights.grid_origin.z;
 	float safe_ry = abs(ray.y) > 1e-6 ? ray.y : (ray.y >= 0.0 ? 1e-6 : -1e-6);
 	float t = (plane_y - start.y) / safe_ry;
-	float3 hit = start + ray * clamp(t, 0.0, 1e5);
+	float3 hit = start + ray * clamp(t, 0.0, 1e9);
 	float2 pt = hit.xz;
-	// Evaluate derivatives unconditionally across the 2x2 quad before branching.
-	float2 footprint = max(fwidth(pt), float2(1e-6, 1e-6));
 	if (abs(ray.y) <= 1e-6 || t <= 0.0) {
 		return float4(0.0);
 	}
+	float2 inv_size = rcp(float2(size));
+	float2 pt_dx = grid_plane_pt(uv + float2(inv_size.x, 0.0), plane_y);
+	float2 pt_dy = grid_plane_pt(uv + float2(0.0, inv_size.y), plane_y);
+	float2 footprint = max(abs(pt_dx - pt) + abs(pt_dy - pt), float2(1e-6, 1e-6));
 	float4 clip = mul(float4(hit, 1.0), scene_lights.view_projection);
 	if (clip.w <= 1e-5) {
 		return float4(0.0);
 	}
 	float hit_z = clip.z / clip.w;
 	float scene_z = scene_depth.Load(int3(pixel, 0));
-	if (hit_z < 0.0 || hit_z > 1.0 || hit_z > scene_z) {
+	if (hit_z < 0.0 || hit_z > 1.0 || hit_z < scene_z) {
 		return float4(0.0);
 	}
 	float spacing = scene_lights.grid_params.x;
@@ -359,13 +478,8 @@ float4 evaluate_merged_grid(float2 uv, int2 pixel) {
 	return color;
 }
 
-[shader("fragment")]
-float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
+float4 evaluate_scene_post(int2 pixel, int2 size, float2 uv, uint mip_levels) {
 	float4 center = hdr_texture.SampleLevel(uv, 0.0);
-	uint width, height, mip_levels;
-	hdr_texture.GetDimensions(0, width, height, mip_levels);
-	int2 size = int2(width, height);
-	int2 pixel = clamp(int2(sv_position.xy), int2(0, 0), size - 1);
 	float max_mip = float(max(mip_levels, 1u) - 1u);
 	bool premultiplied = (post_flags() & POST_PREMULTIPLIED_SCENE) != 0;
 	bool shift_coverage = (post_flags() & POST_CHROMA_COVERAGE) != 0;
@@ -429,22 +543,27 @@ float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 	float sharp_weight = 1.0 - saturate((dof_blur_px - 0.5) / 4.0);
 	bool do_ao = (post_flags() & POST_AMBIENT_OCCLUSION) != 0;
 	bool do_gi = (post_flags() & POST_INDIRECT) != 0 && scene_lights.indirect_strength > 0.0;
-	if ((do_ao || do_gi) && center.a > 0.0 && sharp_weight > 0.0) {
-		float4 ss = upsample_ss_lighting(pixel, size, uv);
-		if (do_ao) {
-			linear *= lerp(1.0, ss.a, sharp_weight);
+	bool do_ssr = (post_flags() & POST_SSR) != 0 && scene_lights.ssr_strength > 0.0;
+	if ((do_ao || do_gi || do_ssr) && center.a > 0.0 && sharp_weight > 0.0) {
+		BilateralQuad bq = build_bilateral_quad(pixel, size);
+		if (do_ao || do_gi) {
+			float4 ss = upsample_ss_lighting(bq, uv);
+			if (do_ao) {
+				linear *= lerp(1.0, ss.a, sharp_weight);
+			}
+			if (do_gi) {
+				float peak = max(linear.r, max(linear.g, linear.b));
+				float min_peak = 0.15 / max(exp_gain, 1e-7);
+				float3 receiver = clamp(linear / max(peak, min_peak), float3(0.35), float3(1.0));
+				linear += ss.rgb * receiver * (scene_lights.indirect_strength * 0.65 * sharp_weight);
+			}
 		}
-		if (do_gi) {
-			float peak = max(linear.r, max(linear.g, linear.b));
-			float min_peak = 0.15 / max(exp_gain, 1e-7);
-			float3 receiver = clamp(linear / max(peak, min_peak), float3(0.35), float3(1.0));
-			linear += ss.rgb * receiver * (scene_lights.indirect_strength * 0.65 * sharp_weight);
+		if (do_ssr) {
+			float3 ssr_add;
+			float3 ssr_replace;
+			resolve_ssr(bq, pixel, uv, exp_gain, ssr_add, ssr_replace);
+			linear = max(linear - min(linear, ssr_replace * sharp_weight), 0.0) + ssr_add * sharp_weight;
 		}
-	}
-	if ((post_flags() & POST_SSR) != 0 && scene_lights.ssr_strength > 0.0 && center.a > 0.0 && sharp_weight > 0.0) {
-		float3 ssr_add = ssr_add_texture.SampleLevel(uv, 0.0).rgb;
-		float3 ssr_replace = ssr_replace_texture.SampleLevel(uv, 0.0).rgb;
-		linear = max(linear - min(linear, ssr_replace * sharp_weight), 0.0) + ssr_add * sharp_weight;
 	}
 	float3 bloom_halo = float3(0.0);
 	if ((post_flags() & POST_BLOOM) != 0 && scene_lights.bloom_strength > 0.0) {
@@ -454,22 +573,17 @@ float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 	}
 	if ((post_flags() & POST_DOME_BACKGROUND) != 0 && center_alpha < 1.0) {
 		float2 ndc = uv * 2.0 - 1.0;
-		float4 near_point = mul(float4(ndc, 0.0, 1.0), pc.inverse_view_projection);
-		float4 mid_point = mul(float4(ndc, 0.5, 1.0), pc.inverse_view_projection);
-		float3 ray = mid_point.xyz / mid_point.w - near_point.xyz / near_point.w;
-		float r_len_sq = dot(ray, ray);
-		if (r_len_sq > 1e-12) {
-			float3 ray_dir = ray * rsqrt(r_len_sq);
-			float3 dome_lin = dome_radiance(ray_dir) * scene_lights.env_params.z;
-			if (scene_lights.sun_disk.w > 0.0) {
-				float disk_angle = acos(clamp(dot(ray_dir, scene_lights.sun_disk.xyz), -1.0, 1.0));
-				float disk = 1.0 - smoothstep(scene_lights.sun_disk.w * 0.92, scene_lights.sun_disk.w, disk_angle);
-				dome_lin += disk * scene_lights.sun_disk_rgb.rgb;
-			}
-			linear = lerp(dome_lin, linear, center_alpha);
-			coverage = lerp(float3(1.0), coverage, center_alpha);
-			center_alpha = 1.0;
+		float3 ray_origin, ray_dir;
+		view_ray(ndc, ray_origin, ray_dir);
+		float3 dome_lin = dome_radiance(ray_dir) * scene_lights.env_params.z;
+		if (scene_lights.sun_disk.w > 0.0) {
+			float disk_angle = acos(clamp(dot(ray_dir, scene_lights.sun_disk.xyz), -1.0, 1.0));
+			float disk = 1.0 - smoothstep(scene_lights.sun_disk.w * 0.92, scene_lights.sun_disk.w, disk_angle);
+			dome_lin += disk * scene_lights.sun_disk_rgb.rgb;
 		}
+		linear = lerp(dome_lin, linear, center_alpha);
+		coverage = lerp(float3(1.0), coverage, center_alpha);
+		center_alpha = 1.0;
 	}
 	linear = max(linear * exp_gain, 0.0);
 	if (scene_lights.sun_flare.w > 0.0) {
@@ -483,7 +597,7 @@ float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 	if ((post_flags() & POST_VIGNETTE) != 0 && pc.vignette > 0.0) {
 		shade = saturate(pc.vignette) * smoothstep(0.30, 0.95, distance);
 	}
-	rgb = float3(linear_to_srgb(rgb.r), linear_to_srgb(rgb.g), linear_to_srgb(rgb.b));
+	rgb = linear_to_srgb3(rgb);
 	float alpha = shift_coverage ? max(coverage.r, max(coverage.g, coverage.b)) : center_alpha;
 	rgb *= (1.0 - shade) * coverage;
 	if (any(bloom_halo > 0.0)) {
@@ -492,7 +606,7 @@ float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 		if ((post_flags() & POST_TONEMAP) != 0) {
 			halo_rgb = lerp(halo_rgb, tone_map_operator(halo_linear), scene_lights.tone_mapping_strength);
 		}
-		halo_rgb = float3(linear_to_srgb(halo_rgb.r), linear_to_srgb(halo_rgb.g), linear_to_srgb(halo_rgb.b));
+		halo_rgb = linear_to_srgb3(halo_rgb);
 		halo_rgb *= (1.0 - shade);
 		float halo_peak = max(halo_rgb.r, max(halo_rgb.g, halo_rgb.b));
 		float3 uncovered = max(1.0 - coverage, 0.0);
@@ -563,7 +677,7 @@ float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 		}
 	}
 	if ((post_flags() & POST_MERGED_GRID) != 0 && scene_lights.grid_origin.w > 0.5) {
-		float4 grid_col = evaluate_merged_grid(uv, pixel);
+		float4 grid_col = evaluate_merged_grid(uv, pixel, size);
 		if (grid_col.a >= 0.5 / 255.0) {
 			rgb = grid_col.rgb + rgb * (1.0 - grid_col.a);
 			alpha = grid_col.a + alpha * (1.0 - grid_col.a);
@@ -571,3 +685,30 @@ float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 	}
 	return float4(rgb, alpha);
 }
+
+#ifdef OA_SCENE_POST_COMPUTE
+[[vk::binding(13, 0)]] RWTexture2D<float4> out_color;
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+	uint width, height, mip_levels;
+	hdr_texture.GetDimensions(0, width, height, mip_levels);
+	if (tid.x >= width || tid.y >= height) {
+		return;
+	}
+	int2 size = int2(width, height);
+	int2 pixel = int2(tid.xy);
+	float2 uv = (float2(pixel) + 0.5) / float2(size);
+	out_color[pixel] = evaluate_scene_post(pixel, size, uv, mip_levels);
+}
+#elif !defined(OA_SCENE_POST_NO_FRAG_MAIN)
+[shader("fragment")]
+float4 main(float4 sv_position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
+	uint width, height, mip_levels;
+	hdr_texture.GetDimensions(0, width, height, mip_levels);
+	int2 size = int2(width, height);
+	int2 pixel = clamp(int2(sv_position.xy), int2(0, 0), size - 1);
+	return evaluate_scene_post(pixel, size, uv, mip_levels);
+}
+#endif

@@ -64,7 +64,7 @@ use crate::input::{
 	sdl_events::{convert_sdl_event, window_pixel_scale},
 };
 use crate::runtime::{Presenter, SdlWindow};
-use crate::ui::{Ui, title_bar::TitleBar, types::PixelRect};
+use crate::ui::{FileDialogKind, Ui, title_bar::TitleBar, types::PixelRect};
 use crate::{Error, Result, Runtime, Texture, render::Renderer};
 use viewport_mode::{ModelView, ModelWorkspace};
 
@@ -376,7 +376,7 @@ impl<'src> Viewer<'src> {
 			let mut hud_state = overlay::HudState::default();
 			let (mut open_files, open_rx) = OpenFileRequest::new();
 			let (mut import_files, import_rx) = OpenFileRequest::new();
-			let (mut env_files, env_rx) = OpenFileRequest::new();
+			let (mut dialog_files, dialog_rx) = OpenFileRequest::new();
 			let (mut save_usd, save_usd_rx) = SaveFileRequest::new();
 			// Connected gamepads — handles stay alive until removal.
 			let mut gamepads: Vec<sdl3::gamepad::Gamepad> = window
@@ -406,7 +406,7 @@ impl<'src> Viewer<'src> {
 					&& !media.is_playing()
 					&& !open_files.active
 					&& !import_files.active
-					&& !env_files.active
+					&& !dialog_files.active
 					&& !save_usd.active
 					&& match &media {
 						MediaState::Model(model) => model.is_idle(),
@@ -923,10 +923,10 @@ impl<'src> Viewer<'src> {
 					}
 				}
 
-				// Environment-map browse result — the properties pane's `[…]`
-				// affix requested the dialog; the row field picks the path up.
-				while let Ok(result) = env_rx.try_recv() {
-					env_files.active = false;
+				// File-browse result — a properties `[…]` affix requested the
+				// dialog; the row field picks the path up.
+				while let Ok(result) = dialog_rx.try_recv() {
+					dialog_files.active = false;
 					match result {
 						Ok(paths) => {
 							if let Some(path) = paths.into_iter().next() {
@@ -1194,10 +1194,13 @@ impl<'src> Viewer<'src> {
 					}
 				}
 
-				// A widget requested an OS file dialog (the environment
-				// row's `[…]` browse affix).
-				if ui.take_file_dialog_request() {
-					env_files.request(&window, ENV_FILTERS, false)?;
+				// A widget requested an OS file dialog (a `[…]` browse affix).
+				if let Some(kind) = ui.take_file_dialog_request() {
+					let filters = match kind {
+						FileDialogKind::Environment => ENV_FILTERS,
+						FileDialogKind::Image => IMAGE_FILTERS,
+					};
+					dialog_files.request(&window, filters, false)?;
 				}
 				if let Some(picker) = ui.take_open_file_picker() {
 					show_widget_open_file_picker(picker, &window);
@@ -1338,8 +1341,12 @@ impl<'src> Viewer<'src> {
 						{
 							det.ui.provide_clipboard(text);
 						}
-						if det.ui.take_file_dialog_request() {
-							env_files.request(det.window(), ENV_FILTERS, false)?;
+						if let Some(kind) = det.ui.take_file_dialog_request() {
+							let filters = match kind {
+								FileDialogKind::Environment => ENV_FILTERS,
+								FileDialogKind::Image => IMAGE_FILTERS,
+							};
+							dialog_files.request(det.window(), filters, false)?;
 						}
 						if let Some(picker) = det.ui.take_open_file_picker() {
 							show_widget_open_file_picker(picker, det.window());
@@ -1664,6 +1671,19 @@ const ENV_FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
 	sdl3::dialog::DialogFileFilter {
 		name: "Environment",
 		pattern: "exr;hdr",
+	},
+	sdl3::dialog::DialogFileFilter {
+		name: "All files",
+		pattern: "*",
+	},
+];
+
+/// Filters for texture-node `file` browses — every format the image codec
+/// layer decodes, `.exr`/`.hdr` included.
+const IMAGE_FILTERS: &[sdl3::dialog::DialogFileFilter<'_>] = &[
+	sdl3::dialog::DialogFileFilter {
+		name: "Images",
+		pattern: "png;jpg;jpeg;webp;bmp;tga;tif;tiff;exr;hdr",
 	},
 	sdl3::dialog::DialogFileFilter {
 		name: "All files",

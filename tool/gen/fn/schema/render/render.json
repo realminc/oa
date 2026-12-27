@@ -136,8 +136,8 @@
     {
       "stable_id": 842, "registered": false, "name": "scene_hiz_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneHizComp",
       "source": "src/slang/graphics/scene/scene_hiz.comp.slang",
-      "workgroup_size": [8, 8, 1],
-      "push_fields": [["src_width", "uint32"], ["src_height", "uint32"], ["dst_width", "uint32"], ["dst_height", "uint32"], ["is_mip0", "uint32"]]
+      "workgroup_size": [16, 16, 1],
+      "push_fields": [["src_width", "uint32"], ["src_height", "uint32"], ["dst_width", "uint32"], ["dst_height", "uint32"], ["is_mip0", "uint32"], ["mip_count", "uint32"]]
     },
     {
       "stable_id": 843, "registered": false, "name": "scene_cull_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneCullComp",
@@ -179,7 +179,7 @@
       "stable_id": 849, "registered": false, "name": "scene_bloom_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneBloomComp",
       "source": "src/slang/graphics/scene/scene_bloom.comp.slang",
       "workgroup_size": [8, 8, 1],
-      "push_fields": [["mode", "uint32"], ["dst_width", "uint32"], ["dst_height", "uint32"], ["threshold", "float32"], ["pc_exposure", "float32"], ["use_gpu_exposure", "uint32"], ["upsample_weight", "float32"], ["_pad", "float32"]]
+      "push_fields": [["mode", "uint32"], ["dst_width", "uint32"], ["dst_height", "uint32"], ["threshold", "float32"], ["pc_exposure", "float32"], ["use_gpu_exposure", "uint32"], ["upsample_weight", "float32"], ["mip_count", "uint32"]]
     },
     {
       "stable_id": 850, "registered": false, "name": "scene_ss_lighting_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneSsLightingComp",
@@ -197,7 +197,7 @@
       "stable_id": 852, "registered": false, "name": "scene_ssr_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneSsrComp",
       "source": "src/slang/graphics/scene/scene_ssr.comp.slang",
       "workgroup_size": [8, 8, 1],
-      "push_fields": [["full_width", "uint32"], ["full_height", "uint32"], ["half_width", "uint32"], ["half_height", "uint32"], ["hiz_width", "uint32"], ["hiz_height", "uint32"], ["hiz_mips", "uint32"], ["flags", "uint32"], ["projection_zz", "float32"], ["projection_tz", "float32"], ["projection_zw", "float32"], ["projection_tw", "float32"], ["inverse_view_projection", "float4x4"]]
+      "push_fields": [["full_width", "uint32"], ["full_height", "uint32"], ["half_width", "uint32"], ["half_height", "uint32"], ["hiz_width", "uint32"], ["hiz_height", "uint32"], ["hiz_mips", "uint32"], ["flags", "uint32"], ["projection_zz", "float32"], ["projection_tz", "float32"], ["projection_zw", "float32"], ["projection_tw", "float32"], ["inverse_view_projection", "float4x4"], ["pc_exposure", "float32"], ["clip_offset_x", "float32"], ["clip_offset_y", "float32"], ["mode", "uint32"]]
     },
     {
       "stable_id": 853, "registered": false, "name": "scene_dof_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneDofComp",
@@ -228,6 +228,83 @@
       "source": "src/slang/graphics/scene/scene_overlay.frag.slang",
       "stage": "fragment",
       "push_fields": [["view_proj", "float4x4"], ["key_dir_pad", "float4"], ["fill_dir_pad", "float4"]]
+    },
+    {
+      "stable_id": 858, "registered": false, "name": "scene_hdr_mips_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneHdrMipsComp",
+      "source": "src/slang/graphics/scene/scene_hdr_mips.comp.slang",
+      "workgroup_size": [16, 16, 1],
+      "push_fields": [["dst1_width", "uint32"], ["dst1_height", "uint32"], ["mip_count", "uint32"], ["_pad", "uint32"]]
+    },
+    {
+      "stable_id": 859, "registered": false, "name": "scene_light_grid_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneLightGridComp",
+      "source": "src/slang/graphics/scene/scene_light_grid.comp.slang",
+      "workgroup_size": [4, 4, 4],
+      "push_fields": [
+        ["inv_proj", "float4x4"],
+        ["z_near", "float32"],
+        ["z_far", "float32"],
+        ["slice_scale", "float32"],
+        ["light_count", "uint32"],
+        ["is_ortho", "uint32"],
+        ["_pad0", "uint32"],
+        ["_pad1", "uint32"],
+        ["_pad2", "uint32"]
+      ]
+    },
+    {
+      "stable_id": 860, "registered": false, "name": "scene_temporal_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneTemporalComp",
+      "source": "src/slang/graphics/scene/scene_temporal.comp.slang",
+      "workgroup_size": [8, 8, 1],
+      "push_fields": [
+        ["reproject_vp", "float4x4"],
+        ["full_width", "uint32"],
+        ["full_height", "uint32"],
+        ["half_width", "uint32"],
+        ["half_height", "uint32"],
+        ["flags", "uint32"],
+        ["projection_zz", "float32"],
+        ["projection_tz", "float32"],
+        ["projection_zw", "float32"],
+        ["projection_tw", "float32"],
+        ["ss_alpha", "float32"],
+        ["ssr_alpha", "float32"],
+        ["jitter_u", "float32"],
+        ["jitter_v", "float32"]
+      ]
+    },
+    {
+      "stable_id": 861, "registered": false, "name": "scene_taa_comp", "fusion_class": "opaque", "kernel_id": "RenderSceneTaaComp",
+      "source": "src/slang/graphics/scene/scene_taa.comp.slang",
+      "workgroup_size": [8, 8, 1],
+      "push_fields": [
+        ["reproject_vp", "float4x4"],
+        ["width", "uint32"],
+        ["height", "uint32"],
+        ["flags", "uint32"],
+        ["min_alpha", "float32"],
+        ["max_alpha", "float32"],
+        ["sharp_strength", "float32"],
+        ["jitter_u", "float32"],
+        ["jitter_v", "float32"]
+      ]
+    },
+    {
+      "stable_id": 862, "registered": false, "name": "scene_post_comp", "fusion_class": "opaque", "kernel_id": "RenderScenePostComp",
+      "source": "src/slang/graphics/scene/scene_post.comp.slang",
+      "workgroup_size": [8, 8, 1],
+      "push_fields": [["flags", "uint32"], ["exposure", "float32"], ["vignette", "float32"], ["chroma", "float32"], ["occlusion", "float32"], ["projection_x", "float32"], ["projection_y", "float32"], ["projection_zz", "float32"], ["projection_tz", "float32"], ["projection_zw", "float32"], ["projection_tw", "float32"], ["occlusion_radius", "float32"], ["inverse_view_projection", "float4x4"], ["ground", "float4"]]
+    },
+    {
+      "stable_id": 863, "registered": false, "name": "scene_velocity_vert", "fusion_class": "opaque", "kernel_id": "RenderSceneVelocityVert",
+      "source": "src/slang/graphics/scene/scene_velocity.vert.slang",
+      "stage": "vertex",
+      "push_fields": [["cur_vp", "float4x4"], ["prev_unjit_vp", "float4x4"]]
+    },
+    {
+      "stable_id": 864, "registered": false, "name": "scene_velocity_frag", "fusion_class": "opaque", "kernel_id": "RenderSceneVelocityFrag",
+      "source": "src/slang/graphics/scene/scene_velocity.frag.slang",
+      "stage": "fragment",
+      "push_fields": []
     }
   ]
 }

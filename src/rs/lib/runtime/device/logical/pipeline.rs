@@ -51,6 +51,11 @@ pub(crate) enum GraphicsVertexInput {
 	/// Instanced 3D viewport overlay vertex (position, normal, bary) + per-instance
 	/// transform & color binding.
 	OverlayInstanced,
+	/// Per-object rigid & GPU-skinned motion vector vertex input:
+	/// binding 0 = cur_pos (stride 56), binding 1 = prev_pos (stride 56),
+	/// binding 2 = cur_world[3xvec4] (stride 96, INSTANCE),
+	/// binding 3 = prev_world[3xvec4] (stride 96, INSTANCE).
+	VelocityInstanced,
 	/// Vertex-color lit variant: position(0,f3,off0), normal(1,f3,off12),
 	/// color(2,f4,off32) — packed stride 56. The lit shader skips uv attributes
 	/// and reads vertex color at location 2.
@@ -66,11 +71,15 @@ pub(crate) enum GraphicsVertexInput {
 pub(crate) enum GraphicsDepth {
 	/// No depth test or write.
 	Disabled,
-	/// Depth test and write with LESS compare (opaque 3D pass).
+	/// Depth test and write with LESS compare (standard-Z shadow / simple mesh).
 	WriteAndTest,
-	/// Depth test with LESS compare, no write (back-to-front transparent pass).
-	TestOnly,
-	/// Shade the fragment selected by a depth peel, leaving the layer depth intact.
+	/// Depth test and write with GREATER compare (Reverse-Z scene pass).
+	WriteAndTestGreater,
+	/// Depth test and write with GREATER_OR_EQUAL compare (Reverse-Z Z-prepass-compatible opaque PBR).
+	WriteAndTestGeq,
+	/// Depth test with GREATER compare, no write (Reverse-Z back-to-front transparent).
+	TestGreaterOnly,
+	/// Shade the fragment selected by a depth peel or velocity pass, leaving depth intact.
 	TestEqual,
 }
 
@@ -178,6 +187,33 @@ impl GraphicsPipeline {
 			desc,
 			&vert_words,
 			frag_words.as_deref(),
+			false,
+		)
+	}
+
+	/// Create a graphics pipeline with full per-sample shading (`sampleShadingEnable`,
+	/// `minSampleShading = 1.0`) when `desc.samples > 1`, ensuring `FragCoord.z`
+	/// matches hardware MSAA sample depths across drivers.
+	pub(crate) fn create_sample_shaded(
+		device: &std::sync::Arc<vk::Device>,
+		max_push_constants_size: Option<u32>,
+		cache: vk::PipelineCache,
+		desc: &GraphicsPipelineDesc,
+	) -> Result<Self> {
+		let vert_words = decode_spirv_bytes(desc.vertex_spv)?;
+		let frag_words = if desc.fragment_spv.is_empty() {
+			None
+		} else {
+			Some(decode_spirv_bytes(desc.fragment_spv)?)
+		};
+		Self::create_with_words(
+			device,
+			max_push_constants_size,
+			cache,
+			desc,
+			&vert_words,
+			frag_words.as_deref(),
+			desc.samples != vk::SampleCountFlagBits::_1_BIT,
 		)
 	}
 
@@ -198,6 +234,7 @@ impl GraphicsPipeline {
 			desc,
 			&vert_words,
 			Some(fragment_words),
+			false,
 		)
 	}
 
@@ -208,6 +245,7 @@ impl GraphicsPipeline {
 		desc: &GraphicsPipelineDesc,
 		vert_words: &[u32],
 		frag_words: Option<&[u32]>,
+		sample_shading: bool,
 	) -> Result<Self> {
 		let (layout, owns_layout) = match &desc.layout {
 			GraphicsLayoutSource::External(layout) => (*layout, false),
@@ -261,6 +299,7 @@ impl GraphicsPipeline {
 			frag_module,
 			desc,
 			cache,
+			sample_shading,
 		) {
 			Ok(h) => h,
 			Err(e) => {
@@ -303,6 +342,7 @@ fn create_graphics_pipeline_handle(
 	frag_module: Option<vk::ShaderModule>,
 	desc: &GraphicsPipelineDesc,
 	cache: vk::PipelineCache,
+	sample_shading: bool,
 ) -> Result<vk::Pipeline> {
 	let mut stages = Vec::with_capacity(2);
 	stages.push(
@@ -370,12 +410,32 @@ fn create_graphics_pipeline_handle(
 			attribute(1, vk::Format::R32G32B32_SFLOAT, 12),
 			attribute(2, vk::Format::R32G32B32_SFLOAT, 24),
 		],
+		// cur_pos (binding 0), prev_pos (binding 1), cur_world (binding 2), prev_world (binding 3).
+		GraphicsVertexInput::VelocityInstanced => vec![
+			attribute(0, vk::Format::R32G32B32_SFLOAT, 0),
+			attribute(1, vk::Format::R32G32B32_SFLOAT, 0).set_binding(1),
+		],
 	};
 	// Keep the six FP32 vec4 columns in the portable vertex-input limits.
 	let instanced_stride = match desc.vertex {
 		GraphicsVertexInput::OverlayInstanced => OVERLAY_INSTANCE_STRIDE as u32,
 		_ => SURFACE_INSTANCE_STRIDE as u32,
 	};
+	let velocity_bindings = [
+		binding,
+		vk::VertexInputBindingDescription::new()
+			.set_binding(1)
+			.set_stride(56)
+			.set_input_rate(vk::VertexInputRate::VERTEX),
+		vk::VertexInputBindingDescription::new()
+			.set_binding(2)
+			.set_stride(SURFACE_INSTANCE_STRIDE as u32)
+			.set_input_rate(vk::VertexInputRate::INSTANCE),
+		vk::VertexInputBindingDescription::new()
+			.set_binding(3)
+			.set_stride(SURFACE_INSTANCE_STRIDE as u32)
+			.set_input_rate(vk::VertexInputRate::INSTANCE),
+	];
 	let bindings = [
 		binding,
 		vk::VertexInputBindingDescription::new()
@@ -400,13 +460,29 @@ fn create_graphics_pipeline_handle(
 					.push(attribute(3 + column, vk::Format::R32G32B32A32_SFLOAT, column * 16).set_binding(1));
 			}
 		}
+		GraphicsVertexInput::VelocityInstanced => {
+			for column in 0..3 {
+				attributes
+					.push(attribute(2 + column, vk::Format::R32G32B32A32_SFLOAT, column * 16).set_binding(2));
+			}
+			for column in 0..3 {
+				attributes
+					.push(attribute(5 + column, vk::Format::R32G32B32A32_SFLOAT, column * 16).set_binding(3));
+			}
+		}
 		_ => {}
 	}
 	let vertex_input = if attributes.is_empty() {
 		vk::PipelineVertexInputStateCreateInfo::new()
 	} else {
+		let binding_slice: &[vk::VertexInputBindingDescription] =
+			if matches!(desc.vertex, GraphicsVertexInput::VelocityInstanced) {
+				&velocity_bindings
+			} else {
+				&bindings[..if has_instance_binding { 2 } else { 1 }]
+			};
 		vk::PipelineVertexInputStateCreateInfo::new()
-			.set_vertex_binding_descriptions(&bindings[..if has_instance_binding { 2 } else { 1 }])
+			.set_vertex_binding_descriptions(binding_slice)
 			.map_err(Error::from)?
 			.set_vertex_attribute_descriptions(&attributes)
 			.map_err(Error::from)?
@@ -421,25 +497,39 @@ fn create_graphics_pipeline_handle(
 		.set_cull_mode(desc.cull_mode)
 		.set_front_face(vk::FrontFace::COUNTER_CLOCKWISE)
 		.set_line_width(1.0);
-	let multisample =
-		vk::PipelineMultisampleStateCreateInfo::new().set_rasterization_samples(desc.samples);
+	let multisample = {
+		let base =
+			vk::PipelineMultisampleStateCreateInfo::new().set_rasterization_samples(desc.samples);
+		if sample_shading {
+			base
+				.set_sample_shading_enable(u32::from(true))
+				.set_min_sample_shading(1.0)
+		} else {
+			base
+		}
+	};
 
 	let depth_stencil = match desc.depth {
 		GraphicsDepth::Disabled => vk::PipelineDepthStencilStateCreateInfo::new(),
-		GraphicsDepth::WriteAndTest => vk::PipelineDepthStencilStateCreateInfo::new()
+		GraphicsDepth::WriteAndTest
+		| GraphicsDepth::WriteAndTestGreater
+		| GraphicsDepth::WriteAndTestGeq => vk::PipelineDepthStencilStateCreateInfo::new()
 			.set_depth_test_enable(u32::from(true))
 			.set_depth_write_enable(u32::from(true))
-			.set_depth_compare_op(vk::CompareOp::LESS)
+			.set_depth_compare_op(match desc.depth {
+				GraphicsDepth::WriteAndTestGreater => vk::CompareOp::GREATER,
+				GraphicsDepth::WriteAndTestGeq => vk::CompareOp::GREATER_OR_EQUAL,
+				_ => vk::CompareOp::LESS,
+			})
 			.set_min_depth_bounds(0.0)
 			.set_max_depth_bounds(1.0),
-		GraphicsDepth::TestOnly | GraphicsDepth::TestEqual => {
+		GraphicsDepth::TestGreaterOnly | GraphicsDepth::TestEqual => {
 			vk::PipelineDepthStencilStateCreateInfo::new()
 				.set_depth_test_enable(u32::from(true))
 				.set_depth_write_enable(u32::from(false))
-				.set_depth_compare_op(if matches!(desc.depth, GraphicsDepth::TestEqual) {
-					vk::CompareOp::EQUAL
-				} else {
-					vk::CompareOp::LESS
+				.set_depth_compare_op(match desc.depth {
+					GraphicsDepth::TestEqual => vk::CompareOp::EQUAL,
+					_ => vk::CompareOp::GREATER,
 				})
 				.set_min_depth_bounds(0.0)
 				.set_max_depth_bounds(1.0)

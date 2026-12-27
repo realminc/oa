@@ -386,10 +386,20 @@ impl Device {
 	pub(in crate::runtime) fn log_identity(&self) {
 		// Currently always 1 device; the outer block is structured to
 		// accept multiple devices (`,`-separated) when multi-device is added.
+		let sched = crate::runtime::scheduler::TaskScheduler::shared();
+		let topo = sched.topology();
 		crate::log_info!(
 			crate::LogComponent::OWNERSHIP,
 			"oa::Runtime · v{} · Vulkan · 1 device {{",
 			env!("CARGO_PKG_VERSION")
+		);
+		crate::log_info!(
+			crate::LogComponent::RUNTIME,
+			"  host: {} · sched {} fg / {} bg · jit {}",
+			topo.summary(),
+			sched.worker_count(crate::runtime::scheduler::TaskClass::Foreground),
+			sched.worker_count(crate::runtime::scheduler::TaskClass::Background),
+			topo.recommended_jit_workers()
 		);
 		log_compute_device(self, "  ", /* is_last */ true);
 		crate::log_info!(crate::LogComponent::RUNTIME, "}}");
@@ -476,6 +486,28 @@ impl Device {
 		matches!(result, Ok(())) && properties.optimal_tiling_features.contains(required)
 	}
 
+	pub(in crate::runtime) fn optimal_format_supports2(
+		&self,
+		format: vk::Format,
+		required: vk::FormatFeatureFlags2,
+	) -> bool {
+		let mut properties3 = vk::FormatProperties3::new();
+		let mut properties2 = match vk::FormatProperties2::new().push_next(&mut properties3) {
+			Ok(p) => p,
+			Err(_) => return false,
+		};
+		// SAFETY: the physical device and its owning instance are retained by this
+		// Device; `properties2` and chained `properties3` are live for the call.
+		let result = unsafe {
+			self.instance.raw().get_physical_device_format_properties2(
+				self.physical.handle,
+				format,
+				&mut properties2,
+			)
+		};
+		matches!(result, Ok(())) && (properties3.optimal_tiling_features & required) == required
+	}
+
 	/// Lock the pipeline-creation state and return the primary cache handle.
 	///
 	/// The returned guard holds the creation lock for its lifetime; pass
@@ -556,6 +588,51 @@ impl Device {
 			Some(self.physical.limits.max_push_constants_size),
 			cache.raw(),
 			&pipeline::render::scene_post_pipeline_desc(sampler_layout, scene_layout),
+		)
+	}
+
+	/// Create the single-dispatch compute HDR → display resolve pipeline (Wave 4C).
+	pub(in crate::runtime) fn create_scene_post_compute_resolve_pipeline(
+		&self,
+		sampler_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Result<ComputePipeline> {
+		let words = pipeline::decode_spirv_bytes(pipeline::render::SCENE_POST_COMP_SPV)?;
+		let cache = self.pipeline_cache()?;
+		pipeline::ComputePipeline::from_words_with_layouts(
+			std::sync::Arc::clone(&self.logical.handle),
+			&[sampler_layout, scene_layout],
+			&words,
+			pipeline::render::SCENE_POST_COMP_WORKGROUP,
+			self.physical.limits,
+			cache.raw(),
+		)
+	}
+
+	/// Create the depth-EQUAL rigid & GPU-skinned motion vector pipeline (Wave 4D).
+	pub(in crate::runtime) fn create_scene_velocity_pipeline(
+		&self,
+	) -> Result<pipeline::GraphicsPipeline> {
+		let cache = self.pipeline_cache()?;
+		pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::scene_velocity_pipeline_desc(),
+		)
+	}
+
+	/// Create the Reverse-Z depth-only cutout pipeline for translucent DoF depth.
+	pub(in crate::runtime) fn create_scene_dof_depth_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<pipeline::GraphicsPipeline> {
+		let cache = self.pipeline_cache()?;
+		pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::scene_dof_depth_pipeline_desc(layout),
 		)
 	}
 
@@ -711,6 +788,69 @@ impl Device {
 		Ok((descriptors, pipeline))
 	}
 
+	pub(in crate::runtime) fn create_scene_light_grid(
+		&self,
+		set_count: u32,
+	) -> Result<(pipeline::render::SceneLightGridDescriptors, ComputePipeline)> {
+		let descriptors = pipeline::render::SceneLightGridDescriptors::new(
+			std::sync::Arc::clone(&self.logical.handle),
+			set_count,
+		)?;
+		let words = pipeline::decode_spirv_bytes(pipeline::render::SCENE_LIGHT_GRID_SPV)?;
+		let cache = self.pipeline_cache()?;
+		let pipeline = pipeline::ComputePipeline::from_words(
+			std::sync::Arc::clone(&self.logical.handle),
+			descriptors.layout,
+			&words,
+			pipeline::render::SCENE_LIGHT_GRID_WORKGROUP,
+			self.physical.limits,
+			cache.raw(),
+		)?;
+		Ok((descriptors, pipeline))
+	}
+
+	pub(in crate::runtime) fn create_scene_temporal(
+		&self,
+		set_count: u32,
+	) -> Result<(pipeline::render::SceneTemporalDescriptors, ComputePipeline)> {
+		let descriptors = pipeline::render::SceneTemporalDescriptors::new(
+			std::sync::Arc::clone(&self.logical.handle),
+			set_count,
+		)?;
+		let words = pipeline::decode_spirv_bytes(pipeline::render::SCENE_TEMPORAL_SPV)?;
+		let cache = self.pipeline_cache()?;
+		let pipeline = pipeline::ComputePipeline::from_words(
+			std::sync::Arc::clone(&self.logical.handle),
+			descriptors.layout,
+			&words,
+			pipeline::render::SCENE_TEMPORAL_WORKGROUP,
+			self.physical.limits,
+			cache.raw(),
+		)?;
+		Ok((descriptors, pipeline))
+	}
+
+	pub(in crate::runtime) fn create_scene_taa(
+		&self,
+		set_count: u32,
+	) -> Result<(pipeline::render::SceneTaaDescriptors, ComputePipeline)> {
+		let descriptors = pipeline::render::SceneTaaDescriptors::new(
+			std::sync::Arc::clone(&self.logical.handle),
+			set_count,
+		)?;
+		let words = pipeline::decode_spirv_bytes(pipeline::render::SCENE_TAA_SPV)?;
+		let cache = self.pipeline_cache()?;
+		let pipeline = pipeline::ComputePipeline::from_words(
+			std::sync::Arc::clone(&self.logical.handle),
+			descriptors.layout,
+			&words,
+			pipeline::render::SCENE_TAA_WORKGROUP,
+			self.physical.limits,
+			cache.raw(),
+		)?;
+		Ok((descriptors, pipeline))
+	}
+
 	pub(in crate::runtime) fn create_scene_cull(
 		&self,
 		set_count: u32,
@@ -782,6 +922,7 @@ impl Device {
 		let fx_only = [descriptors.fx_layout];
 		let fx_and_scene = [descriptors.fx_layout, scene_layout];
 		let bloom_only = [descriptors.bloom_layout];
+		let hdr_mips_only = [descriptors.hdr_mips_layout];
 		let build =
 			|spv: &[u8], layouts: &[vk::DescriptorSetLayout], wg: [u32; 3]| -> Result<ComputePipeline> {
 				let words = pipeline::decode_spirv_bytes(spv)?;
@@ -795,6 +936,11 @@ impl Device {
 				)
 			};
 		let pipelines = pipeline::render::ScenePostComputePipelines {
+			hdr_mips: build(
+				pipeline::render::SCENE_HDR_MIPS_SPV,
+				&hdr_mips_only,
+				[16, 16, 1],
+			)?,
 			sun_occ: build(pipeline::render::SCENE_SUN_OCC_SPV, &fx_only, [1, 1, 1])?,
 			bloom: build(pipeline::render::SCENE_BLOOM_SPV, &bloom_only, [8, 8, 1])?,
 			ss_lighting: build(
@@ -1093,6 +1239,28 @@ impl Device {
 		)
 	}
 
+	/// Vertex-only `[double_sided, cull_back]` Z-prepass pipelines for dense opaque scenes.
+	pub(in crate::runtime) fn create_scene_z_prepass_pipelines(
+		&self,
+		layout: vk::PipelineLayout,
+		samples: vk::SampleCountFlags,
+	) -> Result<[pipeline::GraphicsPipeline; 2]> {
+		let cache = self.pipeline_cache()?;
+		let double_sided = pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::scene_z_prepass_pipeline_desc(layout, false, samples),
+		)?;
+		let cull_back = pipeline::GraphicsPipeline::create(
+			&self.logical.handle,
+			Some(self.physical.limits.max_push_constants_size),
+			cache.raw(),
+			&pipeline::render::scene_z_prepass_pipeline_desc(layout, true, samples),
+		)?;
+		Ok([double_sided, cull_back])
+	}
+
 	pub(in crate::runtime) fn create_selection_mask_pipeline(
 		&self,
 		layout: vk::PipelineLayout,
@@ -1270,8 +1438,9 @@ impl Device {
 		if common == vk::SampleCountFlagBits::empty() {
 			return None;
 		}
+		// Reverse-Z: closest depth is MAX_BIT (1.0 near -> 0.0 far).
 		let mode = [
-			vk::ResolveModeFlagBits::MIN_BIT,
+			vk::ResolveModeFlagBits::MAX_BIT,
 			vk::ResolveModeFlagBits::SAMPLE_ZERO_BIT,
 		]
 		.into_iter()
@@ -1424,7 +1593,7 @@ impl Device {
 			return None;
 		}
 		let mut key = Vec::with_capacity(24);
-		key.extend_from_slice(b"oa.gfx.scene_post.v1:");
+		key.extend_from_slice(b"oa.gfx.scene_post.v2:");
 		key.extend_from_slice(&post_flags.to_le_bytes());
 		let desc = pipeline::render::scene_post_pipeline_desc(sampler_layout, scene_layout);
 		self.logical.jit.lock().ok()?.admit_graphics_fragment(
@@ -1438,6 +1607,176 @@ impl Device {
 			},
 			&desc,
 		)
+	}
+
+	/// Zero-hitch background uber-to-JIT specialization for `scene_post.comp.slang`.
+	pub(in crate::runtime) fn jit_admit_scene_post_compute_pipeline(
+		&self,
+		post_flags: u32,
+		sampler_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Option<Arc<ComputePipeline>> {
+		if !self.jit_graphics_enabled() {
+			return None;
+		}
+		let mut key = Vec::with_capacity(28);
+		key.extend_from_slice(b"oa.comp.scene_post.v2:");
+		key.extend_from_slice(&post_flags.to_le_bytes());
+		let sig = 0x504f_5354_0000_0000_u64 ^ u64::from(post_flags);
+		match self.logical.jit.lock().ok()?.admit_render_compute(
+			self,
+			sig,
+			key,
+			pipeline::render::SCENE_POST_COMP_WORKGROUP,
+			&[sampler_layout, scene_layout],
+			|| {
+				format!(
+					"#define OA_SCENE_POST_COMPUTE\n#define OA_SPECIALIZED_POST_FLAGS {post_flags}u\n{}",
+					pipeline::render::SCENE_POST_JIT_SOURCE
+				)
+			},
+		) {
+			logical::specialization::RenderComputeAdmission::Fused { pipeline, .. } => Some(pipeline),
+			logical::specialization::RenderComputeAdmission::Split { .. } => None,
+		}
+	}
+
+	/// Request a background JIT-specialized `surface` fragment pipeline for an
+	/// editor node-graph material. `statements` splice into the
+	/// `OA_MATERIAL_GRAPH` block of the flattened surface fragment source and
+	/// compose with `OA_SPECIALIZED_SURFACE_FLAGS` (`feat_flags`) so unused
+	/// display modes, inactive PBR lobes, and `discard` paths are dead-code
+	/// eliminated identically to standard materials (preserving Hardware
+	/// Early-Z on opaque graph materials).
+	#[allow(clippy::too_many_arguments)]
+	pub(in crate::runtime) fn jit_admit_surface_graph(
+		&self,
+		feat_flags: u32,
+		statements: &str,
+		cull_back: bool,
+		mrt: bool,
+		blend: bool,
+		samples: vk::SampleCountFlags,
+		scene_layout: vk::DescriptorSetLayout,
+		surface_layout: vk::PipelineLayout,
+	) -> Option<Arc<pipeline::GraphicsPipeline>> {
+		if !self.jit_graphics_enabled() {
+			return None;
+		}
+		let mut key = Vec::with_capacity(statements.len() + 56);
+		key.extend_from_slice(b"oa.gfx.surface_graph.v4:");
+		key.push(u8::from(cull_back));
+		key.push(u8::from(mrt));
+		key.push(u8::from(blend));
+		key.extend_from_slice(&samples.as_raw().to_le_bytes());
+		key.extend_from_slice(&feat_flags.to_le_bytes());
+		key.extend_from_slice(statements.as_bytes());
+		let mut desc = if blend {
+			pipeline::render::surface_blend_pipeline_desc(surface_layout)
+		} else if mrt {
+			pipeline::render::surface_mrt_pipeline_desc(surface_layout, cull_back)
+		} else if cull_back {
+			pipeline::render::surface_cull_pipeline_desc(surface_layout)
+		} else {
+			pipeline::render::surface_pipeline_desc(scene_layout)
+		};
+		desc.samples = samples;
+		let statements = statements.to_owned();
+		let mrt_define = if mrt && !blend {
+			"#define SURFACE_MRT_GBUFFER 1\n"
+		} else {
+			""
+		};
+		self.logical.jit.lock().ok()?.admit_graphics_fragment(
+			self,
+			key,
+			move || {
+				format!(
+					"{mrt_define}#define OA_SPECIALIZED_SURFACE_FLAGS {feat_flags}u\n#define OA_MATERIAL_GRAPH 1\n{}",
+					pipeline::render::SURFACE_JIT_SOURCE
+						.replace(pipeline::render::SURFACE_GRAPH_MARKER, &statements)
+				)
+			},
+			&desc,
+		)
+	}
+
+	/// Request a background JIT-specialized `surface` fragment pipeline for a
+	/// standard (non-graph) material keyed by its active feature bitmask
+	/// (`OA_SPECIALIZED_SURFACE_FLAGS`). Dead-code-eliminates inactive display
+	/// modes, shading lobes (coat/sheen/anisotropy/transmission/SSS/World GI),
+	/// and `discard` paths to shrink VGPR pressure and restore Hardware Early-Z.
+	#[allow(clippy::too_many_arguments)]
+	pub(in crate::runtime) fn jit_admit_surface_features(
+		&self,
+		feat_flags: u32,
+		cull_back: bool,
+		mrt: bool,
+		blend: bool,
+		samples: vk::SampleCountFlags,
+		scene_layout: vk::DescriptorSetLayout,
+		surface_layout: vk::PipelineLayout,
+	) -> Option<Arc<pipeline::GraphicsPipeline>> {
+		if !self.jit_graphics_enabled() {
+			return None;
+		}
+		let mut key = Vec::with_capacity(40);
+		key.extend_from_slice(b"oa.gfx.surface_feat.v2:");
+		key.push(u8::from(cull_back));
+		key.push(u8::from(mrt));
+		key.push(u8::from(blend));
+		key.extend_from_slice(&samples.as_raw().to_le_bytes());
+		key.extend_from_slice(&feat_flags.to_le_bytes());
+		let mut desc = if blend {
+			pipeline::render::surface_blend_pipeline_desc(surface_layout)
+		} else if mrt {
+			pipeline::render::surface_mrt_pipeline_desc(surface_layout, cull_back)
+		} else if cull_back {
+			pipeline::render::surface_cull_pipeline_desc(surface_layout)
+		} else {
+			pipeline::render::surface_pipeline_desc(scene_layout)
+		};
+		desc.samples = samples;
+		let mrt_define = if mrt && !blend {
+			"#define SURFACE_MRT_GBUFFER 1\n"
+		} else {
+			""
+		};
+		self.logical.jit.lock().ok()?.admit_graphics_fragment(
+			self,
+			key,
+			move || {
+				format!(
+					"{mrt_define}#define OA_SPECIALIZED_SURFACE_FLAGS {feat_flags}u\n{}",
+					pipeline::render::SURFACE_JIT_SOURCE
+				)
+			},
+			&desc,
+		)
+	}
+
+	/// True while any graphics shader specialization is still compiling or
+	/// waiting to be published on the next frame.
+	pub(in crate::runtime) fn has_pending_graphics_jit(&self) -> bool {
+		let census = self.fusion_census();
+		self
+			.logical
+			.jit
+			.lock()
+			.ok()
+			.is_some_and(|mut jit| jit.has_pending_graphics_jit(census))
+	}
+
+	/// True when a background graphics shader compile has finished and is
+	/// ready to be promoted into a live pipeline on the next frame submit.
+	pub(in crate::runtime) fn has_ready_graphics_jit(&self) -> bool {
+		let census = self.fusion_census();
+		self
+			.logical
+			.jit
+			.lock()
+			.ok()
+			.is_some_and(|mut jit| jit.has_ready_graphics_jit(census))
 	}
 
 	/// Closed-loop autotuned OA DNA admission for halo-tiled `groupshared`
@@ -1454,10 +1793,11 @@ impl Device {
 		if !self.jit_graphics_enabled() {
 			return None;
 		}
-		let spec = crate::runtime::dna::render_fusion::FusedSsSpec::from_params(
+		let spec = crate::runtime::dna::render_fusion::FusedSsSpec::from_params_with_f16(
 			flags,
 			ao_softness,
 			self.physical.limits.max_compute_shared_memory_size,
+			self.physical.features.shader_float16,
 		)?;
 		let signature = spec.route_signature(half_width, half_height);
 		let key = spec.artifact_key();
@@ -2374,60 +2714,58 @@ impl Device {
 				.collect::<Vec<_>>();
 			let next = std::sync::atomic::AtomicUsize::new(0);
 			let worker_failures = Mutex::new(Vec::<(KernelId, Error)>::new());
-			let next_ref = &next;
-			let failures_ref = &worker_failures;
-			let jobs = &jobs;
 			let pipelines = &self.logical.pipelines;
 			let limits = self.physical.limits;
-			let device = &device;
-			std::thread::scope(|scope| {
-				for worker_cache in &worker_caches {
-					scope.spawn(move || {
-						let cache = worker_cache
-							.as_ref()
-							.map_or(vk::PipelineCache::NULL, pipeline::PipelineCache::raw);
-						loop {
-							let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-							let Some((kernel, artifact, layout)) = jobs.get(index) else {
-								break;
-							};
-							let Some(Some(slot)) = pipelines.get(kernel.index()) else {
-								continue;
-							};
-							if slot.get().is_some() {
-								continue;
+			let scheduler = crate::runtime::scheduler::TaskScheduler::shared();
+			scheduler.parallel_for(
+				crate::runtime::scheduler::TaskClass::Background,
+				worker_caches.len(),
+				1,
+				|worker_idx| {
+					let cache = worker_caches[worker_idx]
+						.as_ref()
+						.map_or(vk::PipelineCache::NULL, pipeline::PipelineCache::raw);
+					loop {
+						let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+						let Some((kernel, artifact, layout)) = jobs.get(index) else {
+							break;
+						};
+						let Some(Some(slot)) = pipelines.get(kernel.index()) else {
+							continue;
+						};
+						if slot.get().is_some() {
+							continue;
+						}
+						// A corrupt or incompatible worker cache must not make
+						// the shader unloadable; retry this pipeline uncached
+						// without mutating the shared primary cache.
+						let created =
+							ComputePipeline::new(Arc::clone(&device), *layout, artifact, limits, cache).or_else(
+								|_| {
+									ComputePipeline::new(
+										Arc::clone(&device),
+										*layout,
+										artifact,
+										limits,
+										vk::PipelineCache::NULL,
+									)
+								},
+							);
+						match created {
+							Ok(pipeline) => {
+								if let Err(mut duplicate) = slot.set(pipeline) {
+									duplicate.destroy(&device);
+								}
 							}
-							// A corrupt or incompatible worker cache must not make
-							// the shader unloadable; retry this pipeline uncached
-							// without mutating the shared primary cache.
-							let created =
-								ComputePipeline::new(Arc::clone(device), *layout, artifact, limits, cache).or_else(
-									|_| {
-										ComputePipeline::new(
-											Arc::clone(device),
-											*layout,
-											artifact,
-											limits,
-											vk::PipelineCache::NULL,
-										)
-									},
-								);
-							match created {
-								Ok(pipeline) => {
-									if let Err(mut duplicate) = slot.set(pipeline) {
-										duplicate.destroy(device);
-									}
-								}
-								Err(error) => {
-									let _ = failures_ref
-										.lock()
-										.map(|mut failures| failures.push((*kernel, error)));
-								}
+							Err(error) => {
+								let _ = worker_failures
+									.lock()
+									.map(|mut failures| failures.push((*kernel, error)));
 							}
 						}
-					});
-				}
-			});
+					}
+				},
+			);
 			// Merge only after every worker has joined; sources and destination
 			// are then externally synchronized for vkMergePipelineCaches.
 			let creation = self
@@ -3147,6 +3485,143 @@ impl Device {
 	/// barrier between them; both nodes resolve to the graphics family, so
 	/// the frame records into one command buffer and retires under the
 	/// single submission event.
+	#[inline(never)]
+	fn plan_live_scene_render_graph(
+		&self,
+		target: &RenderTarget,
+		post: &ScenePostDraw,
+		has_async_compute: bool,
+	) -> crate::runtime::graph::render_graph::RenderGraphPlan {
+		use crate::runtime::graph::render_graph::{
+			ImageAccess, ImageSubresourceKey, RenderGraphPlan, RenderPassDesc,
+		};
+		let compute_q = if has_async_compute {
+			QueueAffinity::Compute
+		} else {
+			QueueAffinity::Graphics
+		};
+		let mut passes = Vec::with_capacity(8);
+		let hdr = ImageSubresourceKey::color(target.hdr_image.as_raw(), 0, target.hdr_mip_levels);
+		let depth = ImageSubresourceKey::depth(target.depth_image.as_raw());
+		let color = ImageSubresourceKey::color(target.color_image.as_raw(), 0, 1);
+
+		if let Some((_, ref map)) = target.shadow
+			&& post.shadow.is_some()
+		{
+			passes.push(RenderPassDesc {
+				name: "shadow_cascades",
+				queue: QueueAffinity::Graphics,
+				reads: Vec::new(),
+				writes: vec![(
+					ImageSubresourceKey::depth(map.image.as_raw()),
+					ImageAccess::depth_attachment_write(true),
+				)],
+				side_effect: false,
+			});
+		}
+		passes.push(RenderPassDesc {
+			name: "scene_main_raster",
+			queue: QueueAffinity::Graphics,
+			reads: target
+				.shadow
+				.as_ref()
+				.filter(|_| post.shadow.is_some())
+				.map(|(_, map)| {
+					vec![(
+						ImageSubresourceKey::depth(map.image.as_raw()),
+						ImageAccess::depth_sampled_read(
+							vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+								| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+						),
+					)]
+				})
+				.unwrap_or_default(),
+			writes: vec![
+				(hdr, ImageAccess::color_attachment_write(true)),
+				(depth, ImageAccess::depth_attachment_write(true)),
+			],
+			side_effect: post.pick.is_some(),
+		});
+		if post.post_compute.is_some() {
+			passes.push(RenderPassDesc {
+				name: "scene_post_compute",
+				queue: compute_q,
+				reads: vec![
+					(
+						hdr,
+						ImageAccess::sampled_read(vk::PipelineStageFlags2::from_raw(
+							vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT.as_raw(),
+						)),
+					),
+					(
+						depth,
+						ImageAccess::depth_sampled_read(vk::PipelineStageFlags2::from_raw(
+							vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT.as_raw(),
+						)),
+					),
+				],
+				writes: Vec::new(),
+				side_effect: true,
+			});
+		}
+		let resolve_dst = post.taa.map_or(color, |t| {
+			ImageSubresourceKey::color(t.staging_image.as_raw(), 0, 1)
+		});
+		let resolve_is_comp = post.post_compute_resolve.is_some();
+		let resolve_stage = vk::PipelineStageFlags2::from_raw(if resolve_is_comp {
+			vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT.as_raw()
+		} else {
+			vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT.as_raw()
+		});
+		passes.push(RenderPassDesc {
+			name: if resolve_is_comp {
+				"scene_post_compute_resolve"
+			} else {
+				"scene_post_fragment_resolve"
+			},
+			queue: if resolve_is_comp {
+				compute_q
+			} else {
+				QueueAffinity::Graphics
+			},
+			reads: vec![
+				(hdr, ImageAccess::sampled_read(resolve_stage)),
+				(depth, ImageAccess::depth_sampled_read(resolve_stage)),
+			],
+			writes: vec![(
+				resolve_dst,
+				if resolve_is_comp {
+					ImageAccess::compute_storage_write(true)
+				} else {
+					ImageAccess::color_attachment_write(true)
+				},
+			)],
+			side_effect: false,
+		});
+		if let Some(taa) = post.taa {
+			let comp_stage =
+				vk::PipelineStageFlags2::from_raw(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT.as_raw());
+			passes.push(RenderPassDesc {
+				name: "scene_taa",
+				queue: compute_q,
+				reads: vec![
+					(
+						ImageSubresourceKey::color(taa.staging_image.as_raw(), 0, 1),
+						ImageAccess::sampled_read(comp_stage),
+					),
+					(depth, ImageAccess::depth_sampled_read(comp_stage)),
+				],
+				writes: vec![(color, ImageAccess::compute_storage_write(true))],
+				side_effect: false,
+			});
+		}
+		let mut initial_layouts = std::collections::BTreeMap::new();
+		initial_layouts.insert((target.color_image.as_raw(), 0), target.color_layout);
+		initial_layouts.insert((target.hdr_image.as_raw(), 0), target.hdr_layout);
+		RenderGraphPlan::compile(&passes, &[target.color_image.as_raw()], &initial_layouts)
+	}
+
+	#[allow(clippy::too_many_arguments)]
 	pub(in crate::runtime) fn record_scene_frame(
 		self: &Arc<Self>,
 		target: &mut RenderTarget,
@@ -3166,7 +3641,7 @@ impl Device {
 		post: &ScenePostDraw,
 		transform: Option<&SceneTransformDispatch>,
 		skinning: Option<&SceneSkinningDispatch>,
-	) -> Result<RecordedCommandBuffer> {
+	) -> Result<logical::command::RecordedBatch> {
 		if let Some((samples, _)) = post.multisample {
 			target.ensure_multisample(samples)?;
 		}
@@ -3230,6 +3705,18 @@ impl Device {
 				image: attachment.image,
 				view: attachment.view,
 			};
+		let has_dedicated_async_compute = self
+			.physical
+			.graphics_queue_family
+			.is_some_and(|gfx_fam| gfx_fam != self.physical.compute_queue_family);
+		let pre_compute_queue = if has_dedicated_async_compute {
+			QueueAffinity::Compute
+		} else {
+			QueueAffinity::Graphics
+		};
+		let _live_rg_plan =
+			self.plan_live_scene_render_graph(target, post, has_dedicated_async_compute);
+		debug_assert!(!_live_rg_plan.live_passes.is_empty());
 		let mut nodes = Vec::with_capacity(
 			2 + transform.map_or(0, |t| (t.max_depth + 1) as usize) + usize::from(skinning.is_some()),
 		);
@@ -3241,7 +3728,7 @@ impl Device {
 				push_data[8..12].copy_from_slice(&depth.to_le_bytes());
 				nodes.push(GraphNode::CustomCompute(CustomComputeNode {
 					operation: "scene_instance_transform",
-					queue: QueueAffinity::Graphics,
+					queue: pre_compute_queue,
 					pipeline: transform.pipeline.raw(),
 					pipeline_layout: transform.pipeline.layout(),
 					descriptor_set: transform.descriptor_set,
@@ -3272,7 +3759,7 @@ impl Device {
 		if let Some(skinning) = skinning {
 			nodes.push(GraphNode::CustomCompute(CustomComputeNode {
 				operation: "scene_skeletal_skinning",
-				queue: QueueAffinity::Graphics,
+				queue: pre_compute_queue,
 				pipeline: skinning.pipeline.raw(),
 				pipeline_layout: skinning.pipeline.layout(),
 				descriptor_set: skinning.descriptor_set,
@@ -3352,6 +3839,7 @@ impl Device {
 			hdr_view: target.hdr_view,
 			hdr_mip_levels: target.hdr_mip_levels,
 			hdr_mips: post.hdr_mips && target.hdr_mip_levels > 1,
+			hdr_mips_compute: post.hdr_mips_compute,
 			color_readback: post.color_readback,
 			selection_image: target.selection.image,
 			selection_view: target.selection.view,
@@ -3405,6 +3893,8 @@ impl Device {
 				.zip(target.gbuffer.as_ref())
 				.map(|(pipeline, attachments)| (pipeline, attachments.each_ref().map(scene_attachment))),
 			mrt_pipelines: post.mrt_pipelines,
+			z_prepass: post.z_prepass,
+			material_graph_pipelines: post.material_graph_pipelines.clone(),
 			dof_depth: post
 				.dof_depth_pipeline
 				.zip(target.dof_depth.as_ref())
@@ -3412,40 +3902,56 @@ impl Device {
 			dof_reuse_peel_depth: post.dof_reuse_peel_depth,
 			post_pipeline: post.pipeline,
 			post_pipeline_layout: post.pipeline_layout,
+			post_compute_resolve: post.post_compute_resolve,
 			post_descriptor_set: post.descriptor_set,
 			post_push_data: post.push_data.clone(),
 			hiz: post.hiz.clone(),
 			cull: post.cull.clone(),
+			light_grid: post.light_grid,
 			exposure: post.exposure.clone(),
 			post_compute,
+			taa: post.taa,
+			velocity: post.velocity,
 		})));
 		let graph = ExecutableGraph::from_nodes(nodes, QueueFamilies::from_physical(self.physical()))?;
-		let mut result = self.record_graph_range(&graph, 0..graph.nodes().len(), None, None);
-		if let Ok(ref mut recorded) = result {
-			if let Some(timings) = ss_timings {
-				recorded.attach_route_timings(Arc::clone(&timings));
-				self.jit_observe_timings(timings);
+		let families = graph.node_families();
+		let mut batch = logical::command::RecordedBatch::new(self);
+		let mut start = 0;
+		while start < families.len() {
+			let fam = families[start];
+			let mut end = start + 1;
+			while end < families.len() && families[end] == fam {
+				end += 1;
 			}
-			target.color_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-			target.hdr_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-			target.selection_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-			target.set_pick_has_data(post.pick.is_some());
-			if post.gbuffer_pipeline.is_some() && target.gbuffer.is_some() {
-				target.gbuffer_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-			}
-			if post.hiz.is_some()
-				&& let Some(hiz) = target.hiz_mut()
+			let mut recorded = self.record_graph_range(&graph, start..end, None, None)?;
+			if end == families.len()
+				&& let Some(ref timings) = ss_timings
 			{
-				hiz.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+				recorded.attach_route_timings(Arc::clone(timings));
+				self.jit_observe_timings(Arc::clone(timings));
 			}
-			if post.post_compute.is_some()
-				&& let Some(pc) = target.post_compute_mut()
-			{
-				pc.fx_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-				pc.bloom_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
-			}
+			batch.push(recorded);
+			start = end;
 		}
-		result
+		target.color_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+		target.hdr_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+		target.selection_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+		target.set_pick_has_data(post.pick.is_some());
+		if post.gbuffer_pipeline.is_some() && target.gbuffer.is_some() {
+			target.gbuffer_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+		}
+		if post.hiz.is_some()
+			&& let Some(hiz) = target.hiz_mut()
+		{
+			hiz.layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+		}
+		if post.post_compute.is_some()
+			&& let Some(pc) = target.post_compute_mut()
+		{
+			pc.fx_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+			pc.bloom_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+		}
+		Ok(batch)
 	}
 
 	/// Build the conservative max-depth Hi-Z pyramid (`R32_SFLOAT`, full mip chain)
@@ -3493,17 +3999,18 @@ impl Device {
 				.map_err(Error::from)?;
 			self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, hiz.pipeline)?;
 		}
-		for (mip, step) in hiz.steps.iter().enumerate() {
-			let mut push = [0u8; 20];
+		for step in &hiz.steps {
+			let mut push = [0u8; 24];
 			push[0..4].copy_from_slice(&step.src_width.to_le_bytes());
 			push[4..8].copy_from_slice(&step.src_height.to_le_bytes());
 			push[8..12].copy_from_slice(&step.dst_width.to_le_bytes());
 			push[12..16].copy_from_slice(&step.dst_height.to_le_bytes());
-			push[16..20].copy_from_slice(&u32::from(mip == 0).to_le_bytes());
+			push[16..20].copy_from_slice(&u32::from(step.base_mip == 0).to_le_bytes());
+			push[20..24].copy_from_slice(&step.mip_count.to_le_bytes());
 			let mip_range = vk::ImageSubresourceRange::new()
 				.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-				.set_base_mip_level(mip as u32)
-				.set_level_count(1)
+				.set_base_mip_level(step.base_mip)
+				.set_level_count(step.mip_count)
 				.set_layer_count(1);
 			let to_sampled = [vk::ImageMemoryBarrier2::new()
 				.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
@@ -3532,8 +4039,8 @@ impl Device {
 				)?;
 				self.cmd_dispatch(
 					cmd,
-					step.dst_width.div_ceil(8),
-					step.dst_height.div_ceil(8),
+					step.dst_width.div_ceil(16),
+					step.dst_height.div_ceil(16),
 					1,
 				)?;
 				self
@@ -3548,6 +4055,1296 @@ impl Device {
 					)
 					.map_err(Error::from)?;
 			}
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
+	#[allow(clippy::too_many_arguments)]
+	fn record_scene_velocity(
+		&self,
+		cmd: vk::CommandBuffer,
+		vel: logical::SceneVelocityRender,
+		depth_image: vk::Image,
+		depth_view: vk::ImageView,
+		vertex_buffers: [vk::Buffer; 2],
+		index_buffer: vk::Buffer,
+		draws: &[SceneDrawCmd],
+		width: u32,
+		height: u32,
+		color_range: vk::ImageSubresourceRange,
+		depth_range: vk::ImageSubresourceRange,
+	) -> Result<()> {
+		let pre = [
+			vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+				.set_old_layout(vk::ImageLayout::UNDEFINED)
+				.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+				.set_image(vel.velocity_image)
+				.set_subresource_range(color_range),
+			vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(
+					vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
+						| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT,
+				)
+				.set_src_access_mask(vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+				.set_dst_stage_mask(
+					vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
+						| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT,
+				)
+				.set_dst_access_mask(vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_READ_BIT)
+				.set_old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+				.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+				.set_image(depth_image)
+				.set_subresource_range(depth_range),
+		];
+		let vel_att = vk::RenderingAttachmentInfo::new()
+			.set_image_view(vel.velocity_view)
+			.set_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+			.set_load_op(vk::AttachmentLoadOp::CLEAR)
+			.set_store_op(vk::AttachmentStoreOp::STORE)
+			.set_clear_value(vk::ClearValue {
+				color: vk::ClearColorValue {
+					float32: [-10.0, -10.0, 0.0, 0.0],
+				},
+			});
+		let vel_depth_att = vk::RenderingAttachmentInfo::new()
+			.set_image_view(depth_view)
+			.set_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+			.set_load_op(vk::AttachmentLoadOp::LOAD)
+			.set_store_op(vk::AttachmentStoreOp::STORE);
+		let info = vk::RenderingInfo::new()
+			.set_render_area(vk::Rect2D {
+				offset: vk::Offset2D::new(),
+				extent: vk::Extent2D { width, height },
+			})
+			.set_layer_count(1)
+			.set_color_attachments(std::slice::from_ref(&vel_att))
+			.map_err(Error::from)?
+			.set_depth_attachment(&vel_depth_att);
+		let viewport = vk::Viewport {
+			x: 0.0,
+			y: 0.0,
+			width: width as f32,
+			height: height as f32,
+			min_depth: 0.0,
+			max_depth: 1.0,
+		};
+		let scissor = vk::Rect2D {
+			offset: vk::Offset2D::new(),
+			extent: vk::Extent2D { width, height },
+		};
+		unsafe {
+			self
+				.logical
+				.sync_commands
+				.pipeline_barrier(
+					&self.logical.handle,
+					cmd,
+					&(vk::DependencyInfo::new()
+						.set_image_memory_barriers(&pre)
+						.map_err(Error::from)?),
+				)
+				.map_err(Error::from)?;
+			self
+				.logical
+				.rendering_commands
+				.begin(&self.logical.handle, cmd, &info)?;
+			self.cmd_set_viewport(cmd, 0, &[viewport])?;
+			self.cmd_set_scissor(cmd, 0, &[scissor])?;
+			self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, vel.pipeline)?;
+			self.cmd_push_constants(
+				cmd,
+				vel.pipeline_layout,
+				vk::ShaderStageFlagBits::VERTEX_BIT,
+				0,
+				&vel.push_data,
+			)?;
+			self.cmd_bind_vertex_buffers(
+				cmd,
+				0,
+				&[
+					vertex_buffers[0],
+					vel.prev_vertex_buffer,
+					vertex_buffers[1],
+					vel.prev_instance_buffer,
+				],
+				&[0, 0, 0, 0],
+			)?;
+			self.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32)?;
+			for draw in draws.iter().filter(|d| !d.is_blend && d.camera_visible) {
+				self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, draw.instance)?;
+			}
+			self
+				.logical
+				.rendering_commands
+				.end(&self.logical.handle, cmd)?;
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
+	fn record_scene_motion_snapshots(
+		&self,
+		cmd: vk::CommandBuffer,
+		vel: logical::SceneVelocityPass,
+		vertex_buffers: [vk::Buffer; 2],
+	) -> Result<()> {
+		let mut pre_barriers = Vec::with_capacity(2);
+		let mut post_barriers = Vec::with_capacity(2);
+		if let Some((dst_inst, bytes)) = vel.snapshot_instances
+			&& bytes > 0
+		{
+			pre_barriers.push(
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::VERTEX_ATTRIBUTE_INPUT_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::VERTEX_ATTRIBUTE_READ_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+					.set_buffer(dst_inst)
+					.set_offset(0)
+					.set_size(bytes),
+			);
+			post_barriers.push(
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::VERTEX_ATTRIBUTE_INPUT_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::VERTEX_ATTRIBUTE_READ_BIT)
+					.set_buffer(dst_inst)
+					.set_offset(0)
+					.set_size(bytes),
+			);
+		}
+		if let Some((dst_vb, bytes)) = vel.snapshot_vertices
+			&& bytes > 0
+		{
+			pre_barriers.push(
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::VERTEX_ATTRIBUTE_INPUT_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::VERTEX_ATTRIBUTE_READ_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+					.set_buffer(dst_vb)
+					.set_offset(0)
+					.set_size(bytes),
+			);
+			post_barriers.push(
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::VERTEX_ATTRIBUTE_INPUT_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::VERTEX_ATTRIBUTE_READ_BIT)
+					.set_buffer(dst_vb)
+					.set_offset(0)
+					.set_size(bytes),
+			);
+		}
+		if pre_barriers.is_empty() {
+			return Ok(());
+		}
+		unsafe {
+			self
+				.logical
+				.sync_commands
+				.pipeline_barrier(
+					&self.logical.handle,
+					cmd,
+					&(vk::DependencyInfo::new()
+						.set_buffer_memory_barriers(&pre_barriers)
+						.map_err(Error::from)?),
+				)
+				.map_err(Error::from)?;
+			if let Some((dst_inst, bytes)) = vel.snapshot_instances
+				&& bytes > 0
+			{
+				self.cmd_copy_buffer(
+					cmd,
+					vertex_buffers[1],
+					dst_inst,
+					&[vk::BufferCopy::new().set_size(bytes)],
+				)?;
+			}
+			if let Some((dst_vb, bytes)) = vel.snapshot_vertices
+				&& bytes > 0
+			{
+				self.cmd_copy_buffer(
+					cmd,
+					vertex_buffers[0],
+					dst_vb,
+					&[vk::BufferCopy::new().set_size(bytes)],
+				)?;
+			}
+			self
+				.logical
+				.sync_commands
+				.pipeline_barrier(
+					&self.logical.handle,
+					cmd,
+					&(vk::DependencyInfo::new()
+						.set_buffer_memory_barriers(&post_barriers)
+						.map_err(Error::from)?),
+				)
+				.map_err(Error::from)?;
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
+	#[allow(clippy::too_many_arguments)]
+	fn record_scene_post_compute_resolve(
+		&self,
+		cmd: vk::CommandBuffer,
+		pipeline: vk::Pipeline,
+		layout: vk::PipelineLayout,
+		post_descriptor_set: vk::DescriptorSet,
+		scene_set: vk::DescriptorSet,
+		push_data: &[u8],
+		width: u32,
+		height: u32,
+	) -> Result<()> {
+		unsafe {
+			self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline)?;
+			self.cmd_bind_descriptor_sets(
+				cmd,
+				vk::PipelineBindPoint::COMPUTE,
+				layout,
+				0,
+				&[post_descriptor_set, scene_set],
+				&[],
+			)?;
+			self.cmd_push_constants(
+				cmd,
+				layout,
+				vk::ShaderStageFlagBits::COMPUTE_BIT,
+				0,
+				push_data,
+			)?;
+			self.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1)?;
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
+	fn record_scene_taa(
+		&self,
+		cmd: vk::CommandBuffer,
+		taa: &logical::SceneTaaPass,
+		staging_from_compute: bool,
+		width: u32,
+		height: u32,
+		color_range: vk::ImageSubresourceRange,
+	) -> Result<()> {
+		let mut pre_barriers = Vec::with_capacity(3);
+		let (stg_stage, stg_access, stg_old_layout) = if staging_from_compute {
+			(
+				vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+				vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+				vk::ImageLayout::GENERAL,
+			)
+		} else {
+			(
+				vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT,
+				vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
+				vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+			)
+		};
+		pre_barriers.push(
+			vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(stg_stage)
+				.set_src_access_mask(stg_access)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+				.set_old_layout(stg_old_layout)
+				.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+				.set_image(taa.staging_image)
+				.set_subresource_range(color_range),
+		);
+		let prev_undef = taa.prev_history_layout == vk::ImageLayout::UNDEFINED;
+		pre_barriers.push(
+			vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(if prev_undef {
+					vk::PipelineStageFlags2::empty()
+				} else {
+					vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+				})
+				.set_src_access_mask(if prev_undef {
+					vk::AccessFlags2::empty()
+				} else {
+					vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT
+				})
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+				.set_old_layout(taa.prev_history_layout)
+				.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+				.set_image(taa.prev_history_image)
+				.set_subresource_range(color_range),
+		);
+		pre_barriers.push(
+			vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_src_access_mask(
+					vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+						| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+				)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+				.set_old_layout(vk::ImageLayout::UNDEFINED)
+				.set_new_layout(vk::ImageLayout::GENERAL)
+				.set_image(taa.out_history_image)
+				.set_subresource_range(color_range),
+		);
+		unsafe {
+			self
+				.logical
+				.sync_commands
+				.pipeline_barrier(
+					&self.logical.handle,
+					cmd,
+					&(vk::DependencyInfo::new()
+						.set_image_memory_barriers(&pre_barriers)
+						.map_err(Error::from)?),
+				)
+				.map_err(Error::from)?;
+			self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, taa.pipeline)?;
+			self.cmd_bind_descriptor_sets(
+				cmd,
+				vk::PipelineBindPoint::COMPUTE,
+				taa.pipeline_layout,
+				0,
+				&[taa.descriptor_set],
+				&[],
+			)?;
+			self.cmd_push_constants(
+				cmd,
+				taa.pipeline_layout,
+				vk::ShaderStageFlagBits::COMPUTE_BIT,
+				0,
+				&taa.push_data,
+			)?;
+			self.cmd_dispatch(cmd, width.div_ceil(8), height.div_ceil(8), 1)?;
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
+	fn record_scene_light_grid(
+		&self,
+		cmd: vk::CommandBuffer,
+		lg: logical::SceneLightGridPass,
+	) -> Result<()> {
+		let pre_lg = [vk::BufferMemoryBarrier2::new()
+			.set_src_stage_mask(vk::PipelineStageFlagBits2::TRANSFER_BIT)
+			.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+			.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+			.set_dst_access_mask(
+				vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+					| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+			)
+			.set_buffer(lg.grid_buffer)
+			.set_offset(0)
+			.set_size(8)];
+		let post_lg = [
+			vk::BufferMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+				.set_buffer(lg.grid_buffer)
+				.set_offset(0)
+				.set_size(vk::WHOLE_SIZE),
+			vk::BufferMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+				.set_buffer(lg.indices_buffer)
+				.set_offset(0)
+				.set_size(vk::WHOLE_SIZE),
+		];
+		unsafe {
+			self.cmd_fill_buffer(cmd, lg.grid_buffer, 0, 8, 0)?;
+			self
+				.logical
+				.sync_commands
+				.pipeline_barrier(
+					&self.logical.handle,
+					cmd,
+					&(vk::DependencyInfo::new()
+						.set_buffer_memory_barriers(&pre_lg)
+						.map_err(Error::from)?),
+				)
+				.map_err(Error::from)?;
+			self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, lg.pipeline)?;
+			self.cmd_bind_descriptor_sets(
+				cmd,
+				vk::PipelineBindPoint::COMPUTE,
+				lg.pipeline_layout,
+				0,
+				&[lg.descriptor_set],
+				&[],
+			)?;
+			self.cmd_push_constants(
+				cmd,
+				lg.pipeline_layout,
+				vk::ShaderStageFlagBits::COMPUTE_BIT,
+				0,
+				&lg.push_data,
+			)?;
+			self.cmd_dispatch(cmd, 4, 3, 6)?;
+			self
+				.logical
+				.sync_commands
+				.pipeline_barrier(
+					&self.logical.handle,
+					cmd,
+					&(vk::DependencyInfo::new()
+						.set_buffer_memory_barriers(&post_lg)
+						.map_err(Error::from)?),
+				)
+				.map_err(Error::from)?;
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
+	#[allow(clippy::too_many_arguments)]
+	fn record_scene_z_prepass(
+		&self,
+		cmd: vk::CommandBuffer,
+		frame: &SceneFrameNode,
+		zp_double: vk::Pipeline,
+		zp_cull: vk::Pipeline,
+		viewport: vk::Viewport,
+		scissor: vk::Rect2D,
+		clear_dv: vk::ClearDepthStencilValue,
+		depth_range: vk::ImageSubresourceRange,
+	) -> Result<()> {
+		let depth_image = frame.depth_image;
+		let depth_view = frame.depth_view;
+		let multisample = frame.multisample;
+		let vertex_buffers = frame.vertex_buffers;
+		let index_buffer = frame.index_buffer;
+		let pipeline_layout = frame.pipeline_layout;
+		let push_stages = frame.push_stages;
+		let draws = &frame.draws;
+		let (zp_depth_image, zp_depth_view) = match multisample {
+			Some((_, [_, msaa_depth])) => (msaa_depth.image, msaa_depth.view),
+			None => (depth_image, depth_view),
+		};
+		let zp_depth_att = vk::RenderingAttachmentInfo::new()
+			.set_image_view(zp_depth_view)
+			.set_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+			.set_load_op(vk::AttachmentLoadOp::CLEAR)
+			.set_store_op(vk::AttachmentStoreOp::STORE)
+			.set_clear_value(vk::ClearValue {
+				depth_stencil: clear_dv,
+			});
+		let zp_info = vk::RenderingInfo::new()
+			.set_render_area(scissor)
+			.set_layer_count(1)
+			.set_color_attachments(&[])
+			.map_err(Error::from)?
+			.set_depth_attachment(&zp_depth_att);
+		let depth_tests = vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
+			| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT;
+		let zp_to_shade = [vk::ImageMemoryBarrier2::new()
+			.set_src_stage_mask(depth_tests)
+			.set_src_access_mask(vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+			.set_dst_stage_mask(depth_tests)
+			.set_dst_access_mask(
+				vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_READ_BIT
+					| vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			)
+			.set_old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+			.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+			.set_image(zp_depth_image)
+			.set_subresource_range(depth_range)];
+		unsafe {
+			self
+				.logical
+				.rendering_commands
+				.begin(&self.logical.handle, cmd, &zp_info)?;
+			self.cmd_set_viewport(cmd, 0, &[viewport])?;
+			self.cmd_set_scissor(cmd, 0, &[scissor])?;
+			self.cmd_bind_vertex_buffers(cmd, 0, &vertex_buffers, &[0, 0])?;
+			self.cmd_bind_index_buffer(cmd, index_buffer, 0, vk::IndexType::UINT32)?;
+			if let Some(cull) = frame.cull.as_ref() {
+				self.cmd_push_constants(cmd, pipeline_layout, push_stages, 0, &cull.push_data)?;
+				let mut bound = vk::Pipeline::default();
+				for bucket in cull
+					.buckets
+					.iter()
+					.filter(|b| b.cull_back && !b.is_alpha_masked)
+				{
+					if bound != zp_cull {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, zp_cull)?;
+						bound = zp_cull;
+					}
+					self.cmd_draw_indexed_indirect_count(
+						cmd,
+						cull.indirect_buffer,
+						u64::from(bucket.offset) * 20,
+						cull.counts_buffer,
+						u64::from(bucket.bucket_index) * 4,
+						bucket.max_count,
+						20,
+					)?;
+				}
+				for bucket in cull
+					.buckets
+					.iter()
+					.filter(|b| !b.cull_back && !b.is_alpha_masked)
+				{
+					if bound != zp_double {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, zp_double)?;
+						bound = zp_double;
+					}
+					self.cmd_draw_indexed_indirect_count(
+						cmd,
+						cull.indirect_buffer,
+						u64::from(bucket.offset) * 20,
+						cull.counts_buffer,
+						u64::from(bucket.bucket_index) * 4,
+						bucket.max_count,
+						20,
+					)?;
+				}
+			} else {
+				let mut bound = vk::Pipeline::default();
+				for draw in draws
+					.iter()
+					.filter(|d| !d.is_blend && !d.is_alpha_masked && d.camera_visible && d.cull_back)
+				{
+					if bound != zp_cull {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, zp_cull)?;
+						bound = zp_cull;
+					}
+					self.cmd_push_constants(cmd, pipeline_layout, push_stages, 0, &draw.push_data)?;
+					self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, draw.instance)?;
+				}
+				for draw in draws
+					.iter()
+					.filter(|d| !d.is_blend && !d.is_alpha_masked && d.camera_visible && !d.cull_back)
+				{
+					if bound != zp_double {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, zp_double)?;
+						bound = zp_double;
+					}
+					self.cmd_push_constants(cmd, pipeline_layout, push_stages, 0, &draw.push_data)?;
+					self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, draw.instance)?;
+				}
+			}
+			self
+				.logical
+				.rendering_commands
+				.end(&self.logical.handle, cmd)?;
+			self
+				.logical
+				.sync_commands
+				.pipeline_barrier(
+					&self.logical.handle,
+					cmd,
+					&(vk::DependencyInfo::new()
+						.set_image_memory_barriers(&zp_to_shade)
+						.map_err(Error::from)?),
+				)
+				.map_err(Error::from)?;
+		}
+		Ok(())
+	}
+
+	#[inline(never)]
+	fn record_scene_post_compute(
+		&self,
+		cmd: vk::CommandBuffer,
+		pc: &logical::ScenePostComputePass,
+		scene_set: vk::DescriptorSet,
+	) -> Result<()> {
+		let single_mip = vk::ImageSubresourceRange::new()
+			.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+			.set_level_count(1)
+			.set_layer_count(1);
+		let all_bloom = vk::ImageSubresourceRange::new()
+			.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+			.set_level_count(pc.bloom_mips)
+			.set_layer_count(1);
+		let mut init_barriers: smallvec::SmallVec<[vk::ImageMemoryBarrier2; 9]> =
+			smallvec::SmallVec::new();
+		let fx_src_stage = if pc.old_fx_layout == vk::ImageLayout::UNDEFINED {
+			vk::PipelineStageFlagBits2::empty()
+		} else {
+			vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+				| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+		};
+		let fx_src_access = if pc.old_fx_layout == vk::ImageLayout::UNDEFINED {
+			vk::AccessFlagBits2::empty()
+		} else {
+			vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+		};
+		// Phase 4C: `ss_b` (fx_images[1], lifetime [1..=2]) is VMA-aliased in
+		// `TransientAttachmentPool` with post-SS targets (fx_images[2..8]).
+		// Transition only `ss_a` + `ss_b` + `bloom` before SS passes, then emit
+		// an explicit aliasing handoff barrier for `fx_images[2..8]` after SS
+		// completes and before SSR/DoF run.
+		init_barriers.push(
+			vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(fx_src_stage)
+				.set_src_access_mask(fx_src_access)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_dst_access_mask(
+					vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+						| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+				)
+				.set_old_layout(pc.old_fx_layout)
+				.set_new_layout(vk::ImageLayout::GENERAL)
+				.set_image(pc.fx_images[0])
+				.set_subresource_range(single_mip),
+		);
+		init_barriers.push(
+			vk::ImageMemoryBarrier2::new()
+				.set_src_stage_mask(
+					vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+						| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+				)
+				.set_src_access_mask(
+					vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+						| vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+						| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+				)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_dst_access_mask(
+					vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+						| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+				)
+				.set_old_layout(vk::ImageLayout::UNDEFINED)
+				.set_new_layout(vk::ImageLayout::GENERAL)
+				.set_image(pc.fx_images[1])
+				.set_subresource_range(single_mip),
+		);
+		let bloom_target_layout = if pc.bloom.is_some() {
+			vk::ImageLayout::GENERAL
+		} else {
+			vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+		};
+		let bloom_dst_stage = if pc.bloom.is_some() {
+			vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+		} else {
+			vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+		};
+		let bloom_dst_access = if pc.bloom.is_some() {
+			vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT | vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT
+		} else {
+			vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+		};
+		if pc.bloom.is_some() || pc.old_bloom_layout == vk::ImageLayout::UNDEFINED {
+			let bloom_src_stage = if pc.old_bloom_layout == vk::ImageLayout::UNDEFINED {
+				vk::PipelineStageFlagBits2::empty()
+			} else {
+				vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+					| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+			};
+			let bloom_src_access = if pc.old_bloom_layout == vk::ImageLayout::UNDEFINED {
+				vk::AccessFlagBits2::empty()
+			} else {
+				vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+			};
+			init_barriers.push(
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(bloom_src_stage)
+					.set_src_access_mask(bloom_src_access)
+					.set_dst_stage_mask(bloom_dst_stage)
+					.set_dst_access_mask(bloom_dst_access)
+					.set_old_layout(pc.old_bloom_layout)
+					.set_new_layout(bloom_target_layout)
+					.set_image(pc.bloom_image)
+					.set_subresource_range(all_bloom),
+			);
+		}
+		let emit_img_barriers = |barriers: &[vk::ImageMemoryBarrier2]| -> Result<()> {
+			unsafe {
+				self
+					.logical
+					.sync_commands
+					.pipeline_barrier(
+						&self.logical.handle,
+						cmd,
+						&(vk::DependencyInfo::new()
+							.set_image_memory_barriers(barriers)
+							.map_err(Error::from)?),
+					)
+					.map_err(Error::from)
+			}
+		};
+		emit_img_barriers(&init_barriers)?;
+
+		if let Some((pipe, layout, push)) = pc.sun_occ {
+			let sun_barrier = [vk::BufferMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+				.set_dst_stage_mask(
+					vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+						| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+				)
+				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+				.set_buffer(pc.exposure_state_buffer)
+				.set_offset(16)
+				.set_size(16)];
+			unsafe {
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
+				self.cmd_bind_descriptor_sets(
+					cmd,
+					vk::PipelineBindPoint::COMPUTE,
+					layout,
+					0,
+					&[pc.fx_set],
+					&[],
+				)?;
+				self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+				self.cmd_dispatch(cmd, 1, 1, 1)?;
+				self
+					.logical
+					.sync_commands
+					.pipeline_barrier(
+						&self.logical.handle,
+						cmd,
+						&(vk::DependencyInfo::new()
+							.set_buffer_memory_barriers(&sun_barrier)
+							.map_err(Error::from)?),
+					)
+					.map_err(Error::from)?;
+			}
+		}
+
+		if let Some((pipe, layout, ref steps)) = pc.bloom {
+			unsafe {
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
+			}
+			for step in steps {
+				let base_range = vk::ImageSubresourceRange::new()
+					.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+					.set_base_mip_level(step.dst_mip)
+					.set_level_count(1)
+					.set_layer_count(1);
+				if step.pre_general_barrier {
+					// Upsample pass writes back into `dst_mip` (previously SHADER_READ_ONLY).
+					emit_img_barriers(&[vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_src_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_dst_access_mask(
+							vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+								| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+						)
+						.set_old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+						.set_new_layout(vk::ImageLayout::GENERAL)
+						.set_image(pc.bloom_image)
+						.set_subresource_range(base_range)])?;
+				}
+				unsafe {
+					self.cmd_bind_descriptor_sets(
+						cmd,
+						vk::PipelineBindPoint::COMPUTE,
+						layout,
+						0,
+						&[step.descriptor_set],
+						&[],
+					)?;
+					self.cmd_push_constants(
+						cmd,
+						layout,
+						vk::ShaderStageFlagBits::COMPUTE_BIT,
+						0,
+						&step.push_data,
+					)?;
+					self.cmd_dispatch(
+						cmd,
+						step.dst_width.div_ceil(8),
+						step.dst_height.div_ceil(8),
+						1,
+					)?;
+				}
+				if step.mip_count > 1 {
+					// Wave 3A Mode 3 LDS SPD: transition ONLY the coarsest written mip
+					// to SHADER_READ_ONLY_OPTIMAL; keep intermediate mips in GENERAL
+					// with a storage W->RW barrier so upsample writes them directly
+					// without SHADER_READ_ONLY -> GENERAL pre-barriers.
+					let coarsest_mip = step.dst_mip + step.mip_count - 1;
+					let coarsest_range = vk::ImageSubresourceRange::new()
+						.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+						.set_base_mip_level(coarsest_mip)
+						.set_level_count(1)
+						.set_layer_count(1);
+					let intermediate_range = vk::ImageSubresourceRange::new()
+						.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+						.set_base_mip_level(step.dst_mip)
+						.set_level_count(step.mip_count - 1)
+						.set_layer_count(1);
+					emit_img_barriers(&[
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+							.set_dst_stage_mask(
+								vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+									| vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT,
+							)
+							.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+							.set_old_layout(vk::ImageLayout::GENERAL)
+							.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+							.set_image(pc.bloom_image)
+							.set_subresource_range(coarsest_range),
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_dst_access_mask(
+								vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+									| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+							)
+							.set_old_layout(vk::ImageLayout::GENERAL)
+							.set_new_layout(vk::ImageLayout::GENERAL)
+							.set_image(pc.bloom_image)
+							.set_subresource_range(intermediate_range),
+					])?;
+				} else {
+					emit_img_barriers(&[vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+						.set_dst_stage_mask(
+							vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+								| vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT,
+						)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_old_layout(vk::ImageLayout::GENERAL)
+						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+						.set_image(pc.bloom_image)
+						.set_subresource_range(base_range)])?;
+				}
+			}
+		}
+
+		if pc.ss_fused.is_some() || pc.ss_lighting.is_some() {
+			if let Some(ref timings) = pc.ss_route_timings {
+				timings.record_reset(cmd)?;
+				timings.record_before(cmd, 0)?;
+			}
+			if let Some((pipe, layout, push, wg)) = pc.ss_fused {
+				unsafe {
+					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
+					self.cmd_bind_descriptor_sets(
+						cmd,
+						vk::PipelineBindPoint::COMPUTE,
+						layout,
+						0,
+						&[pc.fx_set, scene_set],
+						&[],
+					)?;
+					self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+					self.cmd_dispatch(
+						cmd,
+						pc.half_width.div_ceil(wg[0]),
+						pc.half_height.div_ceil(wg[1]),
+						1,
+					)?;
+				}
+			} else if let Some((pipe, layout, push)) = pc.ss_lighting {
+				unsafe {
+					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
+					self.cmd_bind_descriptor_sets(
+						cmd,
+						vk::PipelineBindPoint::COMPUTE,
+						layout,
+						0,
+						&[pc.fx_set, scene_set],
+						&[],
+					)?;
+					self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+					self.cmd_dispatch(
+						cmd,
+						pc.half_width.div_ceil(8),
+						pc.half_height.div_ceil(8),
+						1,
+					)?;
+				}
+				if let Some((blur_pipe, blur_layout, push_h, push_v)) = pc.ss_blur {
+					let storage_rw = |img| {
+						[vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_dst_access_mask(
+								vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+									| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+							)
+							.set_old_layout(vk::ImageLayout::GENERAL)
+							.set_new_layout(vk::ImageLayout::GENERAL)
+							.set_image(img)
+							.set_subresource_range(single_mip)]
+					};
+					emit_img_barriers(&storage_rw(pc.fx_images[0]))?;
+					unsafe {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, blur_pipe)?;
+						self.cmd_bind_descriptor_sets(
+							cmd,
+							vk::PipelineBindPoint::COMPUTE,
+							blur_layout,
+							0,
+							&[pc.fx_set],
+							&[],
+						)?;
+						self.cmd_push_constants(
+							cmd,
+							blur_layout,
+							vk::ShaderStageFlagBits::COMPUTE_BIT,
+							0,
+							&push_h,
+						)?;
+						self.cmd_dispatch(
+							cmd,
+							pc.half_width.div_ceil(8),
+							pc.half_height.div_ceil(8),
+							1,
+						)?;
+					}
+					emit_img_barriers(&storage_rw(pc.fx_images[1]))?;
+					unsafe {
+						self.cmd_push_constants(
+							cmd,
+							blur_layout,
+							vk::ShaderStageFlagBits::COMPUTE_BIT,
+							0,
+							&push_v,
+						)?;
+						self.cmd_dispatch(
+							cmd,
+							pc.half_width.div_ceil(8),
+							pc.half_height.div_ceil(8),
+							1,
+						)?;
+					}
+				}
+			}
+			if let Some(ref timings) = pc.ss_route_timings {
+				timings.record_after(cmd, 0)?;
+			}
+		}
+
+		// Aliasing handoff barrier: `ss_b` (fx_images[1]) is dead after SS blur;
+		// synchronize prior compute/fragment accesses and transition post-SS
+		// attachments (`ssr_add`, `ssr_replace`, `dof_result`, `dof_coc`,
+		// `dof_tile_a`, `dof_tile_b`) from UNDEFINED -> GENERAL before SSR/DoF.
+		let mut post_ss_barriers: smallvec::SmallVec<[vk::ImageMemoryBarrier2; 6]> =
+			smallvec::SmallVec::new();
+		for &img in &pc.fx_images[2..8] {
+			post_ss_barriers.push(
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(
+						vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+							| vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT,
+					)
+					.set_src_access_mask(
+						vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT
+							| vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+							| vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT,
+					)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_dst_access_mask(
+						vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+							| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+					)
+					.set_old_layout(vk::ImageLayout::UNDEFINED)
+					.set_new_layout(vk::ImageLayout::GENERAL)
+					.set_image(img)
+					.set_subresource_range(single_mip),
+			);
+		}
+		emit_img_barriers(&post_ss_barriers)?;
+
+		// Reset 32-byte SSR/DoF indirect dispatch args (`[0, 1, 1, 0, 0, 1, 1, 0]`)
+		// before classification passes write active tile counts.
+		if pc.ssr.is_some() || pc.dof.is_some() {
+			let mut init_indirect = [0u8; 32];
+			init_indirect[4..8].copy_from_slice(&1u32.to_le_bytes());
+			init_indirect[8..12].copy_from_slice(&1u32.to_le_bytes());
+			init_indirect[20..24].copy_from_slice(&1u32.to_le_bytes());
+			init_indirect[24..28].copy_from_slice(&1u32.to_le_bytes());
+			let init_bar = [vk::BufferMemoryBarrier2::new()
+				.set_src_stage_mask(vk::PipelineStageFlagBits2::TRANSFER_BIT)
+				.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+				.set_dst_access_mask(
+					vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
+						| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+				)
+				.set_buffer(pc.tile_indirect_buffer)
+				.set_offset(0)
+				.set_size(32)];
+			unsafe {
+				self
+					.raw()
+					.cmd_update_buffer(cmd, pc.tile_indirect_buffer, 0, &init_indirect)?;
+				self
+					.logical
+					.sync_commands
+					.pipeline_barrier(
+						&self.logical.handle,
+						cmd,
+						&(vk::DependencyInfo::new()
+							.set_buffer_memory_barriers(&init_bar)
+							.map_err(Error::from)?),
+					)
+					.map_err(Error::from)?;
+			}
+		}
+
+		if let Some((pipe, layout, mut push)) = pc.ssr {
+			let ssr_ind_bars = [
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::DRAW_INDIRECT_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::INDIRECT_COMMAND_READ_BIT)
+					.set_buffer(pc.tile_indirect_buffer)
+					.set_offset(16)
+					.set_size(16),
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+					.set_buffer(pc.active_tiles_buffer)
+					.set_offset(0)
+					.set_size(vk::WHOLE_SIZE),
+			];
+			unsafe {
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
+				self.cmd_bind_descriptor_sets(
+					cmd,
+					vk::PipelineBindPoint::COMPUTE,
+					layout,
+					0,
+					&[pc.fx_set, scene_set],
+					&[],
+				)?;
+				// Mode 0: lightweight 8x8 tile classification + inactive clear.
+				push[124..128].copy_from_slice(&0u32.to_le_bytes());
+				self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+				self.cmd_dispatch(
+					cmd,
+					pc.half_width.div_ceil(8),
+					pc.half_height.div_ceil(8),
+					1,
+				)?;
+				self
+					.logical
+					.sync_commands
+					.pipeline_barrier(
+						&self.logical.handle,
+						cmd,
+						&(vk::DependencyInfo::new()
+							.set_buffer_memory_barriers(&ssr_ind_bars)
+							.map_err(Error::from)?),
+					)
+					.map_err(Error::from)?;
+				// Mode 1: DispatchIndirect hierarchical Hi-Z raymarch over glossy tiles only.
+				push[124..128].copy_from_slice(&1u32.to_le_bytes());
+				self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+				self.cmd_dispatch_indirect(cmd, pc.tile_indirect_buffer, 16)?;
+			}
+		}
+
+		if let Some((pipe, layout, mut push)) = pc.dof {
+			let tile_rw = |img| {
+				[vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+					.set_old_layout(vk::ImageLayout::GENERAL)
+					.set_new_layout(vk::ImageLayout::GENERAL)
+					.set_image(img)
+					.set_subresource_range(single_mip)]
+			};
+			let dof_ind_bars = [
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::DRAW_INDIRECT_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::INDIRECT_COMMAND_READ_BIT)
+					.set_buffer(pc.tile_indirect_buffer)
+					.set_offset(0)
+					.set_size(16),
+				vk::BufferMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
+					.set_buffer(pc.active_tiles_buffer)
+					.set_offset(0)
+					.set_size(vk::WHOLE_SIZE),
+			];
+			unsafe {
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
+				self.cmd_bind_descriptor_sets(
+					cmd,
+					vk::PipelineBindPoint::COMPUTE,
+					layout,
+					0,
+					&[pc.fx_set, scene_set],
+					&[],
+				)?;
+				// Mode 0: CoC + 16x16 wave-reduced tile min/max CoC.
+				push[0..4].copy_from_slice(&0u32.to_le_bytes());
+				self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+				self.cmd_dispatch(cmd, pc.tile_width, pc.tile_height, 1)?;
+			}
+			emit_img_barriers(&tile_rw(pc.fx_images[6]))?;
+			unsafe {
+				// Mode 1: 3x3 tile dilation + wave-ballot active tile compaction.
+				push[0..4].copy_from_slice(&1u32.to_le_bytes());
+				self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+				self.cmd_dispatch(
+					cmd,
+					pc.tile_width.div_ceil(16),
+					pc.tile_height.div_ceil(16),
+					1,
+				)?;
+				let dof_tile_b_bar = tile_rw(pc.fx_images[7]);
+				self
+					.logical
+					.sync_commands
+					.pipeline_barrier(
+						&self.logical.handle,
+						cmd,
+						&(vk::DependencyInfo::new()
+							.set_image_memory_barriers(&dof_tile_b_bar)
+							.map_err(Error::from)?
+							.set_buffer_memory_barriers(&dof_ind_bars)
+							.map_err(Error::from)?),
+					)
+					.map_err(Error::from)?;
+				// Mode 2: DispatchIndirect 32-tap Vogel-disk gather over active tiles only.
+				push[0..4].copy_from_slice(&2u32.to_le_bytes());
+				self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
+				self.cmd_dispatch_indirect(cmd, pc.tile_indirect_buffer, 0)?;
+			}
+		}
+
+		// Transition only the 5 fragment-sampled images (`ss_a`, `ssr_add`,
+		// `ssr_replace`, `dof_result`, `dof_coc`) to SHADER_READ_ONLY_OPTIMAL;
+		// leave compute-only scratch (`ss_b`, `dof_tile_a`, `dof_tile_b`)
+		// untouched so aliased memory never receives conflicting transitions.
+		let mut to_frag: smallvec::SmallVec<[vk::ImageMemoryBarrier2; 5]> = smallvec::SmallVec::new();
+		let to_frag_dst_stage = vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+			| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT;
+		for &img in &[
+			pc.fx_images[0],
+			pc.fx_images[2],
+			pc.fx_images[3],
+			pc.fx_images[4],
+			pc.fx_images[5],
+		] {
+			to_frag.push(
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(to_frag_dst_stage)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+					.set_old_layout(vk::ImageLayout::GENERAL)
+					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+					.set_image(img)
+					.set_subresource_range(single_mip),
+			);
+		}
+		emit_img_barriers(&to_frag)?;
+
+		// Wave 4A: Unified half-res temporal reprojection & variance-clamped
+		// denoising pass for SSAO/SSGI and Hi-Z SSR. Writes directly into the
+		// persistent ping-pong history bank sampled by `scene_post.frag.slang`.
+		if let Some(tp) = pc.temporal {
+			let mut pre_tp: smallvec::SmallVec<[vk::ImageMemoryBarrier2; 8]> = smallvec::SmallVec::new();
+			let curr_src_stage = if tp.curr_old_layout == vk::ImageLayout::UNDEFINED {
+				vk::PipelineStageFlagBits2::empty()
+			} else {
+				vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+					| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+			};
+			let curr_src_access = if tp.curr_old_layout == vk::ImageLayout::UNDEFINED {
+				vk::AccessFlagBits2::empty()
+			} else {
+				vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+			};
+			for img in tp.curr_images {
+				pre_tp.push(
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(curr_src_stage)
+						.set_src_access_mask(curr_src_access)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+						.set_old_layout(tp.curr_old_layout)
+						.set_new_layout(vk::ImageLayout::GENERAL)
+						.set_image(img)
+						.set_subresource_range(single_mip),
+				);
+			}
+			if tp.prev_needs_init {
+				for img in tp.prev_images {
+					pre_tp.push(
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::empty())
+							.set_src_access_mask(vk::AccessFlagBits2::empty())
+							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+							.set_old_layout(vk::ImageLayout::UNDEFINED)
+							.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+							.set_image(img)
+							.set_subresource_range(single_mip),
+					);
+				}
+			}
+			emit_img_barriers(&pre_tp)?;
+			unsafe {
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, tp.pipeline)?;
+				self.cmd_bind_descriptor_sets(
+					cmd,
+					vk::PipelineBindPoint::COMPUTE,
+					tp.pipeline_layout,
+					0,
+					&[tp.descriptor_set],
+					&[],
+				)?;
+				self.cmd_push_constants(
+					cmd,
+					tp.pipeline_layout,
+					vk::ShaderStageFlagBits::COMPUTE_BIT,
+					0,
+					&tp.push_data,
+				)?;
+				self.cmd_dispatch(
+					cmd,
+					pc.half_width.div_ceil(8),
+					pc.half_height.div_ceil(8),
+					1,
+				)?;
+			}
+			let post_tp = tp.curr_images.map(|img| {
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_dst_stage_mask(
+						vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+							| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+					)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+					.set_old_layout(vk::ImageLayout::GENERAL)
+					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+					.set_image(img)
+					.set_subresource_range(single_mip)
+			});
+			emit_img_barriers(&post_tp)?;
 		}
 		Ok(())
 	}
@@ -3757,7 +5554,10 @@ impl Device {
 				.set_subresource_range(depth_range)
 				.set_src_stage_mask(depth_tests)
 				.set_src_access_mask(depth_write)
-				.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+				.set_dst_stage_mask(
+					vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+						| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+				)
 				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
 				.set_old_layout(depth_layout)
 				.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -3892,6 +5692,11 @@ impl Device {
 					)
 					.map_err(Error::from)?;
 			}
+		}
+		// 0c. Wave 3B: Clustered 3D Froxel Light Grid injection (16x9x24 froxels,
+		// up to 512 unified point + spot + emissive local lights).
+		if let Some(lg) = frame.light_grid {
+			self.record_scene_light_grid(cmd, lg)?;
 		}
 		// 1. barrier: transition color attachment and depth to write layouts.
 		let mut to_attachment: smallvec::SmallVec<[_; 6]> = smallvec::smallvec![
@@ -4030,14 +5835,45 @@ impl Device {
 				)
 				.map_err(Error::from)?
 		};
-		// 2. begin dynamic rendering
+		// 2. optional Vertex-Only Depth Prepass (Z-prepass) for dense opaque
+		// non-masked geometry — primes depth at full raster rate with zero
+		// fragment invocations so the subsequent PBR pass gets exact Early-Z.
+		let viewport = vk::Viewport {
+			x: 0.0,
+			y: 0.0,
+			width: width as f32,
+			height: height as f32,
+			min_depth: 0.0,
+			max_depth: 1.0,
+		};
+		let scissor = vk::Rect2D {
+			offset: vk::Offset2D::new(),
+			extent: vk::Extent2D { width, height },
+		};
 		let clear_cv = vk::ClearColorValue {
 			float32: clear_linear,
 		};
 		let clear_dv = vk::ClearDepthStencilValue {
-			depth: 1.0,
+			depth: 0.0,
 			stencil: 0,
 		};
+		let z_prepass_ran = if let Some((zp_double, zp_cull)) = frame.z_prepass {
+			self.record_scene_z_prepass(
+				cmd,
+				frame,
+				zp_double,
+				zp_cull,
+				viewport,
+				scissor,
+				clear_dv,
+				depth_range,
+			)?;
+			true
+		} else {
+			false
+		};
+
+		// 3. begin main opaque dynamic rendering
 		let mut color_att = vk::RenderingAttachmentInfo::new()
 			.set_image_view(hdr_view)
 			.set_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -4047,7 +5883,11 @@ impl Device {
 		let mut depth_att = vk::RenderingAttachmentInfo::new()
 			.set_image_view(depth_view)
 			.set_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-			.set_load_op(vk::AttachmentLoadOp::CLEAR)
+			.set_load_op(if z_prepass_ran {
+				vk::AttachmentLoadOp::LOAD
+			} else {
+				vk::AttachmentLoadOp::CLEAR
+			})
 			// The ground grid draws after the resolve against this depth.
 			.set_store_op(vk::AttachmentStoreOp::STORE)
 			.set_clear_value(vk::ClearValue {
@@ -4125,19 +5965,7 @@ impl Device {
 				.rendering_commands
 				.begin(&self.logical.handle, cmd, &rendering_info)
 		}?;
-		// 3. set dynamic viewport and scissor
-		let viewport = vk::Viewport {
-			x: 0.0,
-			y: 0.0,
-			width: width as f32,
-			height: height as f32,
-			min_depth: 0.0,
-			max_depth: 1.0,
-		};
-		let scissor = vk::Rect2D {
-			offset: vk::Offset2D::new(),
-			extent: vk::Extent2D { width, height },
-		};
+		// 3b. set dynamic viewport and scissor
 		unsafe {
 			self.cmd_set_viewport(cmd, 0, &[viewport])?;
 			self.cmd_set_scissor(cmd, 0, &[scissor])?;
@@ -4165,12 +5993,25 @@ impl Device {
 			} else {
 				(pipeline, frame.cull_pipeline)
 			};
+		let graph_pipeline_for = |mat_idx: u32, slot: usize, stock: vk::Pipeline| {
+			frame
+				.material_graph_pipelines
+				.get(mat_idx as usize)
+				.and_then(|variants| variants[slot].as_ref())
+				.map_or(stock, |pipeline| pipeline.raw())
+		};
 		let draw_indirect_buckets = |cull: &logical::SceneCullPass| -> Result<()> {
 			let mut last_mat: Option<u32> = None;
+			let mut bound = opaque_cull_pipeline;
 			unsafe {
 				self.cmd_push_constants(cmd, pipeline_layout, push_stages, 0, &cull.push_data)?;
-				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, opaque_cull_pipeline)?;
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, bound)?;
 				for bucket in cull.buckets.iter().filter(|b| b.cull_back) {
+					let want = graph_pipeline_for(bucket.material_index, 1, opaque_cull_pipeline);
+					if bound != want {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, want)?;
+						bound = want;
+					}
 					if last_mat != Some(bucket.material_index) {
 						self.cmd_push_constants(
 							cmd,
@@ -4192,7 +6033,13 @@ impl Device {
 					)?;
 				}
 				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline)?;
+				bound = opaque_pipeline;
 				for bucket in cull.buckets.iter().filter(|b| !b.cull_back) {
+					let want = graph_pipeline_for(bucket.material_index, 0, opaque_pipeline);
+					if bound != want {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, want)?;
+						bound = want;
+					}
 					if last_mat != Some(bucket.material_index) {
 						self.cmd_push_constants(
 							cmd,
@@ -4406,25 +6253,41 @@ impl Device {
 				draw_indirect_buckets(cull)?;
 			}
 		} else {
+			let mut bound = opaque_cull_pipeline;
 			unsafe {
-				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, opaque_cull_pipeline)?;
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, bound)?;
 			}
 			for draw in draws
 				.iter()
 				.filter(|d| !d.is_blend && d.camera_visible && d.cull_back)
 			{
+				let want = graph_pipeline_for(draw.material_index, 1, opaque_cull_pipeline);
+				if bound != want {
+					unsafe {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, want)?;
+					}
+					bound = want;
+				}
 				unsafe {
 					self.cmd_push_constants(cmd, pipeline_layout, push_stages, 0, &draw.push_data)?;
 					self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, draw.instance)?;
 				}
 			}
+			bound = opaque_pipeline;
 			unsafe {
-				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, opaque_pipeline)?;
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, bound)?;
 			}
 			for draw in draws
 				.iter()
 				.filter(|d| !d.is_blend && d.camera_visible && !d.cull_back)
 			{
+				let want = graph_pipeline_for(draw.material_index, 0, opaque_pipeline);
+				if bound != want {
+					unsafe {
+						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, want)?;
+					}
+					bound = want;
+				}
 				unsafe {
 					self.cmd_push_constants(cmd, pipeline_layout, push_stages, 0, &draw.push_data)?;
 					self.cmd_draw_indexed(cmd, draw.index_count, 1, draw.index_start, 0, draw.instance)?;
@@ -4743,10 +6606,18 @@ impl Device {
 				begin_scene(&resume_info()?.set_depth_attachment(&depth_load))?;
 			}
 			if has_visible_blend {
+				let mut bound = blend_pipeline;
 				unsafe {
-					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, blend_pipeline)?;
+					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, bound)?;
 				}
 				for draw in draws.iter().filter(|d| d.is_blend && d.camera_visible) {
+					let want = graph_pipeline_for(draw.material_index, 2, blend_pipeline);
+					if bound != want {
+						unsafe {
+							self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, want)?;
+						}
+						bound = want;
+					}
 					const FACE_PASS_OFFSET: usize = 112;
 					const ALL_FACES: &[u32] = &[0];
 					const BACK_THEN_FRONT: &[u32] = &[1, 2];
@@ -4769,138 +6640,68 @@ impl Device {
 		// when needed; otherwise transition HDR directly for the resolve pass.
 		let mut to_resolve: smallvec::SmallVec<[vk::ImageMemoryBarrier2; 5]> =
 			smallvec::SmallVec::new();
-		let hdr_read_stages = if frame.exposure.is_some() || frame.post_compute.is_some() {
+		let hdr_read_stages = if frame.exposure.is_some()
+			|| frame.post_compute.is_some()
+			|| frame.post_compute_resolve.is_some()
+		{
 			vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
 				| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
 		} else {
 			vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
 		};
-		let depth_read_stages = if frame.hiz.is_some() || frame.post_compute.is_some() {
+		let depth_read_stages = if frame.hiz.is_some()
+			|| frame.post_compute.is_some()
+			|| frame.post_compute_resolve.is_some()
+			|| frame.taa.is_some()
+		{
 			vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
 				| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
 		} else {
 			vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
 		};
 		if frame.hdr_mips && hdr_mip_levels > 1 {
-			let transfer = vk::PipelineStageFlagBits2::TRANSFER_BIT;
-			let copy_src = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-			let copy_dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-			let to_blit = [
-				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
-					.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
-					.set_dst_stage_mask(transfer)
-					.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
-					.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-					.set_new_layout(copy_src)
-					.set_image(hdr_image)
-					.set_subresource_range(color_range),
-				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(
-						if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-							vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT
-						} else {
-							vk::PipelineStageFlags2::empty()
-						},
-					)
-					.set_src_access_mask(
-						if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-							vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
-						} else {
-							vk::AccessFlags2::empty()
-						},
-					)
-					.set_dst_stage_mask(transfer)
-					.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
-					.set_old_layout(vk::ImageLayout::UNDEFINED)
-					.set_new_layout(copy_dst)
-					.set_image(hdr_image)
-					.set_subresource_range(
-						color_range
-							.set_base_mip_level(1)
-							.set_level_count(hdr_mip_levels - 1),
-					),
-			];
-			unsafe {
-				self
-					.logical
-					.sync_commands
-					.pipeline_barrier(
-						&self.logical.handle,
-						cmd,
-						&(vk::DependencyInfo::new()
-							.set_image_memory_barriers(&to_blit)
-							.map_err(Error::from)?),
-					)
-					.map_err(Error::from)?;
-			}
-			let layers = vk::ImageSubresourceLayers::new()
-				.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-				.set_layer_count(1);
-			let mip_offsets = |level: u32| {
-				[
-					vk::Offset3D::new(),
-					vk::Offset3D {
-						x: (width >> level).max(1) as i32,
-						y: (height >> level).max(1) as i32,
-						z: 1,
-					},
-				]
-			};
-			for level in 1..hdr_mip_levels {
-				let previous = level - 1;
-				let blit = vk::ImageBlit::new()
-					.set_src_subresource(layers.set_mip_level(previous))
-					.set_dst_subresource(layers.set_mip_level(level))
-					.set_src_offsets(mip_offsets(previous))
-					.set_dst_offsets(mip_offsets(level));
-				unsafe {
-					self.raw().cmd_blit_image(
-						cmd,
-						hdr_image,
-						copy_src,
-						hdr_image,
-						copy_dst,
-						&[blit],
-						vk::Filter::LINEAR,
-					)?;
-				}
-				if level + 1 < hdr_mip_levels {
-					let next_src = [vk::ImageMemoryBarrier2::new()
-						.set_src_stage_mask(transfer)
-						.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
-						.set_dst_stage_mask(transfer)
-						.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
-						.set_old_layout(copy_dst)
-						.set_new_layout(copy_src)
+			if let Some(hm) = frame.hdr_mips_compute {
+				// Phase 4B: 4-mip LDS single-pass HDR mip-chain downsample
+				// (replaces 4 serial `vkCmdBlitImage` calls, 4 inter-mip barriers,
+				// and the `ALL_COMMANDS_BIT` stall with 1 compute dispatch).
+				let upper_mips = color_range
+					.set_base_mip_level(1)
+					.set_level_count(hdr_mip_levels - 1);
+				let upper_src_stage = if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+					vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+						| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+				} else {
+					vk::PipelineStageFlagBits2::empty()
+				};
+				let upper_src_access = if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+					vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+				} else {
+					vk::AccessFlagBits2::empty()
+				};
+				let to_spd = [
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+						.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+						.set_dst_stage_mask(hdr_read_stages)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
 						.set_image(hdr_image)
-						.set_subresource_range(color_range.set_base_mip_level(level))];
-					unsafe {
-						self
-							.logical
-							.sync_commands
-							.pipeline_barrier(
-								&self.logical.handle,
-								cmd,
-								&(vk::DependencyInfo::new()
-									.set_image_memory_barriers(&next_src)
-									.map_err(Error::from)?),
-							)
-							.map_err(Error::from)?;
-					}
-				}
-			}
-			if let Some((meter_offset, meter_w, meter_h)) = meter_region {
-				// Auto-exposure meter: deepest HDR mip → the readback tail.
-				let to_meter = [vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(transfer)
-					.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
-					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
-					.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
-					.set_old_layout(copy_dst)
-					.set_new_layout(copy_src)
-					.set_image(hdr_image)
-					.set_subresource_range(color_range.set_base_mip_level(hdr_mip_levels - 1))];
+						.set_subresource_range(color_range),
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(upper_src_stage)
+						.set_src_access_mask(upper_src_access)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+						.set_old_layout(vk::ImageLayout::UNDEFINED)
+						.set_new_layout(vk::ImageLayout::GENERAL)
+						.set_image(hdr_image)
+						.set_subresource_range(upper_mips),
+				];
+				let mut push = [0u8; 16];
+				push[0..4].copy_from_slice(&hm.dst1_width.to_le_bytes());
+				push[4..8].copy_from_slice(&hm.dst1_height.to_le_bytes());
+				push[8..12].copy_from_slice(&hm.mip_count.to_le_bytes());
 				unsafe {
 					self
 						.logical
@@ -4909,53 +6710,291 @@ impl Device {
 							&self.logical.handle,
 							cmd,
 							&(vk::DependencyInfo::new()
-								.set_image_memory_barriers(&to_meter)
+								.set_image_memory_barriers(&to_spd)
 								.map_err(Error::from)?),
 						)
 						.map_err(Error::from)?;
-					let meter_copy = vk::BufferImageCopy::new()
-						.set_buffer_offset(meter_offset)
-						.set_image_subresource(layers.set_mip_level(hdr_mip_levels - 1))
-						.set_image_extent(vk::Extent3D {
-							width: meter_w,
-							height: meter_h,
-							depth: 1,
-						});
-					self.cmd_copy_image_to_buffer(cmd, hdr_image, copy_src, readback_buf, &[meter_copy])?;
+					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, hm.pipeline)?;
+					self.cmd_bind_descriptor_sets(
+						cmd,
+						vk::PipelineBindPoint::COMPUTE,
+						hm.pipeline_layout,
+						0,
+						&[hm.descriptor_set],
+						&[],
+					)?;
+					self.cmd_push_constants(
+						cmd,
+						hm.pipeline_layout,
+						vk::ShaderStageFlagBits::COMPUTE_BIT,
+						0,
+						&push,
+					)?;
+					self.cmd_dispatch(
+						cmd,
+						hm.dst1_width.div_ceil(16),
+						hm.dst1_height.div_ceil(16),
+						1,
+					)?;
 				}
+				if let Some((meter_offset, meter_w, meter_h)) = meter_region {
+					let layers = vk::ImageSubresourceLayers::new()
+						.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+						.set_layer_count(1);
+					let to_meter = [vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+						.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+						.set_old_layout(vk::ImageLayout::GENERAL)
+						.set_new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+						.set_image(hdr_image)
+						.set_subresource_range(color_range.set_base_mip_level(hdr_mip_levels - 1))];
+					unsafe {
+						self
+							.logical
+							.sync_commands
+							.pipeline_barrier(
+								&self.logical.handle,
+								cmd,
+								&(vk::DependencyInfo::new()
+									.set_image_memory_barriers(&to_meter)
+									.map_err(Error::from)?),
+							)
+							.map_err(Error::from)?;
+						let meter_copy = vk::BufferImageCopy::new()
+							.set_buffer_offset(meter_offset)
+							.set_image_subresource(layers.set_mip_level(hdr_mip_levels - 1))
+							.set_image_extent(vk::Extent3D {
+								width: meter_w,
+								height: meter_h,
+								depth: 1,
+							});
+						self.cmd_copy_image_to_buffer(
+							cmd,
+							hdr_image,
+							vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+							readback_buf,
+							&[meter_copy],
+						)?;
+					}
+					if hdr_mip_levels > 2 {
+						to_resolve.push(
+							vk::ImageMemoryBarrier2::new()
+								.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+								.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+								.set_dst_stage_mask(hdr_read_stages)
+								.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+								.set_old_layout(vk::ImageLayout::GENERAL)
+								.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+								.set_image(hdr_image)
+								.set_subresource_range(
+									color_range
+										.set_base_mip_level(1)
+										.set_level_count(hdr_mip_levels - 2),
+								),
+						);
+					}
+					to_resolve.push(
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+							.set_dst_stage_mask(hdr_read_stages)
+							.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+							.set_old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+							.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+							.set_image(hdr_image)
+							.set_subresource_range(color_range.set_base_mip_level(hdr_mip_levels - 1)),
+					);
+				} else {
+					to_resolve.push(
+						vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+							.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+							.set_dst_stage_mask(hdr_read_stages)
+							.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+							.set_old_layout(vk::ImageLayout::GENERAL)
+							.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+							.set_image(hdr_image)
+							.set_subresource_range(upper_mips),
+					);
+				}
+			} else {
+				let transfer = vk::PipelineStageFlagBits2::TRANSFER_BIT;
+				let copy_src = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+				let copy_dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+				let to_blit = [
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+						.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+						.set_dst_stage_mask(transfer)
+						.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+						.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+						.set_new_layout(copy_src)
+						.set_image(hdr_image)
+						.set_subresource_range(color_range),
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(
+							if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+								vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT
+							} else {
+								vk::PipelineStageFlags2::empty()
+							},
+						)
+						.set_src_access_mask(
+							if old_hdr_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+								vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+							} else {
+								vk::AccessFlags2::empty()
+							},
+						)
+						.set_dst_stage_mask(transfer)
+						.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+						.set_old_layout(vk::ImageLayout::UNDEFINED)
+						.set_new_layout(copy_dst)
+						.set_image(hdr_image)
+						.set_subresource_range(
+							color_range
+								.set_base_mip_level(1)
+								.set_level_count(hdr_mip_levels - 1),
+						),
+				];
+				unsafe {
+					self
+						.logical
+						.sync_commands
+						.pipeline_barrier(
+							&self.logical.handle,
+							cmd,
+							&(vk::DependencyInfo::new()
+								.set_image_memory_barriers(&to_blit)
+								.map_err(Error::from)?),
+						)
+						.map_err(Error::from)?;
+				}
+				let layers = vk::ImageSubresourceLayers::new()
+					.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+					.set_layer_count(1);
+				let mip_offsets = |level: u32| {
+					[
+						vk::Offset3D::new(),
+						vk::Offset3D {
+							x: (width >> level).max(1) as i32,
+							y: (height >> level).max(1) as i32,
+							z: 1,
+						},
+					]
+				};
+				for level in 1..hdr_mip_levels {
+					let previous = level - 1;
+					let blit = vk::ImageBlit::new()
+						.set_src_subresource(layers.set_mip_level(previous))
+						.set_dst_subresource(layers.set_mip_level(level))
+						.set_src_offsets(mip_offsets(previous))
+						.set_dst_offsets(mip_offsets(level));
+					unsafe {
+						self.raw().cmd_blit_image(
+							cmd,
+							hdr_image,
+							copy_src,
+							hdr_image,
+							copy_dst,
+							&[blit],
+							vk::Filter::LINEAR,
+						)?;
+					}
+					if level + 1 < hdr_mip_levels {
+						let next_src = [vk::ImageMemoryBarrier2::new()
+							.set_src_stage_mask(transfer)
+							.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+							.set_dst_stage_mask(transfer)
+							.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+							.set_old_layout(copy_dst)
+							.set_new_layout(copy_src)
+							.set_image(hdr_image)
+							.set_subresource_range(color_range.set_base_mip_level(level))];
+						unsafe {
+							self
+								.logical
+								.sync_commands
+								.pipeline_barrier(
+									&self.logical.handle,
+									cmd,
+									&(vk::DependencyInfo::new()
+										.set_image_memory_barriers(&next_src)
+										.map_err(Error::from)?),
+								)
+								.map_err(Error::from)?;
+						}
+					}
+				}
+				if let Some((meter_offset, meter_w, meter_h)) = meter_region {
+					// Auto-exposure meter: deepest HDR mip → the readback tail.
+					let to_meter = [vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(transfer)
+						.set_src_access_mask(vk::AccessFlagBits2::TRANSFER_WRITE_BIT)
+						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
+						.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
+						.set_old_layout(copy_dst)
+						.set_new_layout(copy_src)
+						.set_image(hdr_image)
+						.set_subresource_range(color_range.set_base_mip_level(hdr_mip_levels - 1))];
+					unsafe {
+						self
+							.logical
+							.sync_commands
+							.pipeline_barrier(
+								&self.logical.handle,
+								cmd,
+								&(vk::DependencyInfo::new()
+									.set_image_memory_barriers(&to_meter)
+									.map_err(Error::from)?),
+							)
+							.map_err(Error::from)?;
+						let meter_copy = vk::BufferImageCopy::new()
+							.set_buffer_offset(meter_offset)
+							.set_image_subresource(layers.set_mip_level(hdr_mip_levels - 1))
+							.set_image_extent(vk::Extent3D {
+								width: meter_w,
+								height: meter_h,
+								depth: 1,
+							});
+						self.cmd_copy_image_to_buffer(cmd, hdr_image, copy_src, readback_buf, &[meter_copy])?;
+					}
+				}
+				to_resolve.push(
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(transfer)
+						.set_src_access_mask(
+							vk::AccessFlagBits2::TRANSFER_READ_BIT | vk::AccessFlagBits2::TRANSFER_WRITE_BIT,
+						)
+						.set_dst_stage_mask(hdr_read_stages)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_old_layout(copy_src)
+						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+						.set_image(hdr_image)
+						.set_subresource_range(color_range.set_level_count(hdr_mip_levels - 1)),
+				);
+				to_resolve.push(
+					vk::ImageMemoryBarrier2::new()
+						.set_src_stage_mask(transfer)
+						.set_src_access_mask(if meter_region.is_some() {
+							vk::AccessFlagBits2::TRANSFER_READ_BIT
+						} else {
+							vk::AccessFlagBits2::TRANSFER_WRITE_BIT
+						})
+						.set_dst_stage_mask(hdr_read_stages)
+						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+						.set_old_layout(if meter_region.is_some() {
+							copy_src
+						} else {
+							copy_dst
+						})
+						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+						.set_image(hdr_image)
+						.set_subresource_range(color_range.set_base_mip_level(hdr_mip_levels - 1)),
+				);
 			}
-			to_resolve.push(
-				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(transfer)
-					.set_src_access_mask(
-						vk::AccessFlagBits2::TRANSFER_READ_BIT | vk::AccessFlagBits2::TRANSFER_WRITE_BIT,
-					)
-					.set_dst_stage_mask(hdr_read_stages)
-					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
-					.set_old_layout(copy_src)
-					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-					.set_image(hdr_image)
-					.set_subresource_range(color_range.set_level_count(hdr_mip_levels - 1)),
-			);
-			to_resolve.push(
-				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(transfer)
-					.set_src_access_mask(if meter_region.is_some() {
-						vk::AccessFlagBits2::TRANSFER_READ_BIT
-					} else {
-						vk::AccessFlagBits2::TRANSFER_WRITE_BIT
-					})
-					.set_dst_stage_mask(hdr_read_stages)
-					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
-					.set_old_layout(if meter_region.is_some() {
-						copy_src
-					} else {
-						copy_dst
-					})
-					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-					.set_image(hdr_image)
-					.set_subresource_range(color_range.set_base_mip_level(hdr_mip_levels - 1)),
-			);
 		} else {
 			to_resolve.push(
 				vk::ImageMemoryBarrier2::new()
@@ -4988,29 +7027,95 @@ impl Device {
 				);
 			}
 		}
-		to_resolve.push(
-			vk::ImageMemoryBarrier2::new()
-				.set_src_stage_mask(
-					if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-						vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT
+		let resolve_is_compute = frame.post_compute_resolve.is_some();
+		if let Some(taa) = frame.taa.as_ref() {
+			to_resolve.push(
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+					.set_dst_stage_mask(if resolve_is_compute {
+						vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
 					} else {
-						vk::PipelineStageFlags2::empty()
-					},
-				)
-				.set_src_access_mask(
-					if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-						vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+						vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT
+					})
+					.set_dst_access_mask(if resolve_is_compute {
+						vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT
 					} else {
-						vk::AccessFlags2::empty()
-					},
-				)
-				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
-				.set_dst_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
-				.set_old_layout(old_color_layout)
-				.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-				.set_image(color_image)
-				.set_subresource_range(color_range),
-		);
+						vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT
+					})
+					.set_old_layout(vk::ImageLayout::UNDEFINED)
+					.set_new_layout(if resolve_is_compute {
+						vk::ImageLayout::GENERAL
+					} else {
+						vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+					})
+					.set_image(taa.staging_image)
+					.set_subresource_range(color_range),
+			);
+			to_resolve.push(
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(
+						if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+							vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT
+						} else {
+							vk::PipelineStageFlags2::empty()
+						},
+					)
+					.set_src_access_mask(
+						if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+							vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+						} else {
+							vk::AccessFlags2::empty()
+						},
+					)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
+					.set_old_layout(vk::ImageLayout::UNDEFINED)
+					.set_new_layout(vk::ImageLayout::GENERAL)
+					.set_image(color_image)
+					.set_subresource_range(color_range),
+			);
+		} else {
+			to_resolve.push(
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(
+						if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+							vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT
+						} else {
+							vk::PipelineStageFlags2::empty()
+						},
+					)
+					.set_src_access_mask(
+						if old_color_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+							vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
+						} else {
+							vk::AccessFlags2::empty()
+						},
+					)
+					.set_dst_stage_mask(if resolve_is_compute {
+						vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+					} else {
+						vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT
+					})
+					.set_dst_access_mask(if resolve_is_compute {
+						vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT
+					} else {
+						vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT
+					})
+					.set_old_layout(if resolve_is_compute {
+						vk::ImageLayout::UNDEFINED
+					} else {
+						old_color_layout
+					})
+					.set_new_layout(if resolve_is_compute {
+						vk::ImageLayout::GENERAL
+					} else {
+						vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+					})
+					.set_image(color_image)
+					.set_subresource_range(color_range),
+			);
+		}
 		to_resolve.push(
 			vk::ImageMemoryBarrier2::new()
 				.set_src_stage_mask(
@@ -5112,7 +7217,7 @@ impl Device {
 				vk::ImageMemoryBarrier2::new()
 					.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
 					.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
-					.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+					.set_dst_stage_mask(hdr_read_stages)
 					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
 					.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
 					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -5122,9 +7227,9 @@ impl Device {
 		} else if old_selection_layout == vk::ImageLayout::UNDEFINED {
 			to_resolve.push(
 				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(vk::PipelineStageFlagBits2::empty())
-					.set_src_access_mask(vk::AccessFlagBits2::empty())
-					.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+					.set_src_stage_mask(vk::PipelineStageFlags2::empty())
+					.set_src_access_mask(vk::AccessFlags2::empty())
+					.set_dst_stage_mask(hdr_read_stages)
 					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
 					.set_old_layout(vk::ImageLayout::UNDEFINED)
 					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -5185,7 +7290,7 @@ impl Device {
 				.set_store_op(vk::AttachmentStoreOp::DONT_CARE)
 				.set_clear_value(vk::ClearValue {
 					depth_stencil: vk::ClearDepthStencilValue {
-						depth: 1.0,
+						depth: 0.0,
 						stencil: 0,
 					},
 				});
@@ -5394,7 +7499,7 @@ impl Device {
 				.set_store_op(vk::AttachmentStoreOp::DONT_CARE)
 				.set_clear_value(vk::ClearValue {
 					depth_stencil: vk::ClearDepthStencilValue {
-						depth: 1.0,
+						depth: 0.0,
 						stencil: 0,
 					},
 				});
@@ -5506,7 +7611,7 @@ impl Device {
 				.set_store_op(vk::AttachmentStoreOp::STORE)
 				.set_clear_value(vk::ClearValue {
 					depth_stencil: vk::ClearDepthStencilValue {
-						depth: 1.0,
+						depth: 0.0,
 						stencil: 0,
 					},
 				});
@@ -5568,6 +7673,34 @@ impl Device {
 					.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
 					.set_image(dof_att.image)
 					.set_subresource_range(depth_range),
+			);
+		}
+		// 7d2. optional per-object rigid & GPU-skinned motion vector pass (Wave 4D).
+		// Runs depth-EQUAL while depth_image is still in DEPTH_STENCIL_ATTACHMENT_OPTIMAL.
+		if let Some(vel) = frame.velocity.and_then(|v| v.render) {
+			self.record_scene_velocity(
+				cmd,
+				vel,
+				depth_image,
+				depth_view,
+				vertex_buffers,
+				index_buffer,
+				draws,
+				width,
+				height,
+				color_range,
+				depth_range,
+			)?;
+			to_resolve.push(
+				vk::ImageMemoryBarrier2::new()
+					.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
+					.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
+					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
+					.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+					.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+					.set_image(vel.velocity_image)
+					.set_subresource_range(color_range),
 			);
 		}
 		unsafe {
@@ -5658,7 +7791,8 @@ impl Device {
 					0,
 					&exp.hist_push,
 				)?;
-				self.cmd_dispatch(cmd, width.div_ceil(16), height.div_ceil(16), 1)?;
+				// Each thread processes a 2x2 pixel block (32x32 pixels per workgroup).
+				self.cmd_dispatch(cmd, width.div_ceil(32), height.div_ceil(32), 1)?;
 				self
 					.logical
 					.sync_commands
@@ -5704,410 +7838,11 @@ impl Device {
 		// Karis bloom pyramid, half-res SSAO/SSGI + separable bilateral blur,
 		// half-res Hi-Z SSR, and half-res tile-culled DoF.
 		if let Some(pc) = frame.post_compute.as_ref() {
-			let single_mip = vk::ImageSubresourceRange::new()
-				.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-				.set_level_count(1)
-				.set_layer_count(1);
-			let all_bloom = vk::ImageSubresourceRange::new()
-				.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-				.set_level_count(pc.bloom_mips)
-				.set_layer_count(1);
-			let mut init_barriers: smallvec::SmallVec<[vk::ImageMemoryBarrier2; 9]> =
-				smallvec::SmallVec::new();
-			let fx_src_stage = if pc.old_fx_layout == vk::ImageLayout::UNDEFINED {
-				vk::PipelineStageFlagBits2::empty()
-			} else {
-				vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
-					| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
-			};
-			let fx_src_access = if pc.old_fx_layout == vk::ImageLayout::UNDEFINED {
-				vk::AccessFlagBits2::empty()
-			} else {
-				vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
-			};
-			for &img in &pc.fx_images {
-				init_barriers.push(
-					vk::ImageMemoryBarrier2::new()
-						.set_src_stage_mask(fx_src_stage)
-						.set_src_access_mask(fx_src_access)
-						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-						.set_dst_access_mask(
-							vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
-								| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
-						)
-						.set_old_layout(pc.old_fx_layout)
-						.set_new_layout(vk::ImageLayout::GENERAL)
-						.set_image(img)
-						.set_subresource_range(single_mip),
-				);
-			}
-			let bloom_target_layout = if pc.bloom.is_some() {
-				vk::ImageLayout::GENERAL
-			} else {
-				vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-			};
-			let bloom_dst_stage = if pc.bloom.is_some() {
-				vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
-			} else {
-				vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
-			};
-			let bloom_dst_access = if pc.bloom.is_some() {
-				vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT | vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT
-			} else {
-				vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
-			};
-			if pc.bloom.is_some() || pc.old_bloom_layout == vk::ImageLayout::UNDEFINED {
-				let bloom_src_stage = if pc.old_bloom_layout == vk::ImageLayout::UNDEFINED {
-					vk::PipelineStageFlagBits2::empty()
-				} else {
-					vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
-						| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
-				};
-				let bloom_src_access = if pc.old_bloom_layout == vk::ImageLayout::UNDEFINED {
-					vk::AccessFlagBits2::empty()
-				} else {
-					vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT
-				};
-				init_barriers.push(
-					vk::ImageMemoryBarrier2::new()
-						.set_src_stage_mask(bloom_src_stage)
-						.set_src_access_mask(bloom_src_access)
-						.set_dst_stage_mask(bloom_dst_stage)
-						.set_dst_access_mask(bloom_dst_access)
-						.set_old_layout(pc.old_bloom_layout)
-						.set_new_layout(bloom_target_layout)
-						.set_image(pc.bloom_image)
-						.set_subresource_range(all_bloom),
-				);
-			}
-			let emit_img_barriers = |barriers: &[vk::ImageMemoryBarrier2]| -> Result<()> {
-				unsafe {
-					self
-						.logical
-						.sync_commands
-						.pipeline_barrier(
-							&self.logical.handle,
-							cmd,
-							&(vk::DependencyInfo::new()
-								.set_image_memory_barriers(barriers)
-								.map_err(Error::from)?),
-						)
-						.map_err(Error::from)
-				}
-			};
-			emit_img_barriers(&init_barriers)?;
-
-			if let Some((pipe, layout, push)) = pc.sun_occ {
-				let sun_barrier = [vk::BufferMemoryBarrier2::new()
-					.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-					.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
-					.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
-					.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
-					.set_buffer(pc.exposure_state_buffer)
-					.set_offset(16)
-					.set_size(16)];
-				unsafe {
-					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
-					self.cmd_bind_descriptor_sets(
-						cmd,
-						vk::PipelineBindPoint::COMPUTE,
-						layout,
-						0,
-						&[pc.fx_set],
-						&[],
-					)?;
-					self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
-					self.cmd_dispatch(cmd, 1, 1, 1)?;
-					self
-						.logical
-						.sync_commands
-						.pipeline_barrier(
-							&self.logical.handle,
-							cmd,
-							&(vk::DependencyInfo::new()
-								.set_buffer_memory_barriers(&sun_barrier)
-								.map_err(Error::from)?),
-						)
-						.map_err(Error::from)?;
-				}
-			}
-
-			if let Some((pipe, layout, ref steps)) = pc.bloom {
-				unsafe {
-					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
-				}
-				let down_count = pc.bloom_mips as usize;
-				for (idx, step) in steps.iter().enumerate() {
-					let mip_range = vk::ImageSubresourceRange::new()
-						.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
-						.set_base_mip_level(step.dst_mip)
-						.set_level_count(1)
-						.set_layer_count(1);
-					if idx >= down_count {
-						// Upsample pass writes back into `dst_mip` (previously SHADER_READ_ONLY).
-						emit_img_barriers(&[vk::ImageMemoryBarrier2::new()
-							.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-							.set_src_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
-							.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-							.set_dst_access_mask(
-								vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
-									| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
-							)
-							.set_old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-							.set_new_layout(vk::ImageLayout::GENERAL)
-							.set_image(pc.bloom_image)
-							.set_subresource_range(mip_range)])?;
-					}
-					unsafe {
-						self.cmd_bind_descriptor_sets(
-							cmd,
-							vk::PipelineBindPoint::COMPUTE,
-							layout,
-							0,
-							&[step.descriptor_set],
-							&[],
-						)?;
-						self.cmd_push_constants(
-							cmd,
-							layout,
-							vk::ShaderStageFlagBits::COMPUTE_BIT,
-							0,
-							&step.push_data,
-						)?;
-						self.cmd_dispatch(
-							cmd,
-							step.dst_width.div_ceil(8),
-							step.dst_height.div_ceil(8),
-							1,
-						)?;
-					}
-					emit_img_barriers(&[vk::ImageMemoryBarrier2::new()
-						.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-						.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
-						.set_dst_stage_mask(
-							vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
-								| vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT,
-						)
-						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
-						.set_old_layout(vk::ImageLayout::GENERAL)
-						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-						.set_image(pc.bloom_image)
-						.set_subresource_range(mip_range)])?;
-				}
-			}
-
-			if pc.ss_fused.is_some() || pc.ss_lighting.is_some() {
-				if let Some(ref timings) = pc.ss_route_timings {
-					timings.record_reset(cmd)?;
-					timings.record_before(cmd, 0)?;
-				}
-				if let Some((pipe, layout, push, wg)) = pc.ss_fused {
-					unsafe {
-						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
-						self.cmd_bind_descriptor_sets(
-							cmd,
-							vk::PipelineBindPoint::COMPUTE,
-							layout,
-							0,
-							&[pc.fx_set, scene_set],
-							&[],
-						)?;
-						self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
-						self.cmd_dispatch(
-							cmd,
-							pc.half_width.div_ceil(wg[0]),
-							pc.half_height.div_ceil(wg[1]),
-							1,
-						)?;
-					}
-				} else if let Some((pipe, layout, push)) = pc.ss_lighting {
-					unsafe {
-						self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
-						self.cmd_bind_descriptor_sets(
-							cmd,
-							vk::PipelineBindPoint::COMPUTE,
-							layout,
-							0,
-							&[pc.fx_set, scene_set],
-							&[],
-						)?;
-						self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
-						self.cmd_dispatch(
-							cmd,
-							pc.half_width.div_ceil(8),
-							pc.half_height.div_ceil(8),
-							1,
-						)?;
-					}
-					if let Some((blur_pipe, blur_layout, push_h, push_v)) = pc.ss_blur {
-						let storage_rw = |img| {
-							[vk::ImageMemoryBarrier2::new()
-								.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-								.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
-								.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-								.set_dst_access_mask(
-									vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT
-										| vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
-								)
-								.set_old_layout(vk::ImageLayout::GENERAL)
-								.set_new_layout(vk::ImageLayout::GENERAL)
-								.set_image(img)
-								.set_subresource_range(single_mip)]
-						};
-						emit_img_barriers(&storage_rw(pc.fx_images[0]))?;
-						unsafe {
-							self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, blur_pipe)?;
-							self.cmd_bind_descriptor_sets(
-								cmd,
-								vk::PipelineBindPoint::COMPUTE,
-								blur_layout,
-								0,
-								&[pc.fx_set],
-								&[],
-							)?;
-							self.cmd_push_constants(
-								cmd,
-								blur_layout,
-								vk::ShaderStageFlagBits::COMPUTE_BIT,
-								0,
-								&push_h,
-							)?;
-							self.cmd_dispatch(
-								cmd,
-								pc.half_width.div_ceil(8),
-								pc.half_height.div_ceil(8),
-								1,
-							)?;
-						}
-						emit_img_barriers(&storage_rw(pc.fx_images[1]))?;
-						unsafe {
-							self.cmd_push_constants(
-								cmd,
-								blur_layout,
-								vk::ShaderStageFlagBits::COMPUTE_BIT,
-								0,
-								&push_v,
-							)?;
-							self.cmd_dispatch(
-								cmd,
-								pc.half_width.div_ceil(8),
-								pc.half_height.div_ceil(8),
-								1,
-							)?;
-						}
-					}
-				}
-				if let Some(ref timings) = pc.ss_route_timings {
-					timings.record_after(cmd, 0)?;
-				}
-			}
-
-			if let Some((pipe, layout, push)) = pc.ssr {
-				unsafe {
-					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
-					self.cmd_bind_descriptor_sets(
-						cmd,
-						vk::PipelineBindPoint::COMPUTE,
-						layout,
-						0,
-						&[pc.fx_set, scene_set],
-						&[],
-					)?;
-					self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
-					self.cmd_dispatch(
-						cmd,
-						pc.half_width.div_ceil(8),
-						pc.half_height.div_ceil(8),
-						1,
-					)?;
-				}
-			}
-
-			if let Some((pipe, layout, mut push)) = pc.dof {
-				let tile_rw = |img| {
-					[vk::ImageMemoryBarrier2::new()
-						.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-						.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
-						.set_dst_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_READ_BIT)
-						.set_old_layout(vk::ImageLayout::GENERAL)
-						.set_new_layout(vk::ImageLayout::GENERAL)
-						.set_image(img)
-						.set_subresource_range(single_mip)]
-				};
-				unsafe {
-					self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe)?;
-					self.cmd_bind_descriptor_sets(
-						cmd,
-						vk::PipelineBindPoint::COMPUTE,
-						layout,
-						0,
-						&[pc.fx_set, scene_set],
-						&[],
-					)?;
-					// Mode 0: CoC + 16x16 tile min/max CoC.
-					push[0..4].copy_from_slice(&0u32.to_le_bytes());
-					self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
-					self.cmd_dispatch(cmd, pc.tile_width, pc.tile_height, 1)?;
-				}
-				emit_img_barriers(&tile_rw(pc.fx_images[6]))?;
-				unsafe {
-					// Mode 1: 3x3 tile dilation.
-					push[0..4].copy_from_slice(&1u32.to_le_bytes());
-					self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
-					self.cmd_dispatch(
-						cmd,
-						pc.tile_width.div_ceil(16),
-						pc.tile_height.div_ceil(16),
-						1,
-					)?;
-				}
-				emit_img_barriers(&tile_rw(pc.fx_images[7]))?;
-				unsafe {
-					// Mode 2: Half-res tile-culled 32-tap Vogel-disk gather.
-					push[0..4].copy_from_slice(&2u32.to_le_bytes());
-					self.cmd_push_constants(cmd, layout, vk::ShaderStageFlagBits::COMPUTE_BIT, 0, &push)?;
-					self.cmd_dispatch(cmd, pc.tile_width, pc.tile_height, 1)?;
-				}
-			}
-
-			let mut to_frag: smallvec::SmallVec<[vk::ImageMemoryBarrier2; 8]> = smallvec::SmallVec::new();
-			for &img in &pc.fx_images {
-				to_frag.push(
-					vk::ImageMemoryBarrier2::new()
-						.set_src_stage_mask(vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT)
-						.set_src_access_mask(vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT)
-						.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
-						.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
-						.set_old_layout(vk::ImageLayout::GENERAL)
-						.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-						.set_image(img)
-						.set_subresource_range(single_mip),
-				);
-			}
-			emit_img_barriers(&to_frag)?;
+			self.record_scene_post_compute(cmd, pc, scene_set)?;
 		}
-		// 8. resolve pass: fullscreen post draw into the display attachment.
-		// The triangle covers every pixel, so a DONT_CARE load is safe.
-		let resolve_att = vk::RenderingAttachmentInfo::new()
-			.set_image_view(color_view)
-			.set_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-			.set_load_op(vk::AttachmentLoadOp::DONT_CARE)
-			.set_store_op(vk::AttachmentStoreOp::STORE);
-		let resolve_info = vk::RenderingInfo::new()
-			.set_render_area(vk::Rect2D {
-				offset: vk::Offset2D::new(),
-				extent: vk::Extent2D { width, height },
-			})
-			.set_layer_count(1)
-			.set_color_attachments(std::slice::from_ref(&resolve_att))
-			.map_err(Error::from)?;
-		unsafe {
-			self
-				.logical
-				.rendering_commands
-				.begin(&self.logical.handle, cmd, &resolve_info)
-		}?;
+		// 8. resolve pass: single-dispatch compute HDR resolve (`scene_post.comp.slang`)
+		// when storage writes are supported, falling back to the fullscreen triangle
+		// dynamic render pass otherwise.
 		let viewport = vk::Viewport {
 			x: 0.0,
 			y: 0.0,
@@ -6120,51 +7855,108 @@ impl Device {
 			offset: vk::Offset2D::new(),
 			extent: vk::Extent2D { width, height },
 		};
-		unsafe {
-			self.cmd_set_viewport(cmd, 0, &[viewport])?;
-			self.cmd_set_scissor(cmd, 0, &[scissor])?;
-			self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, post_pipeline)?;
-			self.cmd_bind_descriptor_sets(
+		let mut color_in_general = false;
+		if let Some((comp_pipe, comp_layout)) = frame.post_compute_resolve {
+			self.record_scene_post_compute_resolve(
 				cmd,
-				vk::PipelineBindPoint::GRAPHICS,
-				post_pipeline_layout,
-				0,
-				&[post_descriptor_set, scene_set],
-				&[],
-			)?;
-			self.cmd_push_constants(
-				cmd,
-				post_pipeline_layout,
-				vk::ShaderStageFlagBits::FRAGMENT_BIT,
-				0,
+				comp_pipe,
+				comp_layout,
+				post_descriptor_set,
+				scene_set,
 				&frame.post_push_data,
+				width,
+				height,
 			)?;
-			self.cmd_draw(cmd, 3, 1, 0, 0)?;
-			self
-				.logical
-				.rendering_commands
-				.end(&self.logical.handle, cmd)
-		}?;
+			color_in_general = true;
+		} else {
+			let resolve_view = frame.taa.as_ref().map_or(color_view, |t| t.staging_view);
+			let resolve_att = vk::RenderingAttachmentInfo::new()
+				.set_image_view(resolve_view)
+				.set_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+				.set_load_op(vk::AttachmentLoadOp::DONT_CARE)
+				.set_store_op(vk::AttachmentStoreOp::STORE);
+			let resolve_info = vk::RenderingInfo::new()
+				.set_render_area(vk::Rect2D {
+					offset: vk::Offset2D::new(),
+					extent: vk::Extent2D { width, height },
+				})
+				.set_layer_count(1)
+				.set_color_attachments(std::slice::from_ref(&resolve_att))
+				.map_err(Error::from)?;
+			unsafe {
+				self
+					.logical
+					.rendering_commands
+					.begin(&self.logical.handle, cmd, &resolve_info)?;
+				self.cmd_set_viewport(cmd, 0, &[viewport])?;
+				self.cmd_set_scissor(cmd, 0, &[scissor])?;
+				self.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, post_pipeline)?;
+				self.cmd_bind_descriptor_sets(
+					cmd,
+					vk::PipelineBindPoint::GRAPHICS,
+					post_pipeline_layout,
+					0,
+					&[post_descriptor_set, scene_set],
+					&[],
+				)?;
+				self.cmd_push_constants(
+					cmd,
+					post_pipeline_layout,
+					vk::ShaderStageFlagBits::FRAGMENT_BIT,
+					0,
+					&frame.post_push_data,
+				)?;
+				self.cmd_draw(cmd, 3, 1, 0, 0)?;
+				self
+					.logical
+					.rendering_commands
+					.end(&self.logical.handle, cmd)?;
+			}
+		}
+		// 8b. optional full-resolution Halton-jittered TAA compute resolve.
+		if let Some(taa) = frame.taa.as_ref() {
+			self.record_scene_taa(cmd, taa, resolve_is_compute, width, height, color_range)?;
+			color_in_general = true;
+		}
 		// 9. optional grid pass: depth-tested ground lines into the
 		// resolved display target so post FX never fringes them. The
 		// barriers order the display writes and restore the sampled
 		// depth to attachment access before the grid pass.
 		if let Some(grid) = grid {
+			let (col_src_stage, col_src_access, col_old_layout) = if color_in_general {
+				(
+					vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+					vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+					vk::ImageLayout::GENERAL,
+				)
+			} else {
+				(
+					vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT,
+					vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
+					vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+				)
+			};
+			color_in_general = false;
 			let sync_attachments = [
 				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
-					.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+					.set_src_stage_mask(col_src_stage)
+					.set_src_access_mask(col_src_access)
 					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
 					.set_dst_access_mask(
 						vk::AccessFlagBits2::COLOR_ATTACHMENT_READ_BIT
 							| vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
 					)
-					.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+					.set_old_layout(col_old_layout)
 					.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
 					.set_image(color_image)
 					.set_subresource_range(color_range),
 				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
+					.set_src_stage_mask(if frame.taa.is_some() || resolve_is_compute {
+						vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+							| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
+					} else {
+						vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+					})
 					.set_src_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
 					.set_dst_stage_mask(
 						vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
@@ -6235,24 +8027,47 @@ impl Device {
 		}
 		// 9b. optional GPU instanced 3D viewport overlay pass (skeleton joint
 		// spheres, tapered bone pyramids, and LRA line triads) blended over
-		// the resolved display attachment with its own cleared depth buffer.
+		// the resolved display attachment. X-ray mode clears a private depth
+		// buffer; depth-sorted mode loads the scene depth like the grid pass.
 		if let Some(overlay) = &frame.overlay {
+			let (col_src_stage, col_src_access, col_old_layout) = if color_in_general {
+				(
+					vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+					vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+					vk::ImageLayout::GENERAL,
+				)
+			} else {
+				(
+					vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT,
+					vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
+					vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+				)
+			};
+			color_in_general = false;
+			let depth_old_layout = if overlay.xray {
+				vk::ImageLayout::UNDEFINED
+			} else if grid.is_some() {
+				vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+			} else {
+				vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+			};
 			let sync_overlay = [
 				vk::ImageMemoryBarrier2::new()
-					.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
-					.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+					.set_src_stage_mask(col_src_stage)
+					.set_src_access_mask(col_src_access)
 					.set_dst_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
 					.set_dst_access_mask(
 						vk::AccessFlagBits2::COLOR_ATTACHMENT_READ_BIT
 							| vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
 					)
-					.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+					.set_old_layout(col_old_layout)
 					.set_new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
 					.set_image(color_image)
 					.set_subresource_range(color_range),
 				vk::ImageMemoryBarrier2::new()
 					.set_src_stage_mask(
 						vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT
+							| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT
 							| vk::PipelineStageFlagBits2::EARLY_FRAGMENT_TESTS_BIT
 							| vk::PipelineStageFlagBits2::LATE_FRAGMENT_TESTS_BIT,
 					)
@@ -6268,7 +8083,7 @@ impl Device {
 						vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_READ_BIT
 							| vk::AccessFlagBits2::DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 					)
-					.set_old_layout(vk::ImageLayout::UNDEFINED)
+					.set_old_layout(depth_old_layout)
 					.set_new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
 					.set_image(depth_image)
 					.set_subresource_range(depth_range),
@@ -6281,11 +8096,15 @@ impl Device {
 			let ov_depth_att = vk::RenderingAttachmentInfo::new()
 				.set_image_view(depth_view)
 				.set_image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-				.set_load_op(vk::AttachmentLoadOp::CLEAR)
+				.set_load_op(if overlay.xray {
+					vk::AttachmentLoadOp::CLEAR
+				} else {
+					vk::AttachmentLoadOp::LOAD
+				})
 				.set_store_op(vk::AttachmentStoreOp::DONT_CARE)
 				.set_clear_value(vk::ClearValue {
 					depth_stencil: vk::ClearDepthStencilValue {
-						depth: 1.0,
+						depth: 0.0,
 						stencil: 0,
 					},
 				});
@@ -6373,14 +8192,27 @@ impl Device {
 					.end(&self.logical.handle, cmd)?;
 			}
 		}
+		let (final_src_stage, final_src_access, final_old_layout) = if color_in_general {
+			(
+				vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+				vk::AccessFlagBits2::SHADER_STORAGE_WRITE_BIT,
+				vk::ImageLayout::GENERAL,
+			)
+		} else {
+			(
+				vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT,
+				vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT,
+				vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+			)
+		};
 		if frame.color_readback {
-			// 10. barrier: color attachment → TRANSFER_SRC for host readback
+			// 10. barrier: color attachment (or TAA storage output) → TRANSFER_SRC for host readback
 			let to_transfer = vk::ImageMemoryBarrier2::new()
-				.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
-				.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+				.set_src_stage_mask(final_src_stage)
+				.set_src_access_mask(final_src_access)
 				.set_dst_stage_mask(vk::PipelineStageFlagBits2::COPY_BIT)
 				.set_dst_access_mask(vk::AccessFlagBits2::TRANSFER_READ_BIT)
-				.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+				.set_old_layout(final_old_layout)
 				.set_new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
 				.set_image(color_image)
 				.set_subresource_range(color_range);
@@ -6445,11 +8277,11 @@ impl Device {
 			// Interactive GPU-only viewport: transition directly for UI presentation
 			// without copying the full framebuffer back to host memory.
 			let to_sampled = vk::ImageMemoryBarrier2::new()
-				.set_src_stage_mask(vk::PipelineStageFlagBits2::COLOR_ATTACHMENT_OUTPUT_BIT)
-				.set_src_access_mask(vk::AccessFlagBits2::COLOR_ATTACHMENT_WRITE_BIT)
+				.set_src_stage_mask(final_src_stage)
+				.set_src_access_mask(final_src_access)
 				.set_dst_stage_mask(vk::PipelineStageFlagBits2::FRAGMENT_SHADER_BIT)
 				.set_dst_access_mask(vk::AccessFlagBits2::SHADER_SAMPLED_READ_BIT)
-				.set_old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+				.set_old_layout(final_old_layout)
 				.set_new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
 				.set_image(color_image)
 				.set_subresource_range(color_range);
@@ -6466,6 +8298,9 @@ impl Device {
 					)
 					.map_err(Error::from)?
 			};
+		}
+		if let Some(vel) = frame.velocity {
+			self.record_scene_motion_snapshots(cmd, vel, vertex_buffers)?;
 		}
 		Ok(())
 	}
@@ -6888,6 +8723,166 @@ impl Device {
 			.map_err(|source| Error::backend_failure("Vulkan", "queue submission", source))
 	}
 
+	/// Record `count` independent primary command buffers in parallel across
+	/// OA's Foreground P-core worker pool, checking out an exclusive per-worker
+	/// `VkCommandPool` for each concurrent worker so Vulkan command recording
+	/// scales with zero pool lock contention.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn record_parallel_custom<F>(
+		&self,
+		kind: CommandPoolKind,
+		count: usize,
+		record_fn: F,
+	) -> Result<Vec<RecordedCommandBuffer>>
+	where
+		F: Fn(usize, vk::CommandBuffer) -> Result<()> + Sync,
+	{
+		if count == 0 {
+			return Ok(Vec::new());
+		}
+		let queue_family = match kind {
+			CommandPoolKind::Compute => self.physical.compute_queue_family,
+			CommandPoolKind::Graphics => self.physical.graphics_queue_family.ok_or_else(|| {
+				Error::missing_capability("parallel graphics recording requires a graphics queue")
+			})?,
+			CommandPoolKind::Transfer => self
+				.physical
+				.transfer_queue_family
+				.unwrap_or(self.physical.compute_queue_family),
+			CommandPoolKind::VideoDecode | CommandPoolKind::VideoEncode => {
+				return Err(Error::invalid_argument(
+					"parallel recording supports Compute, Graphics, and Transfer queues",
+				));
+			}
+		};
+		let mut results: Vec<Option<Result<RecordedCommandBuffer>>> =
+			(0..count).map(|_| None).collect();
+		crate::runtime::scheduler::TaskScheduler::shared().parallel_for_slice_mut(
+			crate::runtime::scheduler::TaskClass::Foreground,
+			&mut results,
+			1,
+			|idx, slot| {
+				let res = (|| {
+					let pool =
+						self
+							.logical
+							.worker_command_pools
+							.checkout(&self.logical.handle, queue_family, kind)?;
+					let recorded = logical::command::CommandPool::record_custom_in_worker_pool(
+						&pool,
+						&self.logical.handle,
+						|cmd| record_fn(idx, cmd),
+					);
+					self
+						.logical
+						.worker_command_pools
+						.checkin(queue_family, kind, pool);
+					recorded
+				})();
+				*slot = Some(res);
+			},
+		);
+		let mut out = Vec::with_capacity(count);
+		for slot in results {
+			match slot {
+				Some(Ok(cmd)) => out.push(cmd),
+				Some(Err(err)) => {
+					for prev in out {
+						self.free(prev);
+					}
+					return Err(err);
+				}
+				None => {
+					for prev in out {
+						self.free(prev);
+					}
+					return Err(Error::internal("parallel command recording slot missing"));
+				}
+			}
+		}
+		Ok(out)
+	}
+
+	/// Submit multiple primary command buffers (e.g. recorded concurrently via
+	/// [`Self::record_parallel_custom`]) in one atomic `vkQueueSubmit2` batch,
+	/// waiting on `waits` and signaling `epoch` once all command buffers finish.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn submit_batch_with_waits(
+		&self,
+		commands: &[&RecordedCommandBuffer],
+		epoch: u64,
+		waits: &[TimelineWait],
+	) -> Result<()> {
+		let Some(first) = commands.first() else {
+			return Err(Error::invalid_argument(
+				"submit_batch_with_waits requires at least one command buffer",
+			));
+		};
+		let kind = first.pool_kind();
+		let mut command_infos = Vec::with_capacity(commands.len());
+		for command in commands {
+			if command.pool_kind() != kind {
+				return Err(Error::invalid_argument(
+					"submit_batch_with_waits requires all command buffers to share one queue kind",
+				));
+			}
+			for handle in command.submission_handles() {
+				command_infos.push(vk::CommandBufferSubmitInfo::new().set_command_buffer(handle));
+			}
+		}
+		let signal_infos = [vk::SemaphoreSubmitInfo::new()
+			.set_semaphore(self.logical.timeline.raw())
+			.set_value(epoch)
+			.set_stage_mask(vk::PipelineStageFlagBits2::ALL_COMMANDS_BIT)];
+		let wait_infos: Vec<vk::SemaphoreSubmitInfo> = waits
+			.iter()
+			.filter(|w| w.epoch > 0)
+			.map(|w| {
+				vk::SemaphoreSubmitInfo::new()
+					.set_semaphore(self.logical.timeline.raw())
+					.set_value(w.epoch)
+					.set_stage_mask(w.stage_mask)
+			})
+			.collect();
+		let submit = if wait_infos.is_empty() {
+			vk::SubmitInfo2::new()
+				.set_command_buffer_infos(&command_infos)
+				.map_err(Error::from)?
+				.set_signal_semaphore_infos(&signal_infos)
+				.map_err(Error::from)?
+		} else {
+			vk::SubmitInfo2::new()
+				.set_wait_semaphore_infos(&wait_infos)
+				.map_err(Error::from)?
+				.set_command_buffer_infos(&command_infos)
+				.map_err(Error::from)?
+				.set_signal_semaphore_infos(&signal_infos)
+				.map_err(Error::from)?
+		};
+		let submit_infos = [submit];
+		let queue = match kind {
+			CommandPoolKind::Compute => self.logical.compute_queue,
+			CommandPoolKind::Graphics => self.logical.graphics_queue.ok_or_else(|| {
+				Error::missing_capability("graphics submission requires a graphics queue")
+			})?,
+			CommandPoolKind::Transfer => self
+				.logical
+				.transfer_queue
+				.unwrap_or(self.logical.compute_queue),
+			CommandPoolKind::VideoDecode => self.logical.video_decode_queue.ok_or_else(|| {
+				Error::missing_capability("video decode submission requires a video decode queue")
+			})?,
+			CommandPoolKind::VideoEncode => self.logical.video_encode_queue.ok_or_else(|| {
+				Error::missing_capability("video encode submission requires a video encode queue")
+			})?,
+		};
+		// SAFETY: synchronization2 and timeline semaphores are enabled; all
+		// primary command buffers belong to `kind`'s queue family and remain
+		// live until `epoch` retires.
+		unsafe { self.queue_submit2(queue, &submit_infos, vk::Fence::default()) }
+			.map_err(|source| Error::backend_failure("Vulkan", "batch queue submission", source))
+	}
+
 	pub(in crate::runtime) fn free(&self, mut command: RecordedCommandBuffer) {
 		if let Some(pair) = command.take_brackets() {
 			for bracket in *pair {
@@ -6896,9 +8891,17 @@ impl Device {
 		}
 		// Drop reusable ownership before taking the pool lock. Its final owner frees
 		// the shared handle through this same mutex.
-		let Some((handle, pool, _bounded_sets)) = command.into_owned_handle() else {
+		let Some((handle, pool, worker_pool, _bounded_sets)) = command.into_owned_handle() else {
 			return;
 		};
+		if let Some(worker_pool) = worker_pool {
+			let mut guard = match worker_pool.lock() {
+				Ok(guard) => guard,
+				Err(poisoned) => poisoned.into_inner(),
+			};
+			guard.free_handle(&self.logical.handle, handle);
+			return;
+		}
 		self.free_command_buffer_handle(handle, pool);
 	}
 
@@ -6963,6 +8966,92 @@ impl Device {
 
 	pub(in crate::runtime) fn wait(&self, epoch: u64) -> Result<()> {
 		self.logical.timeline.wait(&self.logical.handle, epoch)
+	}
+
+	/// Host NUMA node attached to this GPU's PCIe root complex, when discovered
+	/// via `VK_EXT_pci_bus_info` + Linux sysfs.
+	pub(in crate::runtime) fn pcie_numa_node(&self) -> Option<u32> {
+		self.physical.pcie_numa_node
+	}
+
+	/// Optional PCIe `(domain, bus, device, function)` from `VK_EXT_pci_bus_info`.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn pcie_bus_info(&self) -> Option<[u32; 4]> {
+		self.physical.pcie_bus_info
+	}
+
+	/// Current completed value of this device's Vulkan timeline semaphore.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn host_timeline_value(&self) -> Result<u64> {
+		self.logical.timeline.current_value(&self.logical.handle)
+	}
+
+	/// Signal `value` directly from the host CPU (`vkSignalSemaphore`), waking
+	/// any GPU queue batch waiting on `value` without main-thread polling.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn signal_host_timeline(&self, value: u64) -> Result<()> {
+		self.logical.timeline.signal(&self.logical.handle, value)
+	}
+
+	/// Wait on `value` from a host worker, entering a Foreground standby
+	/// oversubscription scope so P-cores remain saturated while blocked on GPU
+	/// completion.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn wait_host_timeline(&self, value: u64) -> Result<()> {
+		let _over = crate::runtime::scheduler::TaskScheduler::shared().oversubscription_scope();
+		self.logical.timeline.wait(&self.logical.handle, value)
+	}
+
+	/// Query DNA's empirical CPU-inline vs parallel/GPU placement route for
+	/// `(op_name, problem_size)` backed by `.vkcache` rolling medians.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn choose_grain_route(
+		&self,
+		op_name: &str,
+		problem_size: usize,
+	) -> crate::runtime::dna::tuning::GrainDecision {
+		let mut jit = match self.logical.jit.lock() {
+			Ok(g) => g,
+			Err(p) => p.into_inner(),
+		};
+		jit.choose_grain_route(self, op_name, problem_size)
+	}
+
+	/// Feed an observed nanosecond duration into DNA's `.vkcache`-persisted
+	/// CPU/GPU grain autotuner.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn record_grain_timing(
+		&self,
+		signature: u64,
+		route: crate::runtime::dna::tuning::ExecutionRoute,
+		duration_ns: u64,
+	) {
+		let mut jit = match self.logical.jit.lock() {
+			Ok(g) => g,
+			Err(p) => p.into_inner(),
+		};
+		jit.record_grain_timing(signature, route, duration_ns);
+	}
+
+	/// Execute an operation via DNA's empirical CPU/GPU grain autotuner, timing
+	/// whichever route was selected and updating the `.vkcache` rolling median.
+	#[allow(dead_code)]
+	pub(in crate::runtime) fn run_autotuned_grain<T>(
+		&self,
+		op_name: &str,
+		problem_size: usize,
+		inline_fn: impl FnOnce() -> T,
+		accel_fn: impl FnOnce() -> T,
+	) -> (crate::runtime::dna::tuning::ExecutionRoute, T) {
+		let decision = self.choose_grain_route(op_name, problem_size);
+		let started = std::time::Instant::now();
+		let output = match decision.route {
+			crate::runtime::dna::tuning::ExecutionRoute::InlineCpu => inline_fn(),
+			crate::runtime::dna::tuning::ExecutionRoute::ParallelOrGpu => accel_fn(),
+		};
+		let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+		self.record_grain_timing(decision.signature, decision.route, elapsed_ns);
+		(decision.route, output)
 	}
 
 	// ====== vk native commands ======

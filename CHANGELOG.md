@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.26.0
+
+- Add a Maya-style Material Node Editor (`I`/`IO`/`O | C`/`A`/`R | S`
+  toolbar, expandable `[+]`/`[−]` RGB channel breakout with tree guides,
+  per-channel `[T]` texture slots, MaterialX 1.39 interchange, and full
+  glTF/USD/Quixel PBR texture binding across base color, roughness,
+  metalness, ambient occlusion, normal, emission, transmission,
+  thickness, coat, and opacity).
+- Compose `OA_MATERIAL_GRAPH` Slang JIT specialization with
+  `OA_SPECIALIZED_SURFACE_FLAGS` so both standard and graph-edited
+  opaque materials dead-code eliminate inactive PBR lobes and strip all
+  `OpKill` discards to preserve hardware Early-Z/Hi-Z rejection.
+- Advance OA DNA GPU rendering: single-dispatch `scene_post.comp`
+  compute resolve with live async-compute render-graph fork/join,
+  `f16` (`half4`) `16×16` LDS halo SS micro-fusion, live VMA aliasing on
+  `PostComputeTargets`, 512-light `16×9×24` clustered froxel lighting,
+  internal Reverse-Z with sample-shaded MSAA depth peeling, Halton
+  8-sample TAA with YCoCg variance clipping, per-object rigid and
+  skinned motion vectors, and temporal screen-space denoising.
+- Add topology-aware hybrid P/E-core multithreading (`HostTopology` with
+  P/E-core, L3/CCD, NUMA, and `VK_EXT_pci_bus_info` discovery, Chase-Lev
+  work-stealing with Dekker `SeqCst` wakeup, task retraction,
+  Frame-Deadline QoS, and standby oversubscription).
+- Add multi-worker E-core Slang DNA JIT (`clone_session`), exclusive
+  per-worker `VkCommandPool` parallel primary command recording,
+  lock-free SPSC `AsyncDispatchQueue` coalescing GPU submit lane,
+  zero-unsafe parallel top-down SAH BVH construction, parallel glTF/USD
+  import and ML dataset prefetch, unified CPU↔GPU `TimelineSemaphore`
+  `HeterogeneousDag`, and `.vkcache` CPU-vs-GPU grain autotuning.
+
+
 ## 0.25.0
 
 - Advance the GPU raster pipeline: compute culling, two-phase Hi-Z

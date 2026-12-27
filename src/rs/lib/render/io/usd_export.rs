@@ -16,7 +16,7 @@ use crate::{
 	vlm::{Mat4, Quat, Vec3},
 };
 
-use super::{
+use super::super::{
 	AlphaMode, Material, MaterialId, Scene, SceneAnimation, SceneCamera, SceneLight, SceneMeshId,
 	SceneNodeId, SceneProjection, SkinnedMeshBind, TextureHandle,
 	anim_scene::compute_scene_node_worlds,
@@ -1013,7 +1013,7 @@ fn emit_node(
 fn emit_node_track_xform(
 	layer: &mut UsdLayer,
 	prim_path: &str,
-	node: &super::SceneNode,
+	node: &super::super::SceneNode,
 	clip: &AnimationClip,
 	track: &TransformTrack,
 	stage_fps: f32,
@@ -1376,7 +1376,7 @@ fn emit_skel_animation(
 fn emit_material(
 	layer: &mut UsdLayer,
 	prim_name: &str,
-	scene_mat: &super::SceneMaterial,
+	scene_mat: &super::super::SceneMaterial,
 	used_textures: &mut BTreeSet<u64>,
 	extras: Option<&MaterialExtras>,
 ) -> Result<()> {
@@ -1767,7 +1767,7 @@ fn emit_material(
 fn emit_oa_material(
 	layer: &mut UsdLayer,
 	mat_path: &str,
-	mat: &super::SceneMaterial,
+	mat: &super::super::SceneMaterial,
 	extras: Option<&MaterialExtras>,
 	used_textures: &mut BTreeSet<u64>,
 ) {
@@ -1833,7 +1833,7 @@ fn emit_oa_material(
 				"oa:specularAnisotropyRotation",
 				s.specular_anisotropy_rotation
 			);
-			v3!("oa:specularTint", s.specular_tint);
+			v3!("oa:specularColor", s.specular_color);
 			f!("oa:transmissionWeight", s.transmission_weight);
 			f!("oa:transmissionThickness", s.transmission_thickness);
 			f!("oa:transmissionDepth", s.transmission_depth);
@@ -1857,6 +1857,14 @@ fn emit_oa_material(
 			v2!("oa:uvScale", s.uv_scale);
 			v2!("oa:uvOffset", s.uv_offset);
 			f!("oa:uvRotation", s.uv_rotation);
+			if let Some(graph) = &s.graph {
+				layer.create_custom_attribute(
+					mat_path,
+					"oa:materialGraph",
+					"string",
+					UsdValue::String(graph.to_string()),
+				);
+			}
 			// Surface-level texture fields that have `oa:map*` equivalents are
 			// emitted whenever `extras` did not already cover the slot, so the
 			// authoritative block still lists every binding preview connects
@@ -1864,9 +1872,14 @@ fn emit_oa_material(
 			for (attr, handle, slot) in [
 				("oa:mapOrm", s.orm_texture, 0usize),
 				("oa:mapNormal", s.normal_texture, 1),
+				("oa:mapOcclusion", s.occlusion_texture, 2),
 				("oa:mapEmissive", s.emission_texture, 3),
-				("oa:mapOpacity", s.opacity_texture, usize::MAX),
+				("oa:mapTransmission", s.transmission_texture, 4),
+				("oa:mapCoatWeight", s.coat_weight_texture, 5),
+				("oa:mapCoatRoughness", s.coat_roughness_texture, 6),
 				("oa:mapCoatNormal", s.coat_normal_texture, 7),
+				("oa:mapThickness", s.thickness_texture, 8),
+				("oa:mapOpacity", s.opacity_texture, usize::MAX),
 			] {
 				let covered = slot != usize::MAX && extras.is_some_and(|x| x.maps[slot].is_some());
 				if !covered && let Some(h) = handle {

@@ -725,10 +725,23 @@ pub(super) struct WireImage {
 	buffer_view: Option<usize>,
 	uri: Option<String>,
 	mime_type: Option<String>,
-	#[serde(rename = "name")]
-	_name: Option<String>,
+	name: Option<String>,
 	#[serde(rename = "extras")]
 	_extras: Option<IgnoredAny>,
+}
+
+impl WireImage {
+	/// Source provenance for `Scene::texture_paths`: the external file `uri`
+	/// when present (excluding inline `data:` URIs), else the authored image
+	/// `name` (embedded images may still carry a name); `None` when neither
+	/// exists.
+	pub(super) fn source_label(&self) -> Option<&str> {
+		self
+			.uri
+			.as_deref()
+			.filter(|u| !u.starts_with("data:"))
+			.or(self.name.as_deref())
+	}
 }
 
 #[derive(Deserialize)]
@@ -1635,26 +1648,20 @@ impl Document {
 			}
 			return Ok(decoded);
 		}
-		let next_idx = std::sync::atomic::AtomicUsize::new(0);
 		let results: Vec<DecodeSlot> = (0..sources.len())
 			.map(|_| std::sync::Mutex::new(None))
 			.collect();
-		std::thread::scope(|scope| {
-			for _ in 0..worker_count {
-				scope.spawn(|| {
-					loop {
-						let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-						if i >= sources.len() {
-							break;
-						}
-						let res = decode_one(sources[i]);
-						if let Ok(mut slot) = results[i].lock() {
-							*slot = Some(res);
-						}
-					}
-				});
-			}
-		});
+		crate::runtime::scheduler::TaskScheduler::shared().parallel_for(
+			crate::runtime::scheduler::TaskClass::Background,
+			sources.len(),
+			1,
+			|i| {
+				let res = decode_one(sources[i]);
+				if let Ok(mut slot) = results[i].lock() {
+					*slot = Some(res);
+				}
+			},
+		);
 		let mut decoded = Vec::with_capacity(sources.len());
 		for slot in results {
 			let res = slot

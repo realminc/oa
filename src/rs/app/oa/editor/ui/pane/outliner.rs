@@ -98,7 +98,7 @@ pub(in crate::editor) struct ImguiOutliner {
 	font: Option<BakedFont>,
 	icons: Option<BakedFont>,
 	pub(in crate::editor) query: String,
-	rect: PixelRect,
+	pub(in crate::editor) rect: PixelRect,
 	owns_press: bool,
 	focused: bool,
 	hovered_pane: bool,
@@ -533,6 +533,24 @@ impl ImguiOutliner {
 						.is_some()
 					{
 						(UiIcon::Node, "joint")
+					} else if shared
+						.view
+						.asset
+						.scene()
+						.lights
+						.iter()
+						.any(|l| l.node() == node.id)
+					{
+						(UiIcon::Light, "light")
+					} else if shared
+						.view
+						.asset
+						.scene()
+						.cameras
+						.iter()
+						.any(|c| c.node == node.id)
+					{
+						(UiIcon::Camera, "camera")
 					} else {
 						node_icon(
 							node,
@@ -843,6 +861,24 @@ impl ImguiOutliner {
 							.is_some()
 						{
 							(UiIcon::Node, "joint")
+						} else if shared
+							.view
+							.asset
+							.scene()
+							.lights
+							.iter()
+							.any(|l| l.node() == node.id)
+						{
+							(UiIcon::Light, "light")
+						} else if shared
+							.view
+							.asset
+							.scene()
+							.cameras
+							.iter()
+							.any(|c| c.node == node.id)
+						{
+							(UiIcon::Camera, "camera")
 						} else {
 							node_icon(
 								node,

@@ -420,7 +420,7 @@ test_vk!(
 	runtime,
 	"requires a hardware Vulkan graphics device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let fixture = decode_glb(FIXTURE)?;
 		let (mesh, _) = compile_scene_packets(fixture.scene())?;
@@ -442,14 +442,14 @@ test_vk!(
 		let post = ScenePostConfig::default();
 		let render = |asset: &_, mode| -> Result<Vec<u8>> {
 			renderer.collect()?;
-			let post = (mode == GlbDisplayMode::Rendered).then_some(&post);
+			let post = (mode == SceneDisplayMode::Rendered).then_some(&post);
 			renderer.begin_frame_glb_with_mode(asset, &camera, mode, None, post)?;
 			renderer.submit_frame()?.consume_readback()
 		};
-		let wire = render(&asset, GlbDisplayMode::Wireframe)?;
-		let shaded = render(&asset, GlbDisplayMode::Shaded)?;
-		let textured = render(&asset, GlbDisplayMode::Textured)?;
-		let rendered = render(&asset, GlbDisplayMode::Rendered)?;
+		let wire = render(&asset, SceneDisplayMode::Wireframe)?;
+		let shaded = render(&asset, SceneDisplayMode::Shaded)?;
+		let textured = render(&asset, SceneDisplayMode::Textured)?;
+		let rendered = render(&asset, SceneDisplayMode::Rendered)?;
 		let coverage = |pixels: &[u8]| {
 			pixels
 				.as_chunks::<4>()
@@ -491,13 +491,13 @@ test_vk!(
 			("/materials/0/emissiveFactor", json!([0.6, 0.1, 0.0])),
 		] {
 			let mapped = decode_glb(&fixture_with(pointer, value))?.upload(&runtime)?;
-			assert_eq!(render(&mapped, GlbDisplayMode::Shaded)?, shaded);
+			assert_eq!(render(&mapped, SceneDisplayMode::Shaded)?, shaded);
 			assert!(
-				render(&mapped, GlbDisplayMode::Textured)? != textured,
+				render(&mapped, SceneDisplayMode::Textured)? != textured,
 				"{pointer} in Textured"
 			);
 			assert!(
-				render(&mapped, GlbDisplayMode::Rendered)? != rendered,
+				render(&mapped, SceneDisplayMode::Rendered)? != rendered,
 				"{pointer} in Rendered"
 			);
 		}
@@ -512,7 +512,7 @@ test_vk!(
 	"requires a Vulkan raster device",
 	{
 		use image_codec::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-		use oa::render::{GlbDisplayMode, load_usd};
+		use oa::render::{SceneDisplayMode, load_usd};
 
 		let (mut document, mut bin) = fixture_document();
 		document["scene"] = json!(1);
@@ -624,7 +624,7 @@ def Mesh "Quad"
 			renderer.begin_frame_glb_with_mode(asset, &camera, mode, None, None)?;
 			renderer.submit_frame()?.consume_readback()
 		};
-		for mode in [GlbDisplayMode::Textured, GlbDisplayMode::Rendered] {
+		for mode in [SceneDisplayMode::Textured, SceneDisplayMode::Rendered] {
 			let from_glb = render(&glb, mode)?;
 			let from_usd = render(&usd, mode)?;
 			let center = (HEIGHT / 2 * WIDTH + WIDTH / 2) * 4;
@@ -1020,7 +1020,10 @@ fn load_gltf_resolves_relative_file_resources() -> Result<()> {
 	.unwrap();
 	let asset = load_gltf(dir.join("model.gltf"))?;
 	std::fs::remove_dir_all(&dir).unwrap();
-	assert_eq!(asset.scene(), decode_glb(FIXTURE)?.scene());
+	assert_eq!(asset.scene().texture_paths, ["texture.png", "texture.jpg"]);
+	let mut expected = decode_glb(FIXTURE)?.scene().clone();
+	expected.texture_paths = vec!["texture.png".to_owned(), "texture.jpg".to_owned()];
+	assert_eq!(asset.scene(), &expected);
 	Ok(())
 }
 
@@ -1338,7 +1341,7 @@ test_vk!(
 	runtime,
 	"requires a hardware Vulkan graphics device",
 	{
-		use oa::render::GlbDisplayMode;
+		use oa::render::SceneDisplayMode;
 
 		let (mut document, bin) = fixture_document();
 		document["extensionsUsed"] = json!(["KHR_materials_unlit", "KHR_materials_emissive_strength"]);
@@ -1370,8 +1373,8 @@ test_vk!(
 			renderer.begin_frame_glb_with_mode(asset, &camera, mode, None, None)?;
 			renderer.submit_frame()?.consume_readback()
 		};
-		let unlit_rgba = render(&unlit, GlbDisplayMode::Textured)?;
-		let lit_rgba = render(&lit, GlbDisplayMode::Textured)?;
+		let unlit_rgba = render(&unlit, SceneDisplayMode::Textured)?;
+		let lit_rgba = render(&lit, SceneDisplayMode::Textured)?;
 		// Both screen quads instance both materials, so the unlit material
 		// appears on each side: every changed pixel must gain red emission,
 		// while the lit material's pixels stay identical.
@@ -1406,7 +1409,7 @@ test_vk!(
 	runtime,
 	"requires a hardware Vulkan graphics device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig, ToneMappingMode};
+		use oa::render::{SceneDisplayMode, ScenePostConfig, ToneMappingMode};
 
 		let srgb_decode = |byte: u8| -> f32 {
 			let value = f32::from(byte) / 255.0;
@@ -1500,7 +1503,13 @@ test_vk!(
 		let camera = Camera::new_orthographic(6.0, 4.0, 0.1, 10.0);
 		let render = |post: Option<&ScenePostConfig>| -> Result<Vec<u8>> {
 			renderer.collect()?;
-			renderer.begin_frame_glb_with_mode(&asset, &camera, GlbDisplayMode::Rendered, None, post)?;
+			renderer.begin_frame_glb_with_mode(
+				&asset,
+				&camera,
+				SceneDisplayMode::Rendered,
+				None,
+				post,
+			)?;
 			renderer.submit_frame()?.consume_readback()
 		};
 		// The resolve always runs: `None` and `enabled: false` take the same
@@ -1651,7 +1660,7 @@ test_vk!(
 	runtime,
 	"requires a Vulkan raster device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let (mut document, mut bin) = fixture_document();
 		let angle = 13.0_f32.to_radians();
@@ -1688,7 +1697,7 @@ test_vk!(
 			renderer.begin_frame_glb_with_mode(
 				&asset,
 				&camera,
-				GlbDisplayMode::Rendered,
+				SceneDisplayMode::Rendered,
 				None,
 				Some(post),
 			)?;
@@ -1877,7 +1886,7 @@ test_vk!(
 			},
 		)?;
 		let camera = Camera::new_orthographic(6.0, 4.0, 0.1, 10.0);
-		let render = |asset: oa::render::GlbAsset| -> Result<Vec<u8>> {
+		let render = |asset: oa::render::SceneAsset| -> Result<Vec<u8>> {
 			let asset = asset.upload(&runtime)?;
 			renderer.collect()?;
 			renderer.begin_frame_glb(&asset, &camera, None)?;
@@ -1927,7 +1936,7 @@ test_vk!(
 	runtime,
 	"requires a Vulkan raster device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let (mut document, mut bin) = fixture_document();
 		document["scene"] = json!(1);
@@ -1967,12 +1976,12 @@ test_vk!(
 		)?;
 		let camera = Camera::new_orthographic(3.0, 2.0, 0.1, 10.0);
 		let render =
-			|asset: &oa::render::GlbScene, camera: &Camera, anti_aliasing| -> Result<Vec<u8>> {
+			|asset: &oa::render::SceneModel, camera: &Camera, anti_aliasing| -> Result<Vec<u8>> {
 				renderer.collect()?;
 				renderer.begin_frame_glb_with_mode(
 					asset,
 					camera,
-					GlbDisplayMode::Rendered,
+					SceneDisplayMode::Rendered,
 					None,
 					Some(&ScenePostConfig {
 						enabled: false,
@@ -2049,7 +2058,7 @@ test_vk!(
 	runtime,
 	"requires a Vulkan raster device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let (mut document, bin) = fixture_document();
 		for material in document["materials"].as_array_mut().unwrap() {
@@ -2096,9 +2105,9 @@ test_vk!(
 			renderer.submit_frame()?.consume_readback()
 		};
 		for mode in [
-			GlbDisplayMode::Shaded,
-			GlbDisplayMode::Textured,
-			GlbDisplayMode::Rendered,
+			SceneDisplayMode::Shaded,
+			SceneDisplayMode::Textured,
+			SceneDisplayMode::Rendered,
 		] {
 			assert!(render(&ordinary, mode)?.iter().all(|&value| value == 0));
 			let preview = render(&glass, mode)?;
@@ -2123,7 +2132,7 @@ test_vk!(
 	runtime,
 	"requires a Vulkan raster device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let (mut document, mut bin) = fixture_document();
 		for material in document["materials"].as_array_mut().unwrap() {
@@ -2203,7 +2212,7 @@ test_vk!(
 			renderer.begin_frame_glb_with_mode(
 				asset,
 				&camera,
-				GlbDisplayMode::Rendered,
+				SceneDisplayMode::Rendered,
 				None,
 				Some(&ScenePostConfig {
 					enabled: false,
@@ -2248,7 +2257,7 @@ test_vk!(
 	runtime,
 	"requires a Vulkan raster device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let (mut document, mut bin) = fixture_document();
 		document["scene"] = json!(1);
@@ -2392,12 +2401,12 @@ test_vk!(
 			},
 		)?;
 		let camera = Camera::new_orthographic(3.0, 2.0, 0.1, 10.0);
-		let render = |asset: &oa::render::GlbScene, anti_aliasing| -> Result<Vec<u8>> {
+		let render = |asset: &oa::render::SceneModel, anti_aliasing| -> Result<Vec<u8>> {
 			renderer.collect()?;
 			renderer.begin_frame_glb_with_mode(
 				asset,
 				&camera,
-				GlbDisplayMode::Rendered,
+				SceneDisplayMode::Rendered,
 				None,
 				Some(&ScenePostConfig {
 					enabled: false,
@@ -2567,7 +2576,7 @@ test_vk!(
 	"requires a Vulkan raster device",
 	{
 		use image_codec::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let (mut document, mut bin) = fixture_document();
 		document["scene"] = json!(1);
@@ -2689,7 +2698,7 @@ test_vk!(
 			renderer.begin_frame_glb_with_mode(
 				asset,
 				&camera,
-				GlbDisplayMode::Rendered,
+				SceneDisplayMode::Rendered,
 				None,
 				Some(&ScenePostConfig {
 					enabled: false,
@@ -2734,7 +2743,7 @@ test_vk!(
 	runtime,
 	"requires a Vulkan raster device",
 	{
-		use oa::render::{GlbDisplayMode, ScenePostConfig};
+		use oa::render::{SceneDisplayMode, ScenePostConfig};
 
 		let (mut document, mut bin) = fixture_document();
 		document["scene"] = json!(1);
@@ -2789,12 +2798,12 @@ test_vk!(
 			},
 		)?;
 		let camera = Camera::new_orthographic(3.0, 2.0, 0.1, 10.0);
-		let render = |asset: &oa::render::GlbScene, anti_aliasing| -> Result<[u8; 4]> {
+		let render = |asset: &oa::render::SceneModel, anti_aliasing| -> Result<[u8; 4]> {
 			renderer.collect()?;
 			renderer.begin_frame_glb_with_mode(
 				asset,
 				&camera,
-				GlbDisplayMode::Rendered,
+				SceneDisplayMode::Rendered,
 				None,
 				Some(&ScenePostConfig {
 					enabled: false,
@@ -2937,6 +2946,7 @@ test_vk!(
 		);
 		let scene = Scene {
 			stage_root: None,
+			texture_paths: Vec::new(),
 			default_camera: None,
 			meshes: vec![
 				SceneMesh {
@@ -3078,6 +3088,7 @@ test_vk!(
 		);
 		let scene = Scene {
 			stage_root: None,
+			texture_paths: Vec::new(),
 			default_camera: None,
 			meshes: vec![
 				SceneMesh {
@@ -3197,6 +3208,172 @@ test_vk!(
 	}
 );
 
+test_vk!(
+	ssr_reflects_physical_radiance_without_blackout,
+	runtime,
+	"requires a Vulkan raster device",
+	{
+		use oa::render::{
+			Camera, Material, MaterialId, Renderer, RendererConfig, Scene, SceneMaterial, SceneMesh,
+			SceneMeshId, SceneNode, SceneNodeId, SurfaceMaterial,
+		};
+
+		const WIDTH: usize = 96;
+		const HEIGHT: usize = 96;
+
+		let floor = gi_ssr_quad_mesh(
+			[
+				[-3.0, 0.0, 3.0],
+				[3.0, 0.0, 3.0],
+				[3.0, 0.0, -3.0],
+				[-3.0, 0.0, -3.0],
+			],
+			[0.0, 1.0, 0.0],
+		);
+		let wall = gi_ssr_quad_mesh(
+			[
+				[-1.4, 0.05, -0.75],
+				[1.4, 0.05, -0.75],
+				[1.4, 1.9, -0.75],
+				[-1.4, 1.9, -0.75],
+			],
+			[0.0, 0.0, 1.0],
+		);
+		// Physical daylight radiance (~20,000 cd/m² at EV100 = 14) must not be
+		// crushed to black by a unit-scale SSR radiance clamp.
+		let scene = Scene {
+			meshes: vec![
+				SceneMesh {
+					id: SceneMeshId(1),
+					name: "floor".to_owned(),
+					data: floor,
+				},
+				SceneMesh {
+					id: SceneMeshId(2),
+					name: "wall".to_owned(),
+					data: wall,
+				},
+			],
+			materials: vec![
+				SceneMaterial {
+					id: MaterialId(1),
+					name: "glossy_metal".to_owned(),
+					data: Material::Surface(SurfaceMaterial {
+						base_color: [0.95, 0.95, 0.95],
+						metalness: 1.0,
+						roughness: 0.08,
+						..SurfaceMaterial::default()
+					}),
+				},
+				SceneMaterial {
+					id: MaterialId(2),
+					name: "physical_red_wall".to_owned(),
+					data: Material::Surface(SurfaceMaterial {
+						base_color: [0.0, 0.0, 0.0],
+						roughness: 0.8,
+						emission_color: [1.0, 0.35, 0.06],
+						// `surface.frag.slang` scales emission by `1 / exposure` (`2^14 = 16384`),
+						// putting ~32,768 cd/m² into the HDR buffer — physical daylight range.
+						emission_scale: 2.0,
+						..SurfaceMaterial::default()
+					}),
+				},
+			],
+			nodes: vec![
+				SceneNode {
+					id: SceneNodeId(1),
+					name: "floor".to_owned(),
+					parent: SceneNodeId(0),
+					mesh: SceneMeshId(1),
+					material: Some(MaterialId(1)),
+					local_transform: oa::Transform::new(),
+					visible: true,
+				},
+				SceneNode {
+					id: SceneNodeId(2),
+					name: "wall".to_owned(),
+					parent: SceneNodeId(0),
+					mesh: SceneMeshId(2),
+					material: Some(MaterialId(2)),
+					local_transform: oa::Transform::new(),
+					visible: true,
+				},
+			],
+			..Scene::default()
+		};
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width: WIDTH as u32,
+				height: HEIGHT as u32,
+				target_slot_count: 1,
+				max_vertex_count: 32,
+				max_index_count: 64,
+				max_materials_per_scene: 2,
+				ambient: 0.0,
+				light_direction: [0.0, -1.0, 0.0],
+				clear_color: Color::new(0.0, 0.0, 0.0, 1.0),
+			},
+		)?;
+		let camera = Camera::new_perspective(
+			Vec3 {
+				x: 0.0,
+				y: 1.1,
+				z: 2.6,
+			},
+			Vec3 {
+				x: 0.0,
+				y: 0.35,
+				z: -1.0,
+			},
+			50.0,
+			WIDTH as f32 / HEIGHT as f32,
+			0.1,
+			30.0,
+		);
+		let render_floor_row = |ssr: bool| -> Result<Vec<[u8; 4]>> {
+			renderer.collect()?;
+			renderer.begin_frame_scene_with_post(
+				&scene,
+				&camera,
+				Some(&oa::render::ScenePostConfig {
+					enabled: true,
+					exposure: 14.0,
+					exposure_auto: false,
+					tone_mapping: true,
+					ssr,
+					ssr_strength: 1.0,
+					ssr_max_roughness: 0.55,
+					..Default::default()
+				}),
+			)?;
+			let pixels = renderer.submit_frame()?.consume_readback()?;
+			let row = HEIGHT * 3 / 4;
+			Ok(
+				(36..60)
+					.map(|x| pixels.as_chunks::<4>().0[row * WIDTH + x])
+					.collect(),
+			)
+		};
+		let without_ssr = render_floor_row(false)?;
+		let with_ssr = render_floor_row(true)?;
+		for px in &without_ssr {
+			assert!(
+				px[0] < 10,
+				"expected dark floor without SSR at EV100=14, got {px:?}"
+			);
+		}
+		// Every pixel across the reflection strip must be continuously lit (no dotted gaps).
+		for (i, px) in with_ssr.iter().enumerate() {
+			assert!(
+				px[0] > 140 && px[0] > px[1].saturating_add(40) && px[1] > px[2].saturating_add(20),
+				"expected continuous red-orange SSR reflection at strip offset {i} (no dotted gaps): {px:?}"
+			);
+		}
+		renderer.close()
+	}
+);
+
 #[test]
 fn camera_filmback_and_focal_length_round_trip() {
 	let mut cam = Camera::new_perspective(
@@ -3294,6 +3471,7 @@ test_vk!(
 		// Red strip sits far behind the focal plane (z = -12, distance 16m).
 		let scene = Scene {
 			stage_root: None,
+			texture_paths: Vec::new(),
 			default_camera: None,
 			meshes: vec![
 				SceneMesh {
@@ -3518,6 +3696,7 @@ test_vk!(
 		// and smear heavily under shallow depth of field.
 		let scene = Scene {
 			stage_root: None,
+			texture_paths: Vec::new(),
 			default_camera: None,
 			meshes: vec![
 				SceneMesh {
@@ -4567,6 +4746,134 @@ test_vk!(
 		assert!(
 			max_diff <= 1,
 			"specialized scene_post pixels must match uber-shader output (max_diff={max_diff})"
+		);
+		renderer.close()?;
+		Ok(())
+	}
+);
+
+#[cfg(feature = "viewer")]
+test_vk!(
+	glb_headless_material_graph_roughness_texture,
+	runtime,
+	"requires a Vulkan raster device",
+	{
+		use oa::render::{
+			MATERIAL_GRAPH_TEXTURE_SLOTS, MaterialGraphTexture, MaterialShader, SceneDisplayMode,
+			ScenePostConfig, SurfaceMaterial,
+		};
+
+		let mut model = oa::render::SceneAsset::empty().upload(&runtime)?;
+		let node_idx = model.add_mesh_node(
+			"sphere",
+			oa::render::create_sphere(0.9, 24, 32)?,
+			oa::Transform::new(),
+		);
+		// Write a glossy roughness PNG (12/255 ≈ 0.047) and load it through
+		// `SceneModel::load_texture_file`.
+		let mut pixels = vec![0u8; 64 * 64 * 4];
+		for chunk in pixels.as_chunks_mut::<4>().0 {
+			*chunk = [12u8, 12u8, 12u8, 255u8];
+		}
+		let tmp_path = std::env::temp_dir().join(format!(
+			"oa_test_roughness_graph_{}.png",
+			std::process::id()
+		));
+		let tex = oa::render::texture_from_rgba8_on(&runtime, &pixels, 64, 64)?;
+		oa::render::save_texture_file(&tex, &tmp_path, 90)?;
+		let handle = model.load_texture_file(&tmp_path)?;
+		let _ = std::fs::remove_file(&tmp_path);
+
+		let mut graph_textures = [None; MATERIAL_GRAPH_TEXTURE_SLOTS];
+		graph_textures[0] = Some(MaterialGraphTexture {
+			handle,
+			srgb: false,
+		});
+		let mat_id = model.scene().nodes[node_idx]
+			.material
+			.expect("sphere material");
+		let surface = model
+			.surface_material_mut(mat_id)
+			.expect("surface material");
+		*surface = SurfaceMaterial {
+			base_color: [0.8, 0.8, 0.8],
+			metalness: 1.0,
+			roughness: 1.0,
+			shader: Some(MaterialShader {
+				statements: std::sync::Arc::from(
+					"\tmaterial.roughness = saturate(material.roughness * ((material_textures[material.tex_idx2.z].Sample(uv).rgb).x));\n\toa_graph_mask |= OA_GRAPH_ROUGHNESS;\n",
+				),
+				textures: graph_textures,
+			}),
+			..SurfaceMaterial::default()
+		};
+
+		let camera = Camera::new_perspective(
+			Vec3 {
+				x: 0.0,
+				y: 0.0,
+				z: 2.8,
+			},
+			Vec3::default(),
+			45.0,
+			1.0,
+			0.1,
+			10.0,
+		);
+		let renderer = Renderer::new(
+			&runtime,
+			RendererConfig {
+				width: 128,
+				height: 128,
+				max_vertex_count: 4096,
+				max_index_count: 16384,
+				max_materials_per_scene: 4,
+				target_slot_count: 1,
+				..Default::default()
+			},
+		)?;
+		let post = ScenePostConfig {
+			enabled: true,
+			exposure_auto: false,
+			exposure: 0.0,
+			ssr: true,
+			..Default::default()
+		};
+		// Frame 0 uses the stock uber-shader (roughness = 1.0 matte) while
+		// queuing background Slang JIT compilation for the MRT graph variant.
+		renderer.begin_frame_glb_with_mode(
+			&model,
+			&camera,
+			SceneDisplayMode::Rendered,
+			None,
+			Some(&post),
+		)?;
+		let uber_pixels = renderer.submit_frame()?.consume_readback()?;
+		let mut max_diff = 0u8;
+		for _ in 0..30 {
+			std::thread::sleep(std::time::Duration::from_millis(100));
+			renderer.collect()?;
+			renderer.begin_frame_glb_with_mode(
+				&model,
+				&camera,
+				SceneDisplayMode::Rendered,
+				None,
+				Some(&post),
+			)?;
+			let jit_pixels = renderer.submit_frame()?.consume_readback()?;
+			max_diff = uber_pixels
+				.iter()
+				.zip(jit_pixels.iter())
+				.map(|(&a, &b)| a.abs_diff(b))
+				.max()
+				.unwrap_or(0);
+			if max_diff >= 40 {
+				break;
+			}
+		}
+		assert!(
+			max_diff >= 40,
+			"roughness graph texture must visibly change glossy vs rough shading (max_diff={max_diff})"
 		);
 		renderer.close()?;
 		Ok(())

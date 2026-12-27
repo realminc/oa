@@ -163,23 +163,33 @@ impl SceneTransparency {
 	) -> Result<Pipelines> {
 		let mut desc = surface_pipeline_desc(scene_layout);
 		let cache = device.pipeline_cache()?;
-		let create_pipeline = |desc: &GraphicsPipelineDesc| {
-			GraphicsPipeline::create(
-				&device.logical.handle,
-				Some(device.physical.limits.max_push_constants_size),
-				cache.raw(),
-				desc,
-			)
+		let create_pipeline = |desc: &GraphicsPipelineDesc, sample_shaded: bool| {
+			if sample_shaded {
+				GraphicsPipeline::create_sample_shaded(
+					&device.logical.handle,
+					Some(device.physical.limits.max_push_constants_size),
+					cache.raw(),
+					desc,
+				)
+			} else {
+				GraphicsPipeline::create(
+					&device.logical.handle,
+					Some(device.physical.limits.max_push_constants_size),
+					cache.raw(),
+					desc,
+				)
+			}
 		};
 		desc.samples = samples;
 		desc.name = "transparent depth peel";
+		desc.depth = GraphicsDepth::WriteAndTestGreater;
 		let hdr_format = desc.color_format;
 		desc.fragment_spv = fragment_spv;
 		desc.color_format = vk::Format::UNDEFINED;
 		if let GraphicsLayoutSource::Owned { set_layouts, .. } = &mut desc.layout {
 			set_layouts.push(peel_layout);
 		}
-		let select = create_pipeline(&desc)?;
+		let select = create_pipeline(&desc, samples != vk::SampleCountFlagBits::_1_BIT)?;
 		desc.name = "transparent layer composite";
 		desc.fragment_spv = include_bytes!(concat!(
 			env!("OA_SHADER_DIR"),
@@ -189,7 +199,7 @@ impl SceneTransparency {
 		desc.depth = GraphicsDepth::TestEqual;
 		desc.blend = GraphicsBlend::PremultipliedAlpha;
 		desc.layout = GraphicsLayoutSource::External(select.layout());
-		let composite = create_pipeline(&desc)?;
+		let composite = create_pipeline(&desc, false)?;
 		Ok(Pipelines { select, composite })
 	}
 
@@ -371,7 +381,7 @@ impl PeelFrame {
 				.set_store_op(vk::AttachmentStoreOp::STORE)
 				.set_clear_value(vk::ClearValue {
 					depth_stencil: vk::ClearDepthStencilValue {
-						depth: 1.0,
+						depth: 0.0,
 						stencil: 0,
 					},
 				});

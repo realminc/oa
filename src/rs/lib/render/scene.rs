@@ -239,6 +239,11 @@ pub struct Scene {
 	/// an authored prim and should be skipped when mapping nodes back to
 	/// authored paths.
 	pub stage_root: Option<SceneNodeId>,
+	/// Best-effort source label per image index (`TextureHandle.0 - 1`):
+	/// the USD `inputs:file` asset path, glTF `uri`, or image `name`.
+	/// `""` (or a missing entry) for embedded or importer-synthesized
+	/// textures that have no source path.
+	pub texture_paths: Vec<String>,
 }
 
 /// Validate one scene without retaining or uploading it.
@@ -744,8 +749,10 @@ impl MeshBvh {
 	fn build(mesh: &MeshData) -> Self {
 		let triangles = mesh.indices.as_chunks::<3>().0;
 		let tri_count = triangles.len();
-		let mut tri_bounds: Vec<([f32; 3], [f32; 3], [f32; 3])> = Vec::with_capacity(tri_count);
-		for &[a, b, c] in triangles {
+		let mut tri_bounds: Vec<([f32; 3], [f32; 3], [f32; 3])> =
+			vec![([0.0; 3], [0.0; 3], [0.0; 3]); tri_count];
+		let compute_tri_bound = |ti: usize| {
+			let [a, b, c] = triangles[ti];
 			let v0 = mesh.vertices[a as usize].position;
 			let v1 = mesh.vertices[b as usize].position;
 			let v2 = mesh.vertices[c as usize].position;
@@ -764,7 +771,19 @@ impl MeshBvh {
 				(min[1] + max[1]) * 0.5,
 				(min[2] + max[2]) * 0.5,
 			];
-			tri_bounds.push((min, max, centroid));
+			(min, max, centroid)
+		};
+		if tri_count >= 4096 {
+			crate::runtime::scheduler::TaskScheduler::shared().parallel_for_slice_mut(
+				crate::runtime::scheduler::TaskClass::Foreground,
+				&mut tri_bounds,
+				1024,
+				|ti, slot| *slot = compute_tri_bound(ti),
+			);
+		} else {
+			for (ti, slot) in tri_bounds.iter_mut().enumerate() {
+				*slot = compute_tri_bound(ti);
+			}
 		}
 		let mut tri_indices: Vec<u32> = (0..tri_count as u32).collect();
 		let mut nodes = Vec::with_capacity((tri_count / 2).max(1));
@@ -774,8 +793,188 @@ impl MeshBvh {
 			max: [0.0; 3],
 			count: tri_count as u32,
 		});
-		Self::subdivide(0, 0, tri_count, &tri_bounds, &mut tri_indices, &mut nodes);
+		if tri_count >= 8192 {
+			Self::build_parallel_top_down(tri_count, &tri_bounds, &mut tri_indices, &mut nodes);
+		} else {
+			Self::subdivide(0, 0, tri_count, &tri_bounds, &mut tri_indices, &mut nodes);
+		}
 		Self { nodes, tri_indices }
+	}
+
+	/// Partition the top 3 levels sequentially into up to 8 disjoint triangle
+	/// sub-ranges, build each subtree concurrently on the Foreground pool with
+	/// zero locks, then stitch the flat node arrays deterministically.
+	fn build_parallel_top_down(
+		tri_count: usize,
+		tri_bounds: &[([f32; 3], [f32; 3], [f32; 3])],
+		tri_indices: &mut [u32],
+		nodes: &mut Vec<MeshBvhNode>,
+	) {
+		const PARALLEL_SPLIT_DEPTH: usize = 3;
+		let mut frontier: Vec<(usize, usize, usize)> = Vec::with_capacity(1 << PARALLEL_SPLIT_DEPTH);
+		Self::collect_parallel_frontier(
+			0,
+			0,
+			tri_count,
+			PARALLEL_SPLIT_DEPTH,
+			tri_bounds,
+			tri_indices,
+			nodes,
+			&mut frontier,
+		);
+		if frontier.len() <= 1 {
+			for (node_idx, first, count) in frontier {
+				Self::subdivide(node_idx, first, count, tri_bounds, tri_indices, nodes);
+			}
+			return;
+		}
+		// Sort by ascending `first` so `split_at_mut` produces disjoint mutable
+		// slices with zero unsafe code.
+		frontier.sort_unstable_by_key(|&(_, first, _)| first);
+		let mut subtrees: Vec<(usize, usize, &mut [u32], Vec<MeshBvhNode>)> =
+			Vec::with_capacity(frontier.len());
+		let mut rest: &mut [u32] = tri_indices;
+		let mut cursor = 0usize;
+		for (node_idx, first, count) in frontier {
+			let skip = first - cursor;
+			let (_, tail) = rest.split_at_mut(skip);
+			let (sub, next_rest) = tail.split_at_mut(count);
+			subtrees.push((node_idx, first, sub, Vec::new()));
+			rest = next_rest;
+			cursor = first + count;
+		}
+		crate::runtime::scheduler::TaskScheduler::shared().parallel_for_slice_mut(
+			crate::runtime::scheduler::TaskClass::Foreground,
+			&mut subtrees,
+			1,
+			|_k, out| {
+				let count = out.2.len();
+				let mut local = Vec::with_capacity((count / 2).max(1));
+				local.push(MeshBvhNode {
+					min: [0.0; 3],
+					left_or_first: 0,
+					max: [0.0; 3],
+					count: count as u32,
+				});
+				Self::subdivide(0, 0, count, tri_bounds, out.2, &mut local);
+				out.3 = local;
+			},
+		);
+		// Stitch every local subtree into the root `nodes` array.
+		for (node_idx, base_first, _sub, mut local) in subtrees {
+			if local.is_empty() {
+				continue;
+			}
+			let dst_base = nodes.len();
+			for n in &mut local {
+				if n.count > 0 {
+					n.left_or_first += base_first as u32;
+				} else {
+					n.left_or_first = (n.left_or_first as usize - 1 + dst_base) as u32;
+				}
+			}
+			nodes[node_idx] = local[0];
+			nodes.extend_from_slice(&local[1..]);
+		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn collect_parallel_frontier(
+		node_idx: usize,
+		first: usize,
+		count: usize,
+		depth_left: usize,
+		tri_bounds: &[([f32; 3], [f32; 3], [f32; 3])],
+		tri_indices: &mut [u32],
+		nodes: &mut Vec<MeshBvhNode>,
+		frontier: &mut Vec<(usize, usize, usize)>,
+	) {
+		if depth_left == 0 || count <= MESH_BVH_LEAF_SIZE * 4 {
+			frontier.push((node_idx, first, count));
+			return;
+		}
+		let mut bmin = [f32::INFINITY; 3];
+		let mut bmax = [f32::NEG_INFINITY; 3];
+		let mut cmin = [f32::INFINITY; 3];
+		let mut cmax = [f32::NEG_INFINITY; 3];
+		for &ti in &tri_indices[first..first + count] {
+			let (tmin, tmax, tc) = tri_bounds[ti as usize];
+			for a in 0..3 {
+				bmin[a] = bmin[a].min(tmin[a]);
+				bmax[a] = bmax[a].max(tmax[a]);
+				cmin[a] = cmin[a].min(tc[a]);
+				cmax[a] = cmax[a].max(tc[a]);
+			}
+		}
+		nodes[node_idx].min = bmin;
+		nodes[node_idx].max = bmax;
+		let extents = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+		let axis = if extents[1] > extents[0] && extents[1] >= extents[2] {
+			1
+		} else if extents[2] > extents[0] {
+			2
+		} else {
+			0
+		};
+		if extents[axis] <= 1.0e-7 {
+			nodes[node_idx].left_or_first = first as u32;
+			nodes[node_idx].count = count as u32;
+			return;
+		}
+		let split = 0.5 * (cmin[axis] + cmax[axis]);
+		let mut i = first;
+		let mut j = first + count;
+		while i < j {
+			let ti = tri_indices[i] as usize;
+			if tri_bounds[ti].2[axis] < split {
+				i += 1;
+			} else {
+				j -= 1;
+				tri_indices.swap(i, j);
+			}
+		}
+		let left_count = i - first;
+		let left_count = if left_count == 0 || left_count == count {
+			count / 2
+		} else {
+			left_count
+		};
+		let right_count = count - left_count;
+		let left_child = nodes.len();
+		nodes.push(MeshBvhNode {
+			min: [0.0; 3],
+			left_or_first: first as u32,
+			max: [0.0; 3],
+			count: left_count as u32,
+		});
+		nodes.push(MeshBvhNode {
+			min: [0.0; 3],
+			left_or_first: (first + left_count) as u32,
+			max: [0.0; 3],
+			count: right_count as u32,
+		});
+		nodes[node_idx].left_or_first = left_child as u32;
+		nodes[node_idx].count = 0;
+		Self::collect_parallel_frontier(
+			left_child,
+			first,
+			left_count,
+			depth_left - 1,
+			tri_bounds,
+			tri_indices,
+			nodes,
+			frontier,
+		);
+		Self::collect_parallel_frontier(
+			left_child + 1,
+			first + left_count,
+			right_count,
+			depth_left - 1,
+			tri_bounds,
+			tri_indices,
+			nodes,
+			frontier,
+		);
 	}
 
 	fn subdivide(

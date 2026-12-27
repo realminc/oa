@@ -1,12 +1,12 @@
-//! Unreal Engine 5 Persona 1:1 skeletal bone & 3D joint display.
+//! Skeletal bone & 3D joint display in the style of Unreal's Persona viewport.
 //!
 //! Matches Unreal Engine's `SkeletalDebugRendering` look:
 //! - Smooth-shaded joint spheres with uniform or rest-pose proportional radii,
 //!   perspective-scaled and depth-sorted in 3D
 //! - Clean 4-sided tapered bone pyramids emerging tangentially from each parent
 //!   joint sphere to the child joint, with solid shaded facets and ridge edges
-//! - Unreal orange-amber primary selection, mint multi-selection, frost-cyan
-//!   hover, and optional RGB Local Rotation Axes (LRA) triads
+//! - Selection highlights share the mesh selection schema (gold primary, amber
+//!   multi-selection, blue hover) plus optional RGB Local Rotation Axes triads
 //!
 //! Shared by both `oa view` (read-only animation preview) and `oa edit`
 //! (interactive joint picking, hierarchy highlight, and transform gizmo editing).
@@ -23,14 +23,17 @@ use crate::{
 /// Visual styling and selection highlights for skeletal bone/joint rendering.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SkeletonOverlayOptions<'a> {
-	/// Scene node indices currently selected (highlighted in cyan/green or gold).
+	/// Scene node indices currently selected (highlighted in amber/gold).
 	pub selected_nodes: &'a [usize],
-	/// Primary active selected scene node index (highlighted in warm Unreal/Maya gold).
+	/// Primary active selected scene node index (highlighted in bright gold).
 	pub primary_node: Option<usize>,
-	/// Hovered scene node index (soft bright highlight).
+	/// Hovered scene node index (blue pre-highlight).
 	pub hovered_node: Option<usize>,
 	/// Draw RGB Local Rotation Axes (LRA) on all joints (always drawn on primary selected joint).
 	pub show_joint_axes: bool,
+	/// Draw joints through scene geometry (x-ray). `false` depth-sorts them
+	/// against the scene like normal geometry.
+	pub xray: bool,
 	/// Show only hovered and selected joint spheres instead of the full rig.
 	pub highlighted_only: bool,
 	/// Optional uniform bone scale multiplier (`1.0` default).
@@ -49,6 +52,7 @@ impl<'a> SkeletonOverlayOptions<'a> {
 			primary_node: None,
 			hovered_node: None,
 			show_joint_axes: false,
+			xray: true,
 			highlighted_only: false,
 			bone_scale: 1.0,
 			uniform_radius: None,
@@ -66,25 +70,30 @@ enum JointHighlight {
 }
 
 impl JointHighlight {
+	// One selection schema shared with mesh/object picking: the hover and
+	// selected colors mirror the `selection_mask` outline pass in
+	// `scene_post.frag.slang` so all viewport selections read alike.
 	fn base_rgb(self) -> [f32; 3] {
 		match self {
-			// Unified Unreal Engine Persona light-silver matte tone (shared by sphere + bone).
+			// Unselected joints: neutral light-silver matte (shared by sphere + bone).
 			Self::Normal => [0.85, 0.87, 0.90],
-			// Hover: bright sky-white glow.
-			Self::Hovered => [0.72, 0.92, 1.0],
-			// Multi-selected: clean emerald/mint accent.
-			Self::Selected => [0.44, 0.92, 0.66],
-			// Primary selected: iconic Unreal Persona warm orange-amber.
-			Self::Primary => [1.0, 0.66, 0.16],
+			// Hover pre-highlight: same cool blue as the mesh selection mask.
+			Self::Hovered => [0.45, 0.74, 1.0],
+			// Selected (non-primary): same amber as secondary mesh selection.
+			Self::Selected => [0.910, 0.490, 0.125],
+			// Primary selected: same bright gold as the active mesh selection.
+			Self::Primary => [1.0, 0.706, 0.267],
 		}
 	}
 
 	fn edge_rgb(self) -> [f32; 3] {
 		match self {
-			Self::Normal => [0.62, 0.65, 0.70],
-			Self::Hovered => [0.85, 0.96, 1.0],
-			Self::Selected => [0.66, 0.98, 0.80],
-			Self::Primary => [1.0, 0.88, 0.45],
+			// Edge rims are dark shades of the base hue, matching how Normal
+			// pairs matte silver fill with a near-black charcoal rim.
+			Self::Normal => [0.08, 0.08, 0.09],
+			Self::Hovered => [0.14, 0.26, 0.40],
+			Self::Selected => [0.36, 0.18, 0.05],
+			Self::Primary => [0.40, 0.26, 0.09],
 		}
 	}
 
@@ -642,6 +651,63 @@ pub fn draw_skeletons(
 				});
 			}
 
+			// Emit the 3 orthogonal great-circle wireframe rings over the shaded
+			// joint sphere (horizontal equatorial ring + two vertical front/side
+			// meridian rings, matching the GPU instanced overlay).
+			const RING_SEGS: usize = 12;
+			let ring_col = hl.edge_rgba(alpha);
+			let ring_axes = [(u_s, v_s), (u_s, axis_s), (v_s, axis_s)];
+			for (axis_a, axis_b) in ring_axes {
+				for seg in 0..RING_SEGS {
+					let t0 = std::f32::consts::TAU * (seg as f32 / RING_SEGS as f32);
+					let t1 = std::f32::consts::TAU * ((seg + 1) as f32 / RING_SEGS as f32);
+					let n0 = axis_a * t0.cos() + axis_b * t0.sin();
+					let n1 = axis_a * t1.cos() + axis_b * t1.sin();
+					let n_mid = (n0 + n1) * 0.5;
+					let w0 = pos + n0 * world_r;
+					let w1 = pos + n1 * world_r;
+					let w_mid = (w0 + w1) * 0.5;
+					let to_camera = if perspective {
+						cam_pos - w_mid
+					} else {
+						cam_back
+					};
+					if n_mid.dot(to_camera) < -0.05 {
+						continue;
+					}
+					let (Some((s0, d0)), Some((s1, d1))) =
+						(project_point(w0, &vp, rect), project_point(w1, &vp, rect))
+					else {
+						continue;
+					};
+					let dx = s1[0] - s0[0];
+					let dy = s1[1] - s0[1];
+					let seg_len = (dx * dx + dy * dy).sqrt();
+					if seg_len <= 0.5 {
+						continue;
+					}
+					let half_w = edge_width * 0.5;
+					let nx = (-dy / seg_len) * half_w;
+					let ny = (dx / seg_len) * half_w;
+					let q0 = [s0[0] + nx, s0[1] + ny];
+					let q1 = [s1[0] + nx, s1[1] + ny];
+					let q2 = [s1[0] - nx, s1[1] - ny];
+					let q3 = [s0[0] - nx, s0[1] - ny];
+					let ring_depth = (d0 + d1) * 0.5 - 1.5e-5;
+					let colors = [ring_col; 3];
+					primitives.push(DrawPrimitive::JointFacet {
+						pts: [q0, q1, q2],
+						colors,
+						depth: ring_depth,
+					});
+					primitives.push(DrawPrimitive::JointFacet {
+						pts: [q0, q2, q3],
+						colors,
+						depth: ring_depth,
+					});
+				}
+			}
+
 			// Draw Local Rotation Axes (RGB triad) on the primary selected joint or all joints if enabled.
 			if (opts.show_joint_axes || hl == JointHighlight::Primary)
 				&& let Some((center, depth)) = project_point(pos, &vp, rect)
@@ -837,6 +903,7 @@ pub(crate) fn build_skeleton_overlay_payload(
 				v_s
 			};
 			let base_rgb = hl.base_rgb();
+			let edge_rgb = hl.edge_rgb();
 			sphere_instances.push([
 				u_s.x * world_r,
 				axis_s.x * world_r,
@@ -854,10 +921,10 @@ pub(crate) fn build_skeleton_overlay_payload(
 				base_rgb[1],
 				base_rgb[2],
 				alpha,
-				0.0,
-				0.0,
-				0.0,
-				0.0,
+				edge_rgb[0],
+				edge_rgb[1],
+				edge_rgb[2],
+				1.0,
 			]);
 			if opts.show_joint_axes || hl == JointHighlight::Primary {
 				let axis_len = world_r * 4.2;
@@ -896,6 +963,7 @@ pub(crate) fn build_skeleton_overlay_payload(
 		key_dir: [key_dir.x, key_dir.y, key_dir.z],
 		fill_dir: [fill_dir.x, fill_dir.y, fill_dir.z],
 		edge_width_px,
+		xray: opts.xray,
 	};
 	(!payload.is_empty()).then_some(payload)
 }

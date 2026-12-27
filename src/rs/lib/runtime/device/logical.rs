@@ -27,6 +27,7 @@ pub(in crate::runtime) mod retirement;
 )]
 pub(in crate::runtime) mod secret_buffer;
 pub(in crate::runtime) mod specialization;
+pub(in crate::runtime) mod submit;
 pub(in crate::runtime) mod swapchain;
 pub(in crate::runtime) mod timeline;
 pub(in crate::runtime) mod timestamp;
@@ -39,7 +40,7 @@ use buffer::RecycledBuffer;
 use command::{CommandPool, CommandPoolKind};
 use commands::{RenderingCommands, SyncCommands};
 use descriptor::DescriptorHeap;
-use pipeline::ComputePipeline;
+use pipeline::{ComputePipeline, GraphicsPipeline};
 use timeline::Timeline;
 
 use super::{
@@ -202,6 +203,9 @@ pub(crate) struct ScenePickFrame {
 /// hardware depth occlusion.
 #[derive(Clone)]
 pub(crate) struct SceneOverlayDraw {
+	/// `true` clears a private depth buffer (x-ray through geometry); `false`
+	/// loads and tests the resolved scene depth like normal geometry.
+	pub xray: bool,
 	pub mesh_pipeline: vk::Pipeline,
 	pub line_pipeline: vk::Pipeline,
 	pub pipeline_layout: vk::PipelineLayout,
@@ -228,6 +232,7 @@ pub(crate) struct SceneOverlayDraw {
 #[derive(Clone, Copy)]
 pub(crate) struct SceneIndirectBucket {
 	pub cull_back: bool,
+	pub is_alpha_masked: bool,
 	pub material_index: u32,
 	/// Starting command index inside `indirect_cmds_buf`.
 	pub offset: u32,
@@ -241,6 +246,8 @@ pub(crate) struct SceneIndirectBucket {
 #[derive(Clone, Copy)]
 pub(crate) struct SceneHizMipStep {
 	pub descriptor_set: vk::DescriptorSet,
+	pub base_mip: u32,
+	pub mip_count: u32,
 	pub src_width: u32,
 	pub src_height: u32,
 	pub dst_width: u32,
@@ -256,6 +263,17 @@ pub(crate) struct SceneHizPass {
 	pub mip_levels: u32,
 	pub old_layout: vk::ImageLayout,
 	pub steps: Vec<SceneHizMipStep>,
+}
+
+/// Clustered 3D Froxel Light Grid injection compute pass (`scene_light_grid.comp.slang`).
+#[derive(Clone, Copy)]
+pub(crate) struct SceneLightGridPass {
+	pub pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub descriptor_set: vk::DescriptorSet,
+	pub grid_buffer: vk::Buffer,
+	pub indices_buffer: vk::Buffer,
+	pub push_data: [u8; 96],
 }
 
 /// GPU frustum + two-phase Hi-Z occlusion culling & indirect draw compaction.
@@ -297,9 +315,38 @@ pub(crate) struct SceneExposurePass {
 pub(crate) struct SceneBloomStep {
 	pub descriptor_set: vk::DescriptorSet,
 	pub dst_mip: u32,
+	/// Number of mips written by this dispatch (`1` for Mode 0/1/2, `1..=3` for Mode 3 LDS SPD).
+	pub mip_count: u32,
+	/// True when `dst_mip` is currently in `SHADER_READ_ONLY_OPTIMAL` and must
+	/// transition to `GENERAL` before this upsample step writes to it.
+	pub pre_general_barrier: bool,
 	pub dst_width: u32,
 	pub dst_height: u32,
 	pub push_data: [u8; 32],
+}
+
+/// Single-pass 4-mip LDS compute HDR mip-chain downsample pass (`scene_hdr_mips.comp.slang`).
+#[derive(Clone, Copy)]
+pub(crate) struct SceneHdrMipsPass {
+	pub pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub descriptor_set: vk::DescriptorSet,
+	pub dst1_width: u32,
+	pub dst1_height: u32,
+	pub mip_count: u32,
+}
+
+/// Unified half-resolution temporal reprojection & denoising pass (Wave 4A).
+#[derive(Clone, Copy)]
+pub(crate) struct SceneTemporalPass {
+	pub pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub descriptor_set: vk::DescriptorSet,
+	pub prev_images: [vk::Image; 4],
+	pub prev_needs_init: bool,
+	pub curr_images: [vk::Image; 4],
+	pub curr_old_layout: vk::ImageLayout,
+	pub push_data: [u8; 116],
 }
 
 /// Split compute post-processing passes executed before the slim resolve pass:
@@ -318,6 +365,10 @@ pub(crate) struct ScenePostComputePass {
 	pub bloom_image: vk::Image,
 	pub bloom_mips: u32,
 	pub exposure_state_buffer: vk::Buffer,
+	/// 32-byte indirect dispatch arguments buffer (`[0..16)` DoF, `[16..32)` SSR).
+	pub tile_indirect_buffer: vk::Buffer,
+	/// Compacted active tile coordinate worklist SSBO for DoF & SSR indirect dispatch.
+	pub active_tiles_buffer: vk::Buffer,
 	/// Optional 1-thread sun-flare disk occlusion test (`exposure_state[1].x`).
 	pub sun_occ: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 20])>,
 	/// Optional compute Karis bloom downsample + tent upsample pyramid.
@@ -335,9 +386,11 @@ pub(crate) struct ScenePostComputePass {
 	/// `ss_route_timing`.
 	pub(crate) ss_route_timings: Option<std::sync::Arc<timestamp::RouteTimings>>,
 	/// Optional half-res Hi-Z SSR pass.
-	pub ssr: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 112])>,
+	pub ssr: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 128])>,
 	/// Optional half-res 3-stage tile-culled DoF pass.
 	pub dof: Option<(vk::Pipeline, vk::PipelineLayout, [u8; 48])>,
+	/// Optional unified half-res temporal reprojection & denoising pass (SS + SSR).
+	pub temporal: Option<SceneTemporalPass>,
 }
 
 /// Parameters for the HDR → display resolve pass inside
@@ -358,6 +411,12 @@ pub(crate) struct ScenePostDraw<'a> {
 	pub gbuffer_pipeline: Option<vk::Pipeline>,
 	/// Optional MRT opaque + cull pipelines emitting HDR + SSR G-buffer in one pass.
 	pub mrt_pipelines: Option<(vk::Pipeline, vk::Pipeline)>,
+	/// Optional vertex-only depth prepass pipelines `(double_sided, cull_back)`
+	/// executed before dense opaque scenes to eliminate shading overdraw.
+	pub z_prepass: Option<(vk::Pipeline, vk::Pipeline)>,
+	/// Per-material JIT-specialized graph pipelines: `[opaque, opaque_cull, blend]`
+	/// indexed by `material_index`. `None` falls back to the stock pipeline.
+	pub material_graph_pipelines: Vec<[Option<Arc<GraphicsPipeline>>; 3]>,
 	/// Optional single-sample depth-only pipeline for translucent DoF surface depth.
 	pub dof_depth_pipeline: Option<vk::Pipeline>,
 	/// True when DoF reuses single-sample `peel.layers[0]` as translucent depth.
@@ -367,6 +426,8 @@ pub(crate) struct ScenePostDraw<'a> {
 	pub refraction_depth: bool,
 	/// True when any resolve stage or auto-exposure meter reads HDR mips > 0.
 	pub hdr_mips: bool,
+	/// Optional 4-mip LDS compute HDR mip-chain downsample pass (replaces serial blits).
+	pub hdr_mips_compute: Option<SceneHdrMipsPass>,
 	/// True when auto-exposure metering needs the deepest HDR mip copied to host.
 	pub meter_copy: bool,
 	/// True when the caller needs full-resolution RGBA8 GPU→host color readback.
@@ -377,6 +438,9 @@ pub(crate) struct ScenePostDraw<'a> {
 	pub pipeline: vk::Pipeline,
 	/// Pipeline layout owning the sampler set and post push range.
 	pub pipeline_layout: vk::PipelineLayout,
+	/// Optional single-dispatch compute resolve pipeline (`scene_post.comp.slang`)
+	/// writing directly to storage display/TAA-staging color (Wave 4C).
+	pub post_compute_resolve: Option<(vk::Pipeline, vk::PipelineLayout)>,
 	/// Descriptor set 0: combined image sampler bound to the HDR view.
 	pub descriptor_set: vk::DescriptorSet,
 	/// Raw push constant bytes (must be `SCENE_POST_PUSH_SIZE` long).
@@ -385,10 +449,49 @@ pub(crate) struct ScenePostDraw<'a> {
 	pub hiz: Option<SceneHizPass>,
 	/// Optional GPU frustum + two-phase Hi-Z indirect opaque culling pass.
 	pub cull: Option<SceneCullPass>,
+	/// Optional Clustered 3D Froxel Light Grid injection compute pass.
+	pub light_grid: Option<SceneLightGridPass>,
 	/// Optional 2-pass GPU compute auto-exposure histogram & adaptation pass.
 	pub exposure: Option<SceneExposurePass>,
 	/// Optional split compute post-processing passes (bloom, SSAO/SSGI, SSR, DoF, sun-occ).
 	pub post_compute: Option<ScenePostComputePass>,
+	/// Optional full-resolution Halton-jittered TAA compute resolve pass.
+	pub taa: Option<SceneTaaPass>,
+	/// Optional per-object rigid & GPU-skinned motion vector pass + snapshot copies (Wave 4D).
+	pub velocity: Option<SceneVelocityPass>,
+}
+
+/// Per-object rigid & GPU-skinned motion vector pass + end-of-frame snapshots (Wave 4D).
+#[derive(Clone, Copy)]
+pub(crate) struct SceneVelocityPass {
+	pub render: Option<SceneVelocityRender>,
+	pub snapshot_instances: Option<(vk::Buffer, u64)>,
+	pub snapshot_vertices: Option<(vk::Buffer, u64)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SceneVelocityRender {
+	pub pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub velocity_image: vk::Image,
+	pub velocity_view: vk::ImageView,
+	pub prev_vertex_buffer: vk::Buffer,
+	pub prev_instance_buffer: vk::Buffer,
+	pub push_data: [u8; 128],
+}
+
+/// Full-resolution Halton-jittered Temporal Anti-Aliasing pass (Wave 4B).
+#[derive(Clone, Copy)]
+pub(crate) struct SceneTaaPass {
+	pub pipeline: vk::Pipeline,
+	pub pipeline_layout: vk::PipelineLayout,
+	pub descriptor_set: vk::DescriptorSet,
+	pub staging_image: vk::Image,
+	pub staging_view: vk::ImageView,
+	pub prev_history_image: vk::Image,
+	pub prev_history_layout: vk::ImageLayout,
+	pub out_history_image: vk::Image,
+	pub push_data: [u8; 96],
 }
 
 /// Image/view handles extracted from an owned `RenderAttachment` for a
@@ -428,6 +531,8 @@ pub(crate) struct SceneFrameNode {
 	pub hdr_mip_levels: u32,
 	/// True when this frame must generate HDR mips `1..hdr_mip_levels`.
 	pub hdr_mips: bool,
+	/// Optional 4-mip LDS compute HDR mip-chain downsample pass.
+	pub hdr_mips_compute: Option<SceneHdrMipsPass>,
 	/// True when this frame must copy `color_image` into `readback_buf`.
 	pub color_readback: bool,
 	/// Selection-silhouette mask attachment.
@@ -483,6 +588,12 @@ pub(crate) struct SceneFrameNode {
 	pub gbuffer: Option<(vk::Pipeline, [SceneAttachmentView; 3])>,
 	/// Optional MRT opaque + cull pipelines emitting HDR + SSR G-buffer in one pass.
 	pub mrt_pipelines: Option<(vk::Pipeline, vk::Pipeline)>,
+	/// Optional vertex-only depth prepass pipelines `(double_sided, cull_back)`
+	/// executed before dense opaque scenes to eliminate shading overdraw.
+	pub z_prepass: Option<(vk::Pipeline, vk::Pipeline)>,
+	/// Per-material JIT-specialized graph pipelines: `[opaque, opaque_cull, blend]`
+	/// indexed by `material_index`. `None` falls back to the stock pipeline.
+	pub material_graph_pipelines: Vec<[Option<Arc<GraphicsPipeline>>; 3]>,
 	/// Translucent DoF depth pipeline and its attachment.
 	pub dof_depth: Option<(vk::Pipeline, SceneAttachmentView)>,
 	/// True when DoF reuses `peel.layers[0]` as translucent depth.
@@ -490,16 +601,25 @@ pub(crate) struct SceneFrameNode {
 	/// HDR → display resolve pipeline state.
 	pub post_pipeline: vk::Pipeline,
 	pub post_pipeline_layout: vk::PipelineLayout,
+	/// Optional compute resolve pipeline (`scene_post.comp.slang`) bypassing
+	/// the fullscreen triangle render pass when storage writes are supported.
+	pub post_compute_resolve: Option<(vk::Pipeline, vk::PipelineLayout)>,
 	pub post_descriptor_set: vk::DescriptorSet,
 	pub post_push_data: Vec<u8>,
 	/// Optional conservative max-depth Hi-Z pyramid build pass.
 	pub hiz: Option<SceneHizPass>,
 	/// Optional GPU frustum + two-phase Hi-Z indirect opaque culling pass.
 	pub cull: Option<SceneCullPass>,
+	/// Optional Clustered 3D Froxel Light Grid injection compute pass.
+	pub light_grid: Option<SceneLightGridPass>,
 	/// Optional 2-pass GPU compute auto-exposure histogram & adaptation pass.
 	pub exposure: Option<SceneExposurePass>,
 	/// Optional split compute post-processing passes (bloom, SSAO/SSGI, SSR, DoF, sun-occ).
 	pub post_compute: Option<ScenePostComputePass>,
+	/// Optional full-resolution Halton-jittered TAA compute resolve pass.
+	pub taa: Option<SceneTaaPass>,
+	/// Optional per-object rigid & GPU-skinned motion vector pass + snapshot copies.
+	pub velocity: Option<SceneVelocityPass>,
 }
 
 /// Geometry source for one graphics frame record.
@@ -541,6 +661,7 @@ pub(in crate::runtime) struct DeviceLogical {
 	pub(super) transfer_command_pool: Mutex<Option<CommandPool>>,
 	pub(super) video_decode_command_pool: Mutex<Option<CommandPool>>,
 	pub(super) video_encode_command_pool: Mutex<Option<CommandPool>>,
+	pub(super) worker_command_pools: command::WorkerCommandPoolBank,
 	pub(super) timeline: Timeline,
 	pub(super) descriptors: DescriptorHeap,
 	pub(super) storage_pool: Mutex<StoragePool>,
@@ -774,6 +895,7 @@ impl DeviceLogical {
 			transfer_command_pool: Mutex::new(None),
 			video_decode_command_pool: Mutex::new(None),
 			video_encode_command_pool: Mutex::new(None),
+			worker_command_pools: command::WorkerCommandPoolBank::new(),
 			timeline,
 			descriptors,
 			storage_pool: Mutex::new(StoragePool::default()),
@@ -943,6 +1065,14 @@ impl Drop for DeviceLogical {
 		if let Some(pool) = graphics_pool.as_mut() {
 			pool.destroy(&self.handle);
 		}
+		let transfer_pool = match self.transfer_command_pool.get_mut() {
+			Ok(pool) => pool,
+			Err(poisoned) => poisoned.into_inner(),
+		};
+		if let Some(pool) = transfer_pool.as_mut() {
+			pool.destroy(&self.handle);
+		}
+		self.worker_command_pools.destroy(&self.handle);
 		// SAFETY: the allocator, timeline, and command pools have been destroyed, and no
 		// other logical-device children remain at this checkpoint.
 		// SAFETY: all children are destroyed; the allocator's clone was released by

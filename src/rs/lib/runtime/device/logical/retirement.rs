@@ -93,6 +93,21 @@ impl RetirementService {
 		let worker = thread::Builder::new()
 			.name("oa-vk-retirement".to_owned())
 			.spawn(move || {
+				// Pin the GPU completion/retirement worker to the host NUMA
+				// node directly attached to this GPU's PCIe root complex on
+				// multi-socket systems to keep completion wakeups local.
+				if let Some(numa) = worker_device.pcie_numa_node() {
+					let topo = crate::runtime::scheduler::HostTopology::cached();
+					if topo.numa_node_count > 1 {
+						let local_cpus: Vec<u32> = topo
+							.cpus
+							.iter()
+							.filter(|c| c.numa_node == numa)
+							.map(|c| c.cpu_id)
+							.collect();
+						crate::runtime::scheduler::pin_current_thread(&local_cpus);
+					}
+				}
 				let mut leaked_device = false;
 				drain_retirement_queue(
 					receiver,

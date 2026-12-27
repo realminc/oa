@@ -33,7 +33,11 @@ const MAX_ENV_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) fn load(
 	runtime: &RuntimeHandle,
 	path: &Path,
-) -> Result<(Rc<NativeRgbaImage>, f32, Rc<crate::render::gi::GiDomeMap>)> {
+) -> Result<(
+	Rc<NativeRgbaImage>,
+	f32,
+	Rc<crate::render::renderer::gi::GiDomeMap>,
+)> {
 	let input = fs::canonicalize(path).map_err(|error| Error::io("open environment HDRI", error))?;
 	let metadata =
 		fs::metadata(&input).map_err(|error| Error::io("inspect environment HDRI", error))?;
@@ -75,7 +79,13 @@ fn pack_hdr_rgb_top_down(
 	width: u32,
 	height: u32,
 	rgb: &[f32],
-) -> Result<(u32, u32, Vec<u8>, crate::render::gi::GiDomeMap, f32)> {
+) -> Result<(
+	u32,
+	u32,
+	Vec<u8>,
+	crate::render::renderer::gi::GiDomeMap,
+	f32,
+)> {
 	if !(1..=2048).contains(&height) || width != height * 2 {
 		return Err(Error::invalid_argument(
 			"Use a 2:1 dome EXR/HDR up to 4096 × 2048",
@@ -142,7 +152,8 @@ fn pack_hdr_rgb_top_down(
 	}
 	let middle = luminances.len() / 2;
 	let median_luminance = *luminances.select_nth_unstable_by(middle, f32::total_cmp).1;
-	let cpu_dome = crate::render::gi::GiDomeMap::from_pixels(cpu, ds_w as u32, ds_h as u32, 0.0);
+	let cpu_dome =
+		crate::render::renderer::gi::GiDomeMap::from_pixels(cpu, ds_w as u32, ds_h as u32, 0.0);
 	Ok((width, height, rgba, cpu_dome, median_luminance.max(1.0e-3)))
 }
 
@@ -151,7 +162,13 @@ fn pack_hdr_rgb_top_down(
 #[allow(clippy::type_complexity)]
 fn decode_radiance_hdr(
 	bytes: &[u8],
-) -> Result<(u32, u32, Vec<u8>, crate::render::gi::GiDomeMap, f32)> {
+) -> Result<(
+	u32,
+	u32,
+	Vec<u8>,
+	crate::render::renderer::gi::GiDomeMap,
+	f32,
+)> {
 	use image_codec::{ImageDecoder, codecs::hdr::HdrDecoder};
 	let decoder = HdrDecoder::new(Cursor::new(bytes))
 		.map_err(|e| Error::invalid_argument(format!("Invalid Radiance HDR: {e}")))?;
@@ -206,7 +223,16 @@ impl ExrChannel {
 #[allow(clippy::type_complexity)]
 fn decode_exr_in_process(
 	bytes: &[u8],
-) -> std::result::Result<(u32, u32, Vec<u8>, crate::render::gi::GiDomeMap, f32), ExrFallback> {
+) -> std::result::Result<
+	(
+		u32,
+		u32,
+		Vec<u8>,
+		crate::render::renderer::gi::GiDomeMap,
+		f32,
+	),
+	ExrFallback,
+> {
 	if bytes.len() < 8 || bytes[0..4] != [0x76, 0x2f, 0x31, 0x01] {
 		return Err(ExrFallback::Fatal(Error::invalid_argument(
 			"Invalid OpenEXR magic header",
@@ -495,7 +521,13 @@ fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<u32> {
 #[allow(clippy::type_complexity)]
 fn decode_exr_via_oiiotool(
 	input: &Path,
-) -> Result<(u32, u32, Vec<u8>, crate::render::gi::GiDomeMap, f32)> {
+) -> Result<(
+	u32,
+	u32,
+	Vec<u8>,
+	crate::render::renderer::gi::GiDomeMap,
+	f32,
+)> {
 	let directory = create_decode_tempdir()?;
 	let decoded = directory.path().join("environment.pfm");
 	let output = Command::new("oiiotool")
@@ -528,7 +560,13 @@ fn decode_exr_via_oiiotool(
 #[allow(clippy::type_complexity)]
 fn decode_pfm(
 	mut file: impl BufRead,
-) -> Result<(u32, u32, Vec<u8>, crate::render::gi::GiDomeMap, f32)> {
+) -> Result<(
+	u32,
+	u32,
+	Vec<u8>,
+	crate::render::renderer::gi::GiDomeMap,
+	f32,
+)> {
 	let invalid = || Error::invalid_argument("Invalid linear RGB data from OpenImageIO");
 
 	if read_header(&mut file)?.trim() != "PF" {

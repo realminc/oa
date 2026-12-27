@@ -8,6 +8,7 @@ use oa::{
 
 mod anilm;
 mod controller;
+mod graph;
 mod stage;
 mod tool;
 mod ui;
@@ -15,19 +16,23 @@ mod ui;
 const DEFAULT_CAMERA_PRESET: CameraPreset = CameraPreset::Maya;
 
 fn default_layout() -> WorkspaceNode {
-	WorkspaceNode::split(
-		UiDirection::Row,
-		0.76,
-		WorkspaceNode::split_min_second(
-			UiDirection::Column,
-			WorkspaceNode::tabs(&["model-viewport"]),
-			WorkspaceNode::tabs(&["model-timeline"]),
-		),
+	WorkspaceNode::split_min_first(
+		UiDirection::Column,
+		WorkspaceNode::tabs(&["model-shelf"]),
 		WorkspaceNode::split(
-			UiDirection::Column,
-			0.48,
-			WorkspaceNode::tabs(&["model-outliner", "model-stage", "model-namespaces"]),
-			WorkspaceNode::tabs(&["model-properties", "model-anilm"]),
+			UiDirection::Row,
+			0.76,
+			WorkspaceNode::split_min_second(
+				UiDirection::Column,
+				WorkspaceNode::tabs(&["model-viewport"]),
+				WorkspaceNode::tabs(&["model-timeline"]),
+			),
+			WorkspaceNode::split(
+				UiDirection::Column,
+				0.48,
+				WorkspaceNode::tabs(&["model-outliner", "model-stage", "model-namespaces"]),
+				WorkspaceNode::tabs(&["model-properties", "model-anilm", "model-node-editor"]),
+			),
 		),
 	)
 }

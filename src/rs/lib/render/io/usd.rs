@@ -1,7 +1,7 @@
 //! Pure-Rust OpenUSD (`.usdz`, `.usdc`, `.usda`, `.usd`) static scene adapter.
 //!
 //! Decodes USDZ packages, binary Crate (`PXR-USDC`) layers, and ASCII
-//! (`#usda 1.0`) layers directly into OA's validated [`GlbAsset`] / [`Scene`]
+//! (`#usda 1.0`) layers directly into OA's validated [`SceneAsset`] / [`Scene`]
 //! representation without external C++ OpenUSD library dependencies.
 
 mod subdivision;
@@ -25,17 +25,16 @@ use crate::{
 	vlm::{INVERSE_TOLERANCE, Mat4, Quat, Vec2, Vec3, Vec4},
 };
 
-use super::{
-	AlphaMode, FlatColorMaterial, GlbAsset, Material, MaterialId, MeshData, MeshVertex, Scene,
-	SceneAnimation, SceneCamera, SceneLight, SceneMaterial, SceneMesh, SceneMeshId, SceneNode,
+use super::super::{
+	AlphaMode, FlatColorMaterial, Material, MaterialId, MeshData, MeshVertex, Scene, SceneAnimation,
+	SceneAsset, SceneCamera, SceneLight, SceneMaterial, SceneMesh, SceneMeshId, SceneNode,
 	SceneNodeId, SceneProjection, SceneSkeleton, SkinnedMeshBind, SurfaceMaterial, TextureHandle,
-	UnlitMaterial, compute_bounds,
-	glb::{
-		DecodedImage, GlbInspection, GlbMaterial, GlbMeshShading, ImageUsage, OA_MAX_IMAGE_BYTES,
-		OA_MAX_IMAGE_EDGE, OA_MAX_MATERIAL_IMAGE_BYTES, OA_MAX_SOURCE_IMAGE_EDGE, linear_to_srgb_u8,
-		spec_gloss_to_metal_rough, srgb_u8_to_linear,
-	},
-	validate_scene,
+	UnlitMaterial, compute_bounds, validate_scene,
+};
+use super::glb::{
+	DecodedImage, GlbInspection, GlbMaterial, GlbMeshShading, ImageUsage, OA_MAX_IMAGE_BYTES,
+	OA_MAX_IMAGE_EDGE, OA_MAX_MATERIAL_IMAGE_BYTES, OA_MAX_SOURCE_IMAGE_EDGE, linear_to_srgb_u8,
+	spec_gloss_to_metal_rough, srgb_u8_to_linear,
 };
 
 use crate::usd::{
@@ -69,7 +68,7 @@ enum Evaluation {
 /// # Errors
 ///
 /// Returns an I/O, format, validation, or budget error.
-pub fn load_usd(path: impl AsRef<Path>) -> Result<GlbAsset> {
+pub fn load_usd(path: impl AsRef<Path>) -> Result<SceneAsset> {
 	load_disk_usd(path.as_ref(), Evaluation::Cage, None)
 }
 
@@ -79,7 +78,7 @@ pub fn load_usd(path: impl AsRef<Path>) -> Result<GlbAsset> {
 /// # Errors
 /// Returns the same decoding and evaluation errors as [`load_usd`].
 #[doc(hidden)]
-pub fn load_usd_preview(path: &Path) -> Result<GlbAsset> {
+pub fn load_usd_preview(path: &Path) -> Result<SceneAsset> {
 	load_disk_usd(path, Evaluation::Preview, None)
 }
 
@@ -90,7 +89,7 @@ pub fn load_usd_preview(path: &Path) -> Result<GlbAsset> {
 /// # Errors
 /// Returns an error for the same conditions as [`load_usd_preview`].
 #[doc(hidden)]
-pub fn load_usd_preview_stage(path: &Path) -> Result<GlbAsset> {
+pub fn load_usd_preview_stage(path: &Path) -> Result<SceneAsset> {
 	load_disk_usd(
 		path,
 		Evaluation::Preview,
@@ -98,7 +97,7 @@ pub fn load_usd_preview_stage(path: &Path) -> Result<GlbAsset> {
 	)
 }
 
-fn load_disk_usd(path: &Path, mode: Evaluation, stage_label: Option<&str>) -> Result<GlbAsset> {
+fn load_disk_usd(path: &Path, mode: Evaluation, stage_label: Option<&str>) -> Result<SceneAsset> {
 	let bytes = read_bounded(path)?;
 	if bytes.starts_with(b"PK\x03\x04") {
 		return decode_usdz_inner(&bytes, mode, stage_label);
@@ -114,7 +113,7 @@ fn load_disk_usd(path: &Path, mode: Evaluation, stage_label: Option<&str>) -> Re
 /// Returns an error if the directory, composition, asset decoding, or scene
 /// evaluation fails. External assets use the same path policy as [`load_usd`].
 #[doc(hidden)]
-pub fn evaluate_usd_layer(layer: &UsdLayer, path: &Path) -> Result<GlbAsset> {
+pub fn evaluate_usd_layer(layer: &UsdLayer, path: &Path) -> Result<SceneAsset> {
 	evaluate_disk_layer(
 		layer,
 		path,
@@ -128,7 +127,7 @@ fn evaluate_disk_layer(
 	path: &Path,
 	mode: Evaluation,
 	stage_label: Option<&str>,
-) -> Result<GlbAsset> {
+) -> Result<SceneAsset> {
 	let filename = path
 		.file_name()
 		.ok_or_else(|| invalid("missing USD root filename"))?;
@@ -177,7 +176,7 @@ fn evaluate_disk_layer(
 ///
 /// Rejects malformed ZIP/USDZ packages, unsupported compression, invalid USD
 /// layers, or assets exceeding OA geometry/image budgets.
-pub fn decode_usdz(bytes: &[u8]) -> Result<GlbAsset> {
+pub fn decode_usdz(bytes: &[u8]) -> Result<SceneAsset> {
 	decode_usdz_inner(bytes, Evaluation::Cage, None)
 }
 
@@ -185,7 +184,7 @@ fn decode_usdz_inner(
 	bytes: &[u8],
 	mode: Evaluation,
 	stage_label: Option<&str>,
-) -> Result<GlbAsset> {
+) -> Result<SceneAsset> {
 	if bytes.len() > OA_USD_MAX_FILE_BYTES {
 		return Err(exhausted("USDZ file exceeds size budget"));
 	}
@@ -214,7 +213,7 @@ fn decode_usdz_inner(
 /// # Errors
 ///
 /// Rejects invalid `PXR-USDC` buffers or scenes without valid mesh geometry.
-pub fn decode_usdc(bytes: &[u8]) -> Result<GlbAsset> {
+pub fn decode_usdc(bytes: &[u8]) -> Result<SceneAsset> {
 	if bytes.len() > OA_USD_MAX_FILE_BYTES {
 		return Err(exhausted("USDC file exceeds size budget"));
 	}
@@ -229,7 +228,7 @@ pub fn decode_usdc(bytes: &[u8]) -> Result<GlbAsset> {
 /// # Errors
 ///
 /// Rejects malformed USDA syntax or scenes without valid mesh geometry.
-pub fn decode_usda(bytes: &[u8]) -> Result<GlbAsset> {
+pub fn decode_usda(bytes: &[u8]) -> Result<SceneAsset> {
 	if bytes.len() > OA_USD_MAX_FILE_BYTES {
 		return Err(exhausted("USDA file exceeds size budget"));
 	}
@@ -506,26 +505,20 @@ impl UsdImagePool {
 			}
 			decoded
 		} else {
-			let next_idx = std::sync::atomic::AtomicUsize::new(0);
 			let results: Vec<DecodeSlot> = (0..sources.len())
 				.map(|_| std::sync::Mutex::new(None))
 				.collect();
-			std::thread::scope(|scope| {
-				for _ in 0..worker_count {
-					scope.spawn(|| {
-						loop {
-							let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-							if i >= sources.len() {
-								break;
-							}
-							let res = decode_one(sources[i]);
-							if let Ok(mut slot) = results[i].lock() {
-								*slot = Some(res);
-							}
-						}
-					});
-				}
-			});
+			crate::runtime::scheduler::TaskScheduler::shared().parallel_for(
+				crate::runtime::scheduler::TaskClass::Background,
+				sources.len(),
+				1,
+				|i| {
+					let res = decode_one(sources[i]);
+					if let Ok(mut slot) = results[i].lock() {
+						*slot = Some(res);
+					}
+				},
+			);
 			let mut decoded = Vec::with_capacity(sources.len());
 			for slot in results {
 				let res = slot
@@ -651,7 +644,7 @@ struct OaMaterialAttrs {
 	specular_ior: Option<f32>,
 	specular_anisotropy: Option<f32>,
 	specular_anisotropy_rotation: Option<f32>,
-	specular_tint: Option<[f32; 3]>,
+	specular_color: Option<[f32; 3]>,
 	transmission_weight: Option<f32>,
 	transmission_thickness: Option<f32>,
 	transmission_depth: Option<f32>,
@@ -684,6 +677,9 @@ struct OaMaterialAttrs {
 	maps: [Option<String>; 9],
 	/// `SurfaceMaterial.opacity_texture` file path (`oa:mapOpacity`).
 	map_opacity: Option<String>,
+	/// `SurfaceMaterial.graph` serialized node-document text
+	/// (`oa:materialGraph`).
+	graph: Option<String>,
 }
 
 impl OaMaterialAttrs {
@@ -726,7 +722,7 @@ fn evaluate_layer(
 	mode: Evaluation,
 	stage_label: Option<&str>,
 	mut resolve_asset: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
-) -> Result<GlbAsset> {
+) -> Result<SceneAsset> {
 	// 1. Stage-level upAxis and metersPerUnit.
 	let pseudo = layer.pseudo_root();
 	let up_axis = pseudo
@@ -1093,18 +1089,18 @@ fn evaluate_layer(
 					.nodes
 					.iter()
 					.find(|n| n.id == visit.parent_id)
-					.map(|n| super::split_namespace(&n.name).0.to_owned())
+					.map(|n| super::super::split_namespace(&n.name).0.to_owned())
 					.unwrap_or_default()
 			} else {
 				String::new()
 			};
 			let skel_node_name =
-				if super::split_namespace(&node_name).0.is_empty() && !parent_ns.is_empty() {
-					super::join_namespace(&parent_ns, &node_name)
+				if super::super::split_namespace(&node_name).0.is_empty() && !parent_ns.is_empty() {
+					super::super::join_namespace(&parent_ns, &node_name)
 				} else {
 					node_name.clone()
 				};
-			let skel_ns = super::split_namespace(&skel_node_name).0.to_owned();
+			let skel_ns = super::super::split_namespace(&skel_node_name).0.to_owned();
 			let skel_idx = animation.skeletons.len();
 			let (mut skeleton, old_to_new) = Skeleton::from_usd_paths(
 				skel_idx as u32,
@@ -1116,7 +1112,7 @@ fn evaluate_layer(
 			if !skel_ns.is_empty() {
 				for j in 0..skeleton.joint_count() {
 					let local = skeleton.joints()[j].name.clone();
-					skeleton.set_joint_name(j, super::join_namespace(&skel_ns, &local));
+					skeleton.set_joint_name(j, super::super::join_namespace(&skel_ns, &local));
 				}
 			}
 
@@ -1809,8 +1805,15 @@ fn evaluate_layer(
 		));
 	}
 	validate_scene(&scene)?;
+	// Texture provenance: invert the raw path→slot registry before the
+	// pool is consumed; synthesized jobs (packing/spec-gloss rewrites)
+	// land past the raw count and keep the empty label.
+	scene.texture_paths = vec![String::new(); pool.next_image_index];
+	for (path, index) in &pool.by_path {
+		scene.texture_paths[*index] = path.clone();
+	}
 	let images = pool.decode_all(&mut inspection)?;
-	Ok(GlbAsset::from_parts(
+	Ok(SceneAsset::from_parts(
 		scene,
 		images,
 		glb_materials,
@@ -2115,7 +2118,11 @@ fn extract_oa_material_attrs(layer: &UsdLayer, mat_path: &str) -> OaMaterialAttr
 		specular_ior: f("oa:specularIor"),
 		specular_anisotropy: f("oa:specularAnisotropy"),
 		specular_anisotropy_rotation: f("oa:specularAnisotropyRotation"),
-		specular_tint: a("oa:specularTint").and_then(UsdValue::as_vec3),
+		// `oa:specularTint` is the pre-rename spelling — accept it for files
+		// written before the attr matched the OpenPBR name.
+		specular_color: a("oa:specularColor")
+			.and_then(UsdValue::as_vec3)
+			.or_else(|| a("oa:specularTint").and_then(UsdValue::as_vec3)),
 		transmission_weight: f("oa:transmissionWeight"),
 		transmission_thickness: f("oa:transmissionThickness"),
 		transmission_depth: f("oa:transmissionDepth"),
@@ -2145,6 +2152,9 @@ fn extract_oa_material_attrs(layer: &UsdLayer, mat_path: &str) -> OaMaterialAttr
 			.map(<[i32]>::to_vec),
 		maps: OA_MAP_ATTRS.map(|name| a(name).and_then(UsdValue::as_str).map(str::to_owned)),
 		map_opacity: a("oa:mapOpacity")
+			.and_then(UsdValue::as_str)
+			.map(str::to_owned),
+		graph: a("oa:materialGraph")
 			.and_then(UsdValue::as_str)
 			.map(str::to_owned),
 	}
@@ -2177,7 +2187,7 @@ fn apply_oa_material(
 			specular_ior,
 			specular_anisotropy,
 			specular_anisotropy_rotation,
-			specular_tint,
+			specular_color,
 			transmission_weight,
 			transmission_thickness,
 			transmission_depth,
@@ -2216,6 +2226,9 @@ fn apply_oa_material(
 		if let Some(v) = oa.uv_rotation {
 			s.uv_rotation = v;
 		}
+		if let Some(v) = &oa.graph {
+			s.graph = Some(v.as_str().into());
+		}
 	}
 	// When the `oa:` block is present it is authoritative for the renderer
 	// map table — absent `oa:map*` attributes clear preview-derived slots,
@@ -2228,15 +2241,32 @@ fn apply_oa_material(
 		for (slot, path) in oa.maps.iter().enumerate() {
 			parsed.glb.maps[slot] = map_idx(path);
 		}
+		parsed.surface.orm_texture = parsed.glb.maps[0].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.normal_texture = parsed.glb.maps[1].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.occlusion_texture = parsed.glb.maps[2].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.emission_texture = parsed.glb.maps[3].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.transmission_texture = parsed.glb.maps[4].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.coat_weight_texture = parsed.glb.maps[5].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.coat_roughness_texture = parsed.glb.maps[6].map(|i| TextureHandle(i as u64 + 1));
 		parsed.surface.coat_normal_texture = parsed.glb.maps[7].map(|i| TextureHandle(i as u64 + 1));
+		parsed.surface.thickness_texture = parsed.glb.maps[8].map(|i| TextureHandle(i as u64 + 1));
 		parsed.surface.opacity_texture = map_idx(&oa.map_opacity).map(|i| TextureHandle(i as u64 + 1));
 	} else {
 		for (slot, path) in oa.maps.iter().enumerate() {
 			if let Some(path) = path {
 				parsed.glb.maps[slot] = idx_of(path);
-				if slot == 7 {
-					parsed.surface.coat_normal_texture =
-						parsed.glb.maps[7].map(|i| TextureHandle(i as u64 + 1));
+				let handle = parsed.glb.maps[slot].map(|i| TextureHandle(i as u64 + 1));
+				match slot {
+					0 => parsed.surface.orm_texture = handle,
+					1 => parsed.surface.normal_texture = handle,
+					2 => parsed.surface.occlusion_texture = handle,
+					3 => parsed.surface.emission_texture = handle,
+					4 => parsed.surface.transmission_texture = handle,
+					5 => parsed.surface.coat_weight_texture = handle,
+					6 => parsed.surface.coat_roughness_texture = handle,
+					7 => parsed.surface.coat_normal_texture = handle,
+					8 => parsed.surface.thickness_texture = handle,
+					_ => {}
 				}
 			}
 		}
@@ -2767,25 +2797,48 @@ fn build_oa_material(
 			let (m, r, orm) = if metal_raw.is_some() || rough_raw.is_some() {
 				if let Some(mi) = metal_raw {
 					pool.raw_usage[mi].host_decode = true;
+					// Keep standalone metalness maps GPU-sampled so the node
+					// editor can bind the original texture directly.
+					if metal_raw != rough_raw {
+						pool.raw_usage[mi].linear = true;
+						pool.raw_usage[mi].linear_mips = true;
+					}
 				}
 				if let Some(ri) = rough_raw {
 					pool.raw_usage[ri].host_decode = true;
+					if rough_raw != metal_raw {
+						pool.raw_usage[ri].linear = true;
+						pool.raw_usage[ri].linear_mips = true;
+					}
 				}
 				let dst = pool.alloc_synth();
+				// Keep untextured channels neutral (1.0) inside the synthetic
+				// ORM image and leave their scalar factor on `SurfaceMaterial`
+				// so both stock ORM shading and node-graph editing agree.
 				pool.synth_jobs.push(SynthJob::Orm {
 					dst_index: dst,
 					rough_img: rough_raw.map(|i| {
 						let t = input.roughness_tex.as_ref().unwrap();
 						(i, t.scalar())
 					}),
-					rough_factor: input.roughness_factor,
+					rough_factor: 1.0,
 					metal_img: metal_raw.map(|i| {
 						let t = input.metallic_tex.as_ref().unwrap();
 						(i, t.scalar())
 					}),
-					metal_factor: input.metallic_factor,
+					metal_factor: 1.0,
 				});
-				(1.0, 1.0, Some(dst))
+				let m = if metal_raw.is_some() {
+					1.0
+				} else {
+					input.metallic_factor
+				};
+				let r = if rough_raw.is_some() {
+					1.0
+				} else {
+					input.roughness_factor
+				};
+				(m, r, Some(dst))
 			} else {
 				(input.metallic_factor, input.roughness_factor, None)
 			};
@@ -2862,14 +2915,38 @@ fn build_oa_material(
 		([0.0; 3], 0.0)
 	};
 
+	// Separate roughness/metalness textures (e.g. Quixel USD assets where
+	// `inputs:roughness` and `inputs:metallic` reference distinct maps) stay
+	// directly addressable on `SurfaceMaterial` alongside the packed `orm_tex`.
+	let distinct_mr = !input.use_specular_workflow && rough_raw != metal_raw;
+	let roughness_texture = distinct_mr
+		.then_some(rough_raw)
+		.flatten()
+		.map(|i| TextureHandle(i as u64 + 1));
+	let metalness_texture = distinct_mr
+		.then_some(metal_raw)
+		.flatten()
+		.map(|i| TextureHandle(i as u64 + 1));
+	let standalone_opacity = opac_raw
+		.filter(|&o| Some(o) != diff_raw)
+		.inspect(|&i| {
+			pool.raw_usage[i].linear = true;
+			pool.raw_usage[i].linear_mips = true;
+		})
+		.map(|i| TextureHandle(i as u64 + 1));
+
 	ParsedMaterial {
 		name: input.name,
 		surface: SurfaceMaterial {
 			base_color,
 			base_color_texture: base_color_tex.map(|i| TextureHandle(i as u64 + 1)),
 			orm_texture: orm_tex.map(|i| TextureHandle(i as u64 + 1)),
+			roughness_texture,
+			metalness_texture,
+			occlusion_texture: occlusion_tex.map(|i| TextureHandle(i as u64 + 1)),
 			normal_texture: normal_tex.map(|i| TextureHandle(i as u64 + 1)),
 			emission_texture: emissive_tex.map(|i| TextureHandle(i as u64 + 1)),
+			opacity_texture: standalone_opacity,
 			metalness,
 			roughness,
 			specular_ior: input.ior,

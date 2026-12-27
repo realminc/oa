@@ -81,6 +81,17 @@ pub use viewport::{RenderLayer, ScissorDesc, Viewport, ViewportDesc, ViewportMod
 
 // ── Ui ────────────────────────────────────────────────────────────────────────
 
+/// Which file-type filter a `Ui::request_file_dialog` browse shows —
+/// the host maps each kind onto its OS-dialog filter list.
+#[derive(Clone, Copy, Debug)]
+pub enum FileDialogKind {
+	/// Environment maps — `.exr`/`.hdr` (the environment-light browse row).
+	Environment,
+	/// Any image the codec layer decodes — `.png` `.jpg` `.jpeg` `.webp`
+	/// `.bmp` `.tga` `.tif` `.tiff`, plus `.exr`/`.hdr` (texture nodes).
+	Image,
+}
+
 /// GPU-retained UI compositor.
 ///
 /// Borrows one `Runtime` for its lifetime; must be closed explicitly before
@@ -190,7 +201,7 @@ pub(crate) struct UiState {
 	clipboard_paste_id: u64,
 	/// A widget requested an OS file dialog — the owner opens it after
 	/// `end_frame` and delivers the chosen path via `set_file_dialog_result`.
-	file_dialog_request: bool,
+	file_dialog_request: Option<FileDialogKind>,
 	/// Path picked in the OS file dialog, pending consumption by a widget.
 	file_dialog_result: Option<String>,
 	#[cfg(feature = "viewer")]
@@ -319,7 +330,7 @@ impl<'runtime> Ui<'runtime> {
 				clipboard_write: None,
 				clipboard_read: false,
 				clipboard_paste_id: 0,
-				file_dialog_request: false,
+				file_dialog_request: None,
 				file_dialog_result: None,
 				#[cfg(feature = "viewer")]
 				open_file_picker: None,
@@ -4452,7 +4463,7 @@ impl<'runtime> Ui<'runtime> {
 					UiAffixButton::Plus => action.plus = true,
 					UiAffixButton::Browse => {
 						action.browse = true;
-						state.file_dialog_request = true;
+						state.file_dialog_request = Some(FileDialogKind::Environment);
 					}
 					UiAffixButton::Reset => action.reset = true,
 				}
@@ -6933,27 +6944,26 @@ impl<'runtime> Ui<'runtime> {
 		std::mem::replace(&mut state.clipboard_read, false)
 	}
 
-	/// Take a file-dialog request made by a widget this frame.
 	/// Request the window owner to open the OS file dialog for a path field.
+	/// `kind` selects the file-type filter the dialog shows.
 	#[cfg(feature = "viewer")]
 	#[doc(hidden)]
-	pub fn request_file_dialog(&mut self) {
+	pub fn request_file_dialog(&mut self, kind: FileDialogKind) {
 		if let Some(state) = self.state.as_mut() {
-			state.file_dialog_request = true;
+			state.file_dialog_request = Some(kind);
 		}
 	}
 
-	/// True once after an `[…]` browse button was clicked.
+	/// The requested dialog kind once after an `[…]` browse button was
+	/// clicked.
 	///
-	/// When true, the window owner should open the OS file dialog and call
-	/// `set_file_dialog_result` when the user picks a path; the requesting
-	/// widget applies it on the next frame.
+	/// When `Some`, the window owner should open the OS file dialog with the
+	/// kind's filter and call `set_file_dialog_result` when the user picks a
+	/// path; the requesting widget applies it on the next frame.
 	#[cfg(feature = "viewer")]
-	pub(crate) fn take_file_dialog_request(&mut self) -> bool {
-		let Some(state) = self.state.as_mut() else {
-			return false;
-		};
-		std::mem::replace(&mut state.file_dialog_request, false)
+	pub(crate) fn take_file_dialog_request(&mut self) -> Option<FileDialogKind> {
+		let state = self.state.as_mut()?;
+		state.file_dialog_request.take()
 	}
 
 	/// Deliver the path the OS file dialog produced.

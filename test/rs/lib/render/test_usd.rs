@@ -3,7 +3,7 @@
 use oa::{
 	Color, Result,
 	render::{
-		AlphaMode, Camera, GlbDisplayMode, Material, Renderer, RendererConfig, SceneNodeId,
+		AlphaMode, Camera, Material, Renderer, RendererConfig, SceneDisplayMode, SceneNodeId,
 		decode_usda, decode_usdz, load_usd, load_usd_preview,
 	},
 	vlm::Vec3,
@@ -755,7 +755,13 @@ def Xform "Scene"
 			0.1,
 			20.0,
 		);
-		renderer.begin_frame_glb_with_mode(&uploaded, &camera, GlbDisplayMode::Rendered, None, None)?;
+		renderer.begin_frame_glb_with_mode(
+			&uploaded,
+			&camera,
+			SceneDisplayMode::Rendered,
+			None,
+			None,
+		)?;
 		let bytes = renderer.submit_frame()?.consume_readback()?;
 		let px = bytes.as_chunks::<4>().0[32 * 64 + 32];
 		assert!(
@@ -1107,7 +1113,7 @@ fn usda_oa_material_block_round_trips_full_surface_material() -> Result<()> {
 		specular_ior: 1.62,
 		specular_anisotropy: 0.55,
 		specular_anisotropy_rotation: 0.9,
-		specular_tint: [0.9, 0.6, 0.3],
+		specular_color: [0.9, 0.6, 0.3],
 		transmission_weight: 0.72,
 		transmission_thickness: 0.4,
 		transmission_color: [0.95, 0.8, 0.6],
@@ -1135,6 +1141,7 @@ fn usda_oa_material_block_round_trips_full_surface_material() -> Result<()> {
 	};
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![mesh],
 		materials: vec![
@@ -1286,6 +1293,7 @@ fn usd_export_stage_loads_in_pxr_usdcat() -> Result<()> {
 	};
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![mesh],
 		materials: vec![SceneMaterial {
@@ -2339,5 +2347,111 @@ def Scope "Render"
 		Some(1),
 		"default_camera must survive export→decode"
 	);
+	Ok(())
+}
+
+#[test]
+fn usdz_separate_roughness_metallic_occlusion_bind_to_surface_material() -> Result<()> {
+	let usda = r#"#usda 1.0
+(
+    defaultPrim = "Snow"
+)
+def Xform "Snow"
+{
+    def Scope "Materials"
+    {
+        def Material "SnowMat"
+        {
+            token outputs:surface.connect = </Snow/Materials/SnowMat/pbr_shader.outputs:surface>
+            def Shader "pbr_shader"
+            {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </Snow/Materials/SnowMat/tex_base.outputs:rgb>
+                float inputs:metallic.connect = </Snow/Materials/SnowMat/tex_metallic.outputs:r>
+                float inputs:roughness.connect = </Snow/Materials/SnowMat/tex_roughness.outputs:r>
+                float inputs:occlusion.connect = </Snow/Materials/SnowMat/tex_occlusion.outputs:r>
+                normal3f inputs:normal.connect = </Snow/Materials/SnowMat/tex_normal.outputs:rgb>
+                token outputs:surface
+            }
+            def Shader "tex_base"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @0/albedo.png@
+                color3f outputs:rgb
+            }
+            def Shader "tex_metallic"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @0/orm_metal.png@
+                float outputs:r
+            }
+            def Shader "tex_roughness"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @0/orm_rough.png@
+                float outputs:r
+            }
+            def Shader "tex_occlusion"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @0/orm_occl.png@
+                float outputs:r
+            }
+            def Shader "tex_normal"
+            {
+                uniform token info:id = "UsdUVTexture"
+                asset inputs:file = @0/normal.png@
+                float3 outputs:rgb
+            }
+        }
+    }
+    def Mesh "Mesh0"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (0, 1)] (interpolation = "vertex")
+        rel material:binding = </Snow/Materials/SnowMat>
+    }
+}
+"#;
+	let png = minimal_1x1_png();
+	let pkg = build_usdz(&[
+		("scene.usda", usda.as_bytes()),
+		("0/albedo.png", &png),
+		("0/orm_metal.png", &png),
+		("0/orm_rough.png", &png),
+		("0/orm_occl.png", &png),
+		("0/normal.png", &png),
+	]);
+	let asset = decode_usdz(&pkg)?;
+	let scene = asset.scene();
+	let Material::Surface(mat) = &scene.materials[0].data else {
+		panic!("expected Surface material");
+	};
+	let label = |h: Option<oa::render::TextureHandle>| {
+		h.and_then(|h| scene.texture_paths.get(h.0 as usize - 1))
+			.cloned()
+	};
+	assert_eq!(
+		label(mat.base_color_texture).as_deref(),
+		Some("0/albedo.png")
+	);
+	assert_eq!(
+		label(mat.metalness_texture).as_deref(),
+		Some("0/orm_metal.png")
+	);
+	assert_eq!(
+		label(mat.roughness_texture).as_deref(),
+		Some("0/orm_rough.png")
+	);
+	assert_eq!(
+		label(mat.occlusion_texture).as_deref(),
+		Some("0/orm_occl.png")
+	);
+	assert_eq!(label(mat.normal_texture).as_deref(), Some("0/normal.png"));
+	assert!(mat.orm_texture.is_some());
+	assert!((mat.roughness - 1.0).abs() < 1e-6);
+	assert!((mat.metalness - 1.0).abs() < 1e-6);
 	Ok(())
 }

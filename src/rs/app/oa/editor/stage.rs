@@ -12,7 +12,7 @@ use std::{
 
 use oa::{
 	Error, Result, Transform,
-	render::{GlbAsset, GlbScene, evaluate_usd_layer, load_usd_preview_stage},
+	render::{SceneAsset, SceneModel, evaluate_usd_layer, load_usd_preview_stage},
 	usd::{
 		Stage, UsdLayer, UsdListOp, UsdReference, UsdSpecType, UsdValue, UsdzPackage, emit_usda,
 		parse_usda, parse_usdc, unique_prim_name,
@@ -251,7 +251,7 @@ impl LevelStage {
 		Ok(next)
 	}
 
-	pub(super) fn evaluate(&self, layer: &UsdLayer) -> Result<GlbAsset> {
+	pub(super) fn evaluate(&self, layer: &UsdLayer) -> Result<SceneAsset> {
 		if matches!(self.source, RootSource::Package) {
 			return load_usd_preview_stage(&self.path);
 		}
@@ -319,7 +319,7 @@ impl LevelStage {
 		Ok(())
 	}
 
-	pub(super) fn export_flattened(preview: &GlbScene, path: &Path) -> Result<()> {
+	pub(super) fn export_flattened(preview: &SceneModel, path: &Path) -> Result<()> {
 		if !path
 			.extension()
 			.is_some_and(|ext| ext.eq_ignore_ascii_case("usdz"))

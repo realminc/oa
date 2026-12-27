@@ -12,7 +12,7 @@
 //! - [`Stage`]/[`Prim`] — the open/save/inspect/edit facade.
 //! - [`skel`] — `UsdSkel` skeleton/clip authoring adapter.
 //!
-//! `render::usd` is the domain adapter that evaluates a composed layer into
+//! `render::io::usd` is the domain adapter that evaluates a composed layer into
 //! render assets.
 
 mod author;

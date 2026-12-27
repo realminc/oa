@@ -13,7 +13,7 @@ use crate::{
 	vlm::{INVERSE_TOLERANCE, Mat4, Vec3, Vec4},
 };
 
-use super::{Aabb, Scene, SceneNodeId, glb::GlbMeshShading};
+use super::{Aabb, Scene, SceneNodeId, io::glb::GlbMeshShading};
 
 /// One skeleton bound to its owning scene hierarchy nodes.
 #[derive(Clone, Debug)]
@@ -26,9 +26,10 @@ pub struct SceneSkeleton {
 	/// Maps `joint_index` -> `Scene::nodes` index so joints participate directly in
 	/// Outliner selection, Properties editing, and Transform Gizmo manipulation.
 	pub joint_nodes: Vec<Option<usize>>,
-	/// Fixed world-space display radius per joint, computed once at skeleton
-	/// creation from the rest pose so joint spheres and bone pyramid bases never
-	/// dynamically rescale when joints animate or move.
+	/// Fixed world-space display radius per joint, initialized to a uniform
+	/// default from the rest-pose bounds so joint spheres and bone pyramid
+	/// bases never dynamically rescale when joints animate or move. Editing
+	/// tools may override individual entries per joint.
 	pub joint_display_radii: Vec<f32>,
 	/// Diagonal of the skeleton's rest-pose world bounds, or `1.0` for
 	/// degenerate bounds. Normalizes the viewport's uniform display radius.
@@ -123,8 +124,7 @@ impl SceneAnimation {
 		for (skel_idx, skel) in self.skeletons.iter_mut().enumerate() {
 			let worlds = &self.skeleton_worlds[skel_idx];
 			let count = skel.skeleton.joint_count().min(worlds.len());
-			(skel.joint_display_radii, skel.rest_scale) =
-				compute_joint_display_sizes(&skel.skeleton, &worlds[..count]);
+			(skel.joint_display_radii, skel.rest_scale) = compute_joint_display_sizes(&worlds[..count]);
 			skel.joint_bind_frames = compute_fixed_joint_bind_frames(&skel.skeleton, &worlds[..count]);
 		}
 		self.update_gpu_skin_palettes(scene);
@@ -918,7 +918,7 @@ fn compute_node_world_recursive(
 }
 
 /// Compute the per-joint display radii and uniform scale from the same rest bounds.
-fn compute_joint_display_sizes(skeleton: &Skeleton, rest_worlds: &[Mat4]) -> (Vec<f32>, f32) {
+fn compute_joint_display_sizes(rest_worlds: &[Mat4]) -> (Vec<f32>, f32) {
 	let count = rest_worlds.len();
 	if count == 0 {
 		return (Vec::new(), 1.0);
@@ -944,39 +944,7 @@ fn compute_joint_display_sizes(skeleton: &Skeleton, rest_worlds: &[Mat4]) -> (Ve
 	} else {
 		1.0
 	};
-	let min_r = skel_scale * 0.0014;
-	let max_r = skel_scale * 0.0135;
-
-	let mut len_sum = vec![0.0_f32; count];
-	let mut len_cnt = vec![0_u32; count];
-	let mut has_child = vec![false; count];
-	for edge in skeleton.bone_edges() {
-		let p = edge.parent as usize;
-		let c = edge.child as usize;
-		if p >= count || c >= count {
-			continue;
-		}
-		let len = (pos_of(&rest_worlds[c]) - pos_of(&rest_worlds[p])).length();
-		if len.is_finite() && len > 1.0e-5 {
-			has_child[p] = true;
-			len_sum[p] += len;
-			len_cnt[p] += 1;
-			len_sum[c] += len;
-			len_cnt[c] += 1;
-		}
-	}
-
-	let mut radii = Vec::with_capacity(count);
-	for j in 0..count {
-		let ref_len = if len_cnt[j] > 0 {
-			len_sum[j] / len_cnt[j] as f32
-		} else {
-			skel_scale * 0.04
-		};
-		let r = (ref_len * if has_child[j] { 0.056 } else { 0.046 }).clamp(min_r, max_r);
-		radii.push(r);
-	}
-	(radii, skel_scale)
+	(vec![skel_scale * 0.008; count], skel_scale)
 }
 
 /// Orthonormalize the upper-left 3×3 rotation rows of a row-vector `Mat4`.

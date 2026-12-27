@@ -9,7 +9,8 @@ use crate::{
 	},
 };
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "video")]
 use super::video::{DecodeStatus, EncodeReceipt, PlaneCopyPhase};
@@ -24,6 +25,91 @@ pub(in crate::runtime::device) struct CommandPool {
 	/// Queue family every buffer allocated from this pool records for. A
 	/// graph range whose resolved family differs must not be recorded here.
 	queue_family: u32,
+}
+
+/// Lock-free-recording bank of independent per-worker `VkCommandPool`s keyed by
+/// `(queue_family, CommandPoolKind)`.
+///
+/// Workers check out an exclusive `Arc<Mutex<CommandPool>>` before recording
+/// so multiple Foreground P-cores record primary Vulkan command buffers
+/// simultaneously with zero mutex contention on the underlying `VkCommandPool`.
+/// When retired, each `RecordedCommandBuffer` returns its handle directly to
+/// its originating pool via the retained `Arc`.
+type SharedCommandPool = Arc<Mutex<CommandPool>>;
+
+pub(in crate::runtime::device) struct WorkerCommandPoolBank {
+	free: Mutex<HashMap<(u32, u8), Vec<SharedCommandPool>>>,
+	all: Mutex<Vec<SharedCommandPool>>,
+}
+
+impl WorkerCommandPoolBank {
+	pub(in crate::runtime::device) fn new() -> Self {
+		Self {
+			free: Mutex::new(HashMap::new()),
+			all: Mutex::new(Vec::new()),
+		}
+	}
+
+	fn kind_key(kind: CommandPoolKind) -> u8 {
+		match kind {
+			CommandPoolKind::Compute => 0,
+			CommandPoolKind::Graphics => 1,
+			CommandPoolKind::Transfer => 2,
+			CommandPoolKind::VideoDecode => 3,
+			CommandPoolKind::VideoEncode => 4,
+		}
+	}
+
+	/// Check out an exclusive worker `CommandPool` for `(queue_family, kind)`,
+	/// lazily creating a new Vulkan `VkCommandPool` when all existing pools are
+	/// currently checked out by sibling workers.
+	pub(in crate::runtime::device) fn checkout(
+		&self,
+		device: &vk::Device,
+		queue_family: u32,
+		kind: CommandPoolKind,
+	) -> Result<Arc<Mutex<CommandPool>>> {
+		let key = (queue_family, Self::kind_key(kind));
+		if let Ok(mut map) = self.free.lock()
+			&& let Some(pool) = map.get_mut(&key).and_then(Vec::pop)
+		{
+			return Ok(pool);
+		}
+		let pool = Arc::new(Mutex::new(CommandPool::new(device, queue_family, kind)?));
+		if let Ok(mut all) = self.all.lock() {
+			all.push(Arc::clone(&pool));
+		}
+		Ok(pool)
+	}
+
+	/// Return a checked-out pool back to the bank's free list after recording.
+	pub(in crate::runtime::device) fn checkin(
+		&self,
+		queue_family: u32,
+		kind: CommandPoolKind,
+		pool: Arc<Mutex<CommandPool>>,
+	) {
+		let key = (queue_family, Self::kind_key(kind));
+		if let Ok(mut map) = self.free.lock() {
+			map.entry(key).or_default().push(pool);
+		}
+	}
+
+	/// Destroy every worker `VkCommandPool` created during the device's life.
+	pub(in crate::runtime::device) fn destroy(&mut self, device: &vk::Device) {
+		if let Ok(map) = self.free.get_mut() {
+			map.clear();
+		}
+		if let Ok(all) = self.all.get_mut() {
+			for pool_arc in all.drain(..) {
+				let mut pool = match pool_arc.lock() {
+					Ok(g) => g,
+					Err(p) => p.into_inner(),
+				};
+				pool.destroy(device);
+			}
+		}
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +188,10 @@ enum CommandBufferAllocation {
 	Owned {
 		handle: vk::CommandBuffer,
 		pool: CommandPoolKind,
+		/// When recorded on a parallel worker `VkCommandPool`, retains the
+		/// originating pool so retirement frees the handle on the exact same
+		/// Vulkan pool with zero cross-thread pool races.
+		worker_pool: Option<Arc<Mutex<CommandPool>>>,
 		_resources: Vec<Buffer>,
 		_video_owners: Vec<Arc<dyn Send + Sync>>,
 		_accesses: Vec<BufferAccess>,
@@ -221,6 +311,21 @@ impl CommandPool {
 			None,
 			None,
 		)
+	}
+
+	pub(in crate::runtime::device) fn record_custom_in_worker_pool(
+		pool_arc: &Arc<Mutex<CommandPool>>,
+		device: &vk::Device,
+		record: impl FnOnce(vk::CommandBuffer) -> Result<()>,
+	) -> Result<RecordedCommandBuffer> {
+		let mut pool = pool_arc
+			.lock()
+			.map_err(|_| Error::internal("worker command pool lock poisoned"))?;
+		let mut recorded = pool.record_custom(device, record)?;
+		if let CommandBufferAllocation::Owned { worker_pool, .. } = &mut recorded.allocation {
+			*worker_pool = Some(Arc::clone(pool_arc));
+		}
+		Ok(recorded)
 	}
 
 	pub(in crate::runtime::device) fn record_custom(
@@ -638,6 +743,7 @@ impl CommandPool {
 			None => CommandBufferAllocation::Owned {
 				handle: command_buffer,
 				pool: self.kind,
+				worker_pool: None,
 				_resources: resources,
 				_video_owners: video_owners,
 				_accesses: accesses,
@@ -1303,16 +1409,23 @@ impl RecordedCommandBuffer {
 		}
 	}
 
+	#[allow(clippy::type_complexity)]
 	pub(in crate::runtime::device) fn into_owned_handle(
 		self,
-	) -> Option<(vk::CommandBuffer, CommandPoolKind, Option<BoundedSets>)> {
+	) -> Option<(
+		vk::CommandBuffer,
+		CommandPoolKind,
+		Option<Arc<Mutex<CommandPool>>>,
+		Option<BoundedSets>,
+	)> {
 		match self.allocation {
 			CommandBufferAllocation::Owned {
 				handle,
 				pool,
+				worker_pool,
 				_bounded_sets,
 				..
-			} => Some((handle, pool, _bounded_sets)),
+			} => Some((handle, pool, worker_pool, _bounded_sets)),
 			CommandBufferAllocation::Reusable(_) => None,
 		}
 	}

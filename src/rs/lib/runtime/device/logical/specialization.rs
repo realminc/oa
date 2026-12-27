@@ -22,7 +22,10 @@ use crate::runtime::{
 		},
 		fusion::census::{FusionCensus, JitOutcome},
 		ir::elementwise::Program,
-		tuning::{JitRouteOverride, RouteObservation, jit_route_override, select_route},
+		tuning::{
+			ExecutionRoute, GrainDecision, JitRouteOverride, RouteObservation, host_placement_signature,
+			jit_route_override, select_route,
+		},
 	},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -525,6 +528,27 @@ impl JitFusion {
 			.count()
 	}
 
+	/// True while any graphics shader specialization is still compiling or
+	/// waiting to be published on the next frame.
+	pub(in crate::runtime::device) fn has_pending_graphics_jit(
+		&mut self,
+		census: &FusionCensus,
+	) -> bool {
+		self.drain_compiles(census);
+		!self.graphics_in_flight.is_empty() || !self.graphics_artifacts.is_empty()
+	}
+
+	/// True when at least one background graphics shader compile has finished
+	/// and its SPIR-V artifact is ready to be promoted into a pipeline on the
+	/// next frame submission.
+	pub(in crate::runtime::device) fn has_ready_graphics_jit(
+		&mut self,
+		census: &FusionCensus,
+	) -> bool {
+		self.drain_compiles(census);
+		!self.graphics_artifacts.is_empty()
+	}
+
 	/// Closed-loop autotuned admission for a DNA render-compute specialization
 	/// (such as halo-tiled `groupshared` SSAO/SSGI + H/V bilateral blur).
 	///
@@ -917,6 +941,48 @@ impl JitFusion {
 				observation.records,
 			),
 			None => (None, 0, 0),
+		}
+	}
+
+	/// Choose between inline CPU execution and parallel/GPU execution for
+	/// `(op_name, problem_size)` using DNA's 32-sample rolling median, 10%
+	/// hysteresis, and `.vkcache`-persisted observations.
+	pub(in crate::runtime::device) fn choose_grain_route(
+		&mut self,
+		device: &Device,
+		op_name: &str,
+		problem_size: usize,
+	) -> GrainDecision {
+		self.restore_once(device);
+		let signature = host_placement_signature(op_name, problem_size);
+		let route = match self.observation_mut(signature) {
+			Some(obs) => {
+				obs.records = obs.records.saturating_add(1);
+				if select_route(obs, true) {
+					ExecutionRoute::ParallelOrGpu
+				} else {
+					ExecutionRoute::InlineCpu
+				}
+			}
+			None => ExecutionRoute::InlineCpu,
+		};
+		GrainDecision { route, signature }
+	}
+
+	/// Record one observed duration (nanoseconds) for a CPU/GPU grain decision,
+	/// persisted automatically to `.vkcache` on Runtime drop.
+	pub(in crate::runtime::device) fn record_grain_timing(
+		&mut self,
+		signature: u64,
+		route: ExecutionRoute,
+		duration_ns: u64,
+	) {
+		if let Some(obs) = self.observation_mut(signature) {
+			let mapped = match route {
+				ExecutionRoute::InlineCpu => crate::runtime::ObservedRoute::Tape,
+				ExecutionRoute::ParallelOrGpu => crate::runtime::ObservedRoute::Specialized,
+			};
+			obs.push(mapped, duration_ns.max(1));
 		}
 	}
 

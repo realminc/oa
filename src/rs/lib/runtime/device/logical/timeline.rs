@@ -20,17 +20,34 @@ impl Timeline {
 		Ok(Self { handle })
 	}
 
+	pub(in crate::runtime::device) fn current_value(&self, device: &vk::Device) -> Result<u64> {
+		let mut completed = 0;
+		// SAFETY: this timeline semaphore belongs to the live device and may be
+		// queried concurrently with queue/host signals and waits.
+		unsafe { device.get_semaphore_counter_value(self.handle, &mut completed) }
+			.map_err(|source| Error::backend_failure("Vulkan", "timeline query", source))?;
+		Ok(completed)
+	}
+
 	pub(in crate::runtime::device) fn is_complete(
 		&self,
 		device: &vk::Device,
 		value: u64,
 	) -> Result<bool> {
-		// SAFETY: this timeline semaphore belongs to the live device and may be queried
-		// concurrently with queue signals and host waits.
-		let mut completed = 0;
-		unsafe { device.get_semaphore_counter_value(self.handle, &mut completed) }
-			.map_err(|source| Error::backend_failure("Vulkan", "timeline query", source))?;
-		Ok(completed >= value)
+		Ok(self.current_value(device)? >= value)
+	}
+
+	/// Signal `value` on this timeline semaphore directly from the host CPU
+	/// (`vkSignalSemaphore`), waking any GPU queue batch waiting on `value`
+	/// with zero polling or main-thread round-trip.
+	pub(in crate::runtime::device) fn signal(&self, device: &vk::Device, value: u64) -> Result<()> {
+		let info = vk::SemaphoreSignalInfo::new()
+			.set_semaphore(self.handle)
+			.set_value(value);
+		// SAFETY: `self.handle` is a live timeline semaphore on `device` and
+		// `value` advances monotonically per caller's timeline contract.
+		unsafe { device.signal_semaphore(&info) }
+			.map_err(|source| Error::backend_failure("Vulkan", "timeline signal", source))
 	}
 
 	pub(in crate::runtime::device) fn wait(&self, device: &vk::Device, value: u64) -> Result<()> {

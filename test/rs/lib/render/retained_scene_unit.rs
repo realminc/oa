@@ -8,7 +8,8 @@ use crate::{
 	vlm::{Quat, Vec3, Vec4},
 };
 
-use super::{Camera, Renderer, RendererConfig, VERTEX_STRIDE, build_glb_lights};
+use super::{Renderer, RendererConfig, VERTEX_STRIDE, build_glb_lights};
+use crate::render::Camera;
 
 #[test]
 fn exposure_meter_normalizes_premultiplied_subject_coverage() {
@@ -98,7 +99,7 @@ fn environment_sources_restore_independent_controls() {
 
 #[test]
 fn studio_light_colors_drive_punctual_and_lobe_slots() -> Result<()> {
-	use crate::render::GlbDisplayMode;
+	use crate::render::SceneDisplayMode;
 
 	let camera = Camera::new();
 	let bounds = crate::render::Aabb {
@@ -118,7 +119,7 @@ fn studio_light_colors_drive_punctual_and_lobe_slots() -> Result<()> {
 		&config,
 		&camera,
 		bounds,
-		GlbDisplayMode::Rendered,
+		SceneDisplayMode::Rendered,
 		&lighting,
 		&empty_lights,
 	)?;
@@ -128,7 +129,7 @@ fn studio_light_colors_drive_punctual_and_lobe_slots() -> Result<()> {
 		&config,
 		&camera,
 		bounds,
-		GlbDisplayMode::Textured,
+		SceneDisplayMode::Textured,
 		&lighting,
 		&empty_lights,
 	)?;
@@ -149,7 +150,7 @@ fn studio_light_colors_drive_punctual_and_lobe_slots() -> Result<()> {
 			&config,
 			&camera,
 			bounds,
-			GlbDisplayMode::Textured,
+			SceneDisplayMode::Textured,
 			&lighting,
 			&empty_lights
 		)
@@ -171,7 +172,7 @@ fn runtime() -> Result<Runtime> {
 #[test]
 #[ignore = "requires a Vulkan graphics device"]
 fn physical_sun_flare_follows_visibility_and_post_toggles() -> Result<()> {
-	use crate::render::{GlbDisplayMode, GlbScene, ScenePostConfig};
+	use crate::render::{SceneDisplayMode, SceneModel, ScenePostConfig};
 
 	let runtime = runtime()?;
 	let mut asset = decode_glb(include_bytes!(
@@ -214,13 +215,13 @@ fn physical_sun_flare_follows_visibility_and_post_toggles() -> Result<()> {
 		chromatic_aberration: 0.0,
 		..ScenePostConfig::default()
 	};
-	let draw = |asset: &GlbScene, studio: &mut super::StudioLighting, post: &ScenePostConfig| {
+	let draw = |asset: &SceneModel, studio: &mut super::StudioLighting, post: &ScenePostConfig| {
 		studio.sync_environment(&runtime)?;
 		renderer.collect()?;
 		renderer.begin_model_viewport(
 			asset,
 			&camera,
-			GlbDisplayMode::Textured,
+			SceneDisplayMode::Textured,
 			None,
 			post,
 			studio.clone(),
@@ -557,7 +558,7 @@ fn instanced_surface_matches_baked_nonuniform_transform() -> Result<()> {
 #[test]
 #[ignore = "local material comparison"]
 fn local_material_parity_probe() -> Result<()> {
-	use crate::render::{GlbDisplayMode, ScenePostConfig, load_glb, load_usd};
+	use crate::render::{SceneDisplayMode, ScenePostConfig, load_glb, load_usd};
 
 	let runtime = runtime()?;
 	let Ok(dir) = std::env::var("OA_TEST_ASSET_DIR") else {
@@ -641,7 +642,7 @@ fn local_material_parity_probe() -> Result<()> {
 					renderer.begin_model_viewport(
 						&glb,
 						&camera,
-						GlbDisplayMode::Rendered,
+						SceneDisplayMode::Rendered,
 						None,
 						&post,
 						l,
@@ -673,7 +674,7 @@ fn local_material_parity_probe() -> Result<()> {
 						renderer.begin_model_viewport(
 							&glb,
 							&camera,
-							GlbDisplayMode::Rendered,
+							SceneDisplayMode::Rendered,
 							None,
 							&post,
 							l,
@@ -695,9 +696,9 @@ fn local_material_parity_probe() -> Result<()> {
 			}
 			for (format, asset) in [("glb", &glb), ("usdz", &usd)] {
 				for mode in [
-					GlbDisplayMode::BaseColor,
-					GlbDisplayMode::Textured,
-					GlbDisplayMode::Rendered,
+					SceneDisplayMode::BaseColor,
+					SceneDisplayMode::Textured,
+					SceneDisplayMode::Rendered,
 				] {
 					renderer.collect()?;
 					renderer.begin_model_viewport(
@@ -728,7 +729,7 @@ fn local_material_parity_probe() -> Result<()> {
 #[test]
 fn scene_distant_lights_fill_free_light_slots() -> Result<()> {
 	use crate::{
-		render::{GlbDisplayMode, SceneLight},
+		render::{SceneDisplayMode, SceneLight},
 		vlm::RotationOrder,
 	};
 
@@ -790,7 +791,7 @@ fn scene_distant_lights_fill_free_light_slots() -> Result<()> {
 		&config,
 		&camera,
 		bounds,
-		GlbDisplayMode::Rendered,
+		SceneDisplayMode::Rendered,
 		&lighting,
 		&lights,
 	)?;
@@ -815,7 +816,7 @@ fn scene_distant_lights_fill_free_light_slots() -> Result<()> {
 
 #[test]
 fn scene_punctual_lights_fill_point_and_spot_slots() -> Result<()> {
-	use crate::render::{GlbDisplayMode, SceneLight};
+	use crate::render::{SceneDisplayMode, SceneLight};
 
 	// A point light at (1, 2, 3) packs position/intensity/color/radius
 	// into the first point slot; a spot packs its −Z cone axis and inner/
@@ -880,7 +881,7 @@ fn scene_punctual_lights_fill_point_and_spot_slots() -> Result<()> {
 		&config,
 		&camera,
 		bounds,
-		GlbDisplayMode::Rendered,
+		SceneDisplayMode::Rendered,
 		&lighting,
 		&lights,
 	)?;

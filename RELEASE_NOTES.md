@@ -1,3 +1,12 @@
+# OA v0.26.0 — Experimental Rust and Python preview
+
+OA adds a Maya-style Material Node Editor with full glTF/USD PBR map binding, completes the GPU-driven temporal and clustered-lighting rendering pipeline, and introduces a topology-aware hybrid P/E-core multithreading and CPU↔GPU co-scheduling runtime.
+
+- Add the Material Node Editor with Maya-style graph controls (`I`/`IO`/`O | C`/`A`/`R | S`), expandable `[+]`/`[−]` RGB channel pins, per-channel `[T]` texture slots, MaterialX 1.39 interchange, and automatic binding of glTF/USD PBR maps (base color, ORM/roughness/metalness, ambient occlusion, normal, emission, transmission, thickness, coat, and opacity).
+- Compose `OA_MATERIAL_GRAPH` Slang JIT shaders with `OA_SPECIALIZED_SURFACE_FLAGS` to prune inactive lobes and eliminate opaque `OpKill` discards (−86.9% `surface.frag` SPIR-V, preserving hardware Early-Z/Hi-Z).
+- Upgrade the GPU rendering pipeline with single-dispatch `scene_post.comp` compute resolve (−82.7% specialized SPIR-V), `f16` `half4` LDS halo micro-fusion (−43.9% LDS), live VMA aliasing on post-compute targets, 512-light `16×9×24` clustered froxels, internal Reverse-Z with sample-shaded MSAA depth peeling, Halton 8-sample TAA, per-object rigid/skinned motion vectors, and temporal SS denoising.
+- Add topology-aware hybrid P/E-core multithreading (`HostTopology`, lock-free Chase-Lev work-stealing with Dekker `SeqCst` wakeups, task retraction, Frame-Deadline QoS, standby oversubscription), 4-worker E-core Slang JIT (`clone_session`), per-worker `VkCommandPool` parallel Vulkan recording, lock-free SPSC coalescing GPU submit lane, parallel SAH BVH picking, parallel glTF/USD import and ML dataset prefetch, unified CPU↔GPU `TimelineSemaphore` DAG, and `.vkcache` CPU-vs-GPU grain autotuning.
+
 # OA v0.25.0 — Experimental Rust and Python preview
 
 OA moves the model-viewer scene renderer fully onto the GPU: compute culling with two-phase Hi-Z occlusion and indirect draw, bindless surface materials, split-sum IBL, histogram-based auto-exposure, streamed BC7/BC5/KTX2 textures, and zero-hitch OA DNA background specialization of the post chain.

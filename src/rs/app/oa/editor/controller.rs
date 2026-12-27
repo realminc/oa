@@ -10,8 +10,10 @@ use super::{
 		pane::{
 			anilm::{ImguiAnilm, StatusTone},
 			namespace::ImguiNamespaceEditor,
+			node_editor::ImguiNodeEditor,
 			outliner::ImguiOutliner,
 			properties::ImguiProperties,
+			shelf::{ImguiShelf, ShelfCommand, ShelfStatus},
 			stage::StagePane,
 			timeline::ImguiTimeline,
 			viewport::ImguiViewport,
@@ -25,9 +27,11 @@ use oa::{
 	WorkspaceNode,
 	input::{INPUT_MOD_ALT, INPUT_MOD_CTRL, INPUT_MOD_SHIFT, InputModifiers},
 	render::{
-		Aabb, Camera, DepthOfFieldFocusMode, GlbAsset, GlbDisplayMode, GlbScene, Material, MaterialId,
-		NamespaceDeleteMode, Scene, SceneNode, SceneNodeId, ScenePostConfig, join_namespace,
-		namespace_is_same_or_descendant, pick_node, split_namespace,
+		Aabb, Camera, DepthOfFieldFocusMode, Material, MaterialId, NamespaceDeleteMode, Scene,
+		SceneAsset, SceneCamera, SceneDisplayMode, SceneLight, SceneModel, SceneNode, SceneNodeId,
+		ScenePostConfig, SceneProjection, create_cone, create_cylinder, create_plane, create_poly_cube,
+		create_sphere, create_torus, join_namespace, namespace_is_same_or_descendant, pick_node,
+		split_namespace,
 	},
 	ui::{PixelRect, UiIcon, imgui},
 	viewer::viewport_mode::{
@@ -35,7 +39,7 @@ use oa::{
 		SkeletonDisplayOptions, StudioLighting, VIEWPORT_BLOOM_STRENGTH, ViewportHighlights,
 		WorkspaceMenuActions, pick_skeleton_joint, scene_node_info,
 	},
-	vlm::{Mat4, Vec3},
+	vlm::{Mat4, RotationOrder, Vec3},
 };
 use std::{
 	cell::{RefCell, RefMut},
@@ -44,6 +48,7 @@ use std::{
 	time::Instant,
 };
 
+const PANEL_SHELF: &str = "model-shelf";
 const PANEL_VIEWPORT: &str = "model-viewport";
 const PANEL_TIMELINE: &str = "model-timeline";
 const PANEL_OUTLINER: &str = "model-outliner";
@@ -51,6 +56,7 @@ const PANEL_STAGE: &str = "model-stage";
 const PANEL_NAMESPACES: &str = "model-namespaces";
 const PANEL_PROPERTIES: &str = "model-properties";
 const PANEL_ANILM: &str = "model-anilm";
+const PANEL_NODE_EDITOR: &str = "model-node-editor";
 const PANEL_ABOUT: &str = "editor-about";
 /// Locator for a journaled edit — where the snapshot applies.
 #[derive(Clone, Copy, PartialEq)]
@@ -394,7 +400,11 @@ pub(super) struct EditorState {
 	imgui_namespaces: Rc<RefCell<ImguiNamespaceEditor>>,
 	imgui_properties: Rc<RefCell<ImguiProperties>>,
 	imgui_anilm: Rc<RefCell<ImguiAnilm>>,
+	pub(super) imgui_node_editor: Rc<RefCell<ImguiNodeEditor>>,
 	imgui_timeline: Rc<RefCell<ImguiTimeline>>,
+	imgui_shelf: Rc<RefCell<ImguiShelf>>,
+	pending_menu_actions: WorkspaceMenuActions,
+	pending_focus_panel: Option<&'static str>,
 	pub(super) anilm_client: AnilmClient,
 	last_anilm_skeleton: Option<usize>,
 	pub(super) environment_path: String,
@@ -408,7 +418,7 @@ pub(super) struct EditorState {
 	/// Multi-level undo journal for property and hierarchy edits.
 	journal: EditJournal,
 	/// Editor-local node clipboard (`Ctrl+C` / `Ctrl+V`): a subtree forest
-	/// produced by `GlbScene::copy_nodes`.
+	/// produced by `SceneModel::copy_nodes`.
 	clipboard_nodes: Vec<SceneNode>,
 }
 
@@ -422,7 +432,7 @@ pub(super) struct EditorWorkspace {
 }
 impl EditorWorkspace {
 	pub(super) fn new(mut view: ModelView, layout: WorkspaceNode) -> Self {
-		view.set_display_mode(GlbDisplayMode::Textured);
+		view.set_display_mode(SceneDisplayMode::Textured);
 		view.studio.shadows = true;
 		view.set_msaa_enabled(false);
 		view.post = ScenePostConfig {
@@ -458,7 +468,11 @@ impl EditorWorkspace {
 			imgui_namespaces: Rc::new(RefCell::new(ImguiNamespaceEditor::new())),
 			imgui_properties: Rc::new(RefCell::new(ImguiProperties::new())),
 			imgui_anilm: Rc::new(RefCell::new(ImguiAnilm::new())),
+			imgui_node_editor: Rc::new(RefCell::new(ImguiNodeEditor::new())),
 			imgui_timeline: Rc::new(RefCell::new(ImguiTimeline::new())),
+			imgui_shelf: Rc::new(RefCell::new(ImguiShelf::new())),
+			pending_menu_actions: WorkspaceMenuActions::default(),
+			pending_focus_panel: None,
 			anilm_client: AnilmClient::new(),
 			last_anilm_skeleton: None,
 			environment_path: String::new(),
@@ -472,6 +486,9 @@ impl EditorWorkspace {
 		let rect = shared.borrow().view.viewport_rect;
 		let mut workspace = Workspace::new(layout);
 		workspace.set_detachable(true);
+		workspace.add_item(Box::new(ShelfItem {
+			shared: shared.clone(),
+		}));
 		workspace.add_item(Box::new(ViewportItem {
 			shared: shared.clone(),
 			rect,
@@ -492,6 +509,9 @@ impl EditorWorkspace {
 			shared: shared.clone(),
 		}));
 		workspace.add_item(Box::new(AnilmItem {
+			shared: shared.clone(),
+		}));
+		workspace.add_item(Box::new(NodeEditorItem {
 			shared: shared.clone(),
 		}));
 		workspace.focus(PANEL_VIEWPORT);
@@ -553,7 +573,7 @@ impl EditorWorkspace {
 					false,
 				)
 			}
-			PANEL_PROPERTIES | PANEL_ANILM => {
+			PANEL_PROPERTIES | PANEL_ANILM | PANEL_NODE_EDITOR => {
 				split_tab_node(
 					self.workspace.root_mut(),
 					PANEL_OUTLINER,
@@ -569,6 +589,12 @@ impl EditorWorkspace {
 					id,
 					false,
 				)
+			}
+			PANEL_SHELF => {
+				let existing = std::mem::replace(self.workspace.root_mut(), WorkspaceNode::tabs(&[]));
+				*self.workspace.root_mut() =
+					WorkspaceNode::split_min_first(UiDirection::Column, WorkspaceNode::tabs(&[id]), existing);
+				true
 			}
 			PANEL_TIMELINE => split_tab_node(
 				self.workspace.root_mut(),
@@ -696,9 +722,17 @@ impl ModelWorkspace for EditorWorkspace {
 		if self.workspace.item_rect(PANEL_ANILM).is_none() && !self.detached.contains(PANEL_ANILM) {
 			shared.imgui_anilm.borrow_mut().blur();
 		}
+		if self.workspace.item_rect(PANEL_NODE_EDITOR).is_none()
+			&& !self.detached.contains(PANEL_NODE_EDITOR)
+		{
+			shared.imgui_node_editor.borrow_mut().blur();
+		}
 		if self.workspace.item_rect(PANEL_TIMELINE).is_none() && !self.detached.contains(PANEL_TIMELINE)
 		{
 			shared.imgui_timeline.borrow_mut().blur();
+		}
+		if self.workspace.item_rect(PANEL_SHELF).is_none() && !self.detached.contains(PANEL_SHELF) {
+			shared.imgui_shelf.borrow_mut().blur();
 		}
 		result
 	}
@@ -707,10 +741,12 @@ impl ModelWorkspace for EditorWorkspace {
 	}
 	fn handle_event(&mut self, event: &InputEvent, permit_start: bool) -> Result<bool> {
 		let workspace_laid_out = [
+			PANEL_SHELF,
 			PANEL_VIEWPORT,
 			PANEL_TIMELINE,
 			PANEL_PROPERTIES,
 			PANEL_ANILM,
+			PANEL_NODE_EDITOR,
 			PANEL_OUTLINER,
 			PANEL_STAGE,
 			PANEL_NAMESPACES,
@@ -720,10 +756,12 @@ impl ModelWorkspace for EditorWorkspace {
 		let docked_visible = |id: &str| {
 			!self.detached.contains(id) && (!workspace_laid_out || self.workspace.item_rect(id).is_some())
 		};
+		let shelf_docked = docked_visible(PANEL_SHELF);
 		let viewport_docked = docked_visible(PANEL_VIEWPORT);
 		let timeline_docked = docked_visible(PANEL_TIMELINE);
 		let props_docked = docked_visible(PANEL_PROPERTIES);
 		let anilm_docked = docked_visible(PANEL_ANILM);
+		let node_editor_docked = docked_visible(PANEL_NODE_EDITOR);
 		let outliner_docked = docked_visible(PANEL_OUTLINER);
 		let stage_docked = docked_visible(PANEL_STAGE);
 		let namespaces_docked = docked_visible(PANEL_NAMESPACES);
@@ -734,16 +772,25 @@ impl ModelWorkspace for EditorWorkspace {
 			let mut shared = self.shared.borrow_mut();
 			let outliner_popup = outliner_docked && shared.imgui_outliner.borrow().has_open_popup();
 			let timeline_popup = timeline_docked && shared.imgui_timeline.borrow().has_open_popup();
-			let panel_permit = effective_permit && !outliner_popup && !timeline_popup;
+			let shelf_popup = shelf_docked && shared.imgui_shelf.borrow().has_open_popup();
+			let node_editor_popup =
+				node_editor_docked && shared.imgui_node_editor.borrow().has_open_popup();
+			let panel_permit = effective_permit
+				&& !outliner_popup
+				&& !timeline_popup
+				&& !shelf_popup
+				&& !node_editor_popup;
 			shared.permit_start = panel_permit;
 			let camera_idle = !shared.view.orbit.is_dragging() && !shared.tool_is_dragging();
 			owned_before = (viewport_docked && shared.imgui.owns_press())
+				|| (shelf_docked && shared.imgui_shelf.borrow().owns_press())
 				|| (timeline_docked && shared.imgui_timeline.borrow().owns_press())
 				|| (outliner_docked && shared.imgui_outliner.borrow().owns_press())
 				|| (stage_docked && shared.imgui_stage.borrow().owns_press())
 				|| (namespaces_docked && shared.imgui_namespaces.borrow().owns_press())
 				|| (props_docked && shared.imgui_properties.borrow().owns_press())
-				|| (anilm_docked && shared.imgui_anilm.borrow().owns_press());
+				|| (anilm_docked && shared.imgui_anilm.borrow().owns_press())
+				|| (node_editor_docked && shared.imgui_node_editor.borrow().owns_press());
 			if viewport_docked {
 				shared
 					.imgui
@@ -793,6 +840,18 @@ impl ModelWorkspace for EditorWorkspace {
 					.borrow_mut()
 					.pointer(event, camera_idle && effective_permit && !imgui_owns);
 			}
+			if node_editor_docked {
+				shared
+					.imgui_node_editor
+					.borrow_mut()
+					.pointer(event, camera_idle && effective_permit && !imgui_owns);
+			}
+			if shelf_docked {
+				shared
+					.imgui_shelf
+					.borrow_mut()
+					.handle_pointer(event, camera_idle && effective_permit && !imgui_owns);
+			}
 			if event.kind == InputEventKind::WindowBlur {
 				if viewport_docked {
 					shared.dof_picker.cancel();
@@ -818,6 +877,9 @@ impl ModelWorkspace for EditorWorkspace {
 				}
 				if timeline_docked {
 					shared.imgui_timeline.borrow_mut().blur();
+				}
+				if shelf_docked {
+					shared.imgui_shelf.borrow_mut().blur();
 				}
 			}
 			if !ws_popup_open {
@@ -848,6 +910,8 @@ impl ModelWorkspace for EditorWorkspace {
 			shared.imgui_anilm.borrow_mut().blur();
 		}
 		let timeline_owns = timeline_docked && shared.imgui_timeline.borrow().owns_press();
+		let node_editor_owns = node_editor_docked && shared.imgui_node_editor.borrow().owns_press();
+		let shelf_owns = shelf_docked && shared.imgui_shelf.borrow().owns_press();
 		let button_event = matches!(
 			event.kind,
 			InputEventKind::MouseDown | InputEventKind::MouseScroll
@@ -861,6 +925,8 @@ impl ModelWorkspace for EditorWorkspace {
 					|| props_owns
 					|| anilm_owns
 					|| timeline_owns
+					|| node_editor_owns
+					|| shelf_owns
 					|| (stage_docked && shared.imgui_stage.borrow().owns_press())
 					|| (viewport_docked && shared.imgui.owns_press())
 					|| ws_popup_open),
@@ -893,6 +959,7 @@ impl ModelWorkspace for EditorWorkspace {
 			.or_else(|| shared.imgui_properties.borrow_mut().take_clipboard_write())
 			.or_else(|| shared.imgui_anilm.borrow_mut().take_clipboard_write())
 			.or_else(|| shared.imgui_timeline.borrow_mut().take_clipboard_write())
+			.or_else(|| shared.imgui_node_editor.borrow_mut().take_clipboard_write())
 	}
 
 	fn take_clipboard_read(&mut self) -> bool {
@@ -924,6 +991,8 @@ impl ModelWorkspace for EditorWorkspace {
 		shared.imgui_properties.borrow_mut().blur();
 		shared.imgui_anilm.borrow_mut().blur();
 		shared.imgui_timeline.borrow_mut().blur();
+		shared.imgui_node_editor.borrow_mut().blur();
+		shared.imgui_shelf.borrow_mut().blur();
 	}
 
 	fn draw_menu(
@@ -979,8 +1048,10 @@ impl ModelWorkspace for EditorWorkspace {
 		let namespaces_open = self.panel_is_open(PANEL_NAMESPACES);
 		let props_open = self.panel_is_open(PANEL_PROPERTIES);
 		let anilm_open = self.panel_is_open(PANEL_ANILM);
+		let node_editor_open = self.panel_is_open(PANEL_NODE_EDITOR);
 		let vp_open = self.panel_is_open(PANEL_VIEWPORT);
 		let timeline_open = self.panel_is_open(PANEL_TIMELINE);
+		let shelf_open = self.panel_is_open(PANEL_SHELF);
 		let any_detached = self.detached.iter().any(|id| id != PANEL_ABOUT);
 
 		frame.with_menu("File", font, font_size, |frame| {
@@ -1080,11 +1151,17 @@ impl ModelWorkspace for EditorWorkspace {
 			if frame.menu_item("AniLM", "", anilm_open, true, font, font_size) {
 				toggle_id = Some(PANEL_ANILM);
 			}
+			if frame.menu_item("Node Editor", "", node_editor_open, true, font, font_size) {
+				toggle_id = Some(PANEL_NODE_EDITOR);
+			}
 			if frame.menu_item("Viewport", "", vp_open, true, font, font_size) {
 				toggle_id = Some(PANEL_VIEWPORT);
 			}
 			if frame.menu_item("Timeline", "", timeline_open, true, font, font_size) {
 				toggle_id = Some(PANEL_TIMELINE);
+			}
+			if frame.menu_item("Shelf", "", shelf_open, true, font, font_size) {
+				toggle_id = Some(PANEL_SHELF);
 			}
 			frame.separator(font);
 			if frame.menu_item("Dock All Panels", "", false, any_detached, font, font_size) {
@@ -1134,6 +1211,21 @@ impl ModelWorkspace for EditorWorkspace {
 		if open_about {
 			self.open_about_requested = true;
 		}
+		let (shelf_actions, shelf_focus) = {
+			let mut shared = self.shared.borrow_mut();
+			(
+				std::mem::take(&mut shared.pending_menu_actions),
+				shared.pending_focus_panel.take(),
+			)
+		};
+		actions.new_scene |= shelf_actions.new_scene;
+		actions.open_file |= shelf_actions.open_file;
+		actions.import_file |= shelf_actions.import_file;
+		actions.save_scene |= shelf_actions.save_scene;
+		actions.save_scene_as |= shelf_actions.save_scene_as;
+		if let Some(panel_id) = shelf_focus {
+			self.dock_panel_smart(panel_id);
+		}
 		Some(actions)
 	}
 
@@ -1150,9 +1242,11 @@ impl ModelWorkspace for EditorWorkspace {
 					.unwrap_or_else(|| id.clone());
 				let (min_w, min_h) = match id.as_str() {
 					PANEL_VIEWPORT => (640, 480),
+					PANEL_SHELF => (560, 100),
 					PANEL_TIMELINE => (560, 140),
 					PANEL_PROPERTIES => (360, 480),
 					PANEL_ANILM => (360, 240),
+					PANEL_NODE_EDITOR => (640, 420),
 					PANEL_NAMESPACES => (360, 420),
 					_ => (340, 420),
 				};
@@ -1212,6 +1306,10 @@ impl ModelWorkspace for EditorWorkspace {
 			self.shared.borrow().imgui_anilm.borrow_mut().blur();
 		} else if id == PANEL_TIMELINE {
 			self.shared.borrow().imgui_timeline.borrow_mut().blur();
+		} else if id == PANEL_NODE_EDITOR {
+			self.shared.borrow().imgui_node_editor.borrow_mut().blur();
+		} else if id == PANEL_SHELF {
+			self.shared.borrow().imgui_shelf.borrow_mut().blur();
 		}
 	}
 
@@ -1256,12 +1354,14 @@ impl ModelWorkspace for EditorWorkspace {
 			let camera_idle = !shared.view.orbit.is_dragging() && !shared.tool_is_dragging();
 			owned_before = match id {
 				PANEL_VIEWPORT => shared.imgui.owns_press(),
+				PANEL_SHELF => shared.imgui_shelf.borrow().owns_press(),
 				PANEL_TIMELINE => shared.imgui_timeline.borrow().owns_press(),
 				PANEL_OUTLINER => shared.imgui_outliner.borrow().owns_press(),
 				PANEL_STAGE => shared.imgui_stage.borrow().owns_press(),
 				PANEL_NAMESPACES => shared.imgui_namespaces.borrow().owns_press(),
 				PANEL_PROPERTIES => shared.imgui_properties.borrow().owns_press(),
 				PANEL_ANILM => shared.imgui_anilm.borrow().owns_press(),
+				PANEL_NODE_EDITOR => shared.imgui_node_editor.borrow().owns_press(),
 				_ => false,
 			};
 			match id {
@@ -1313,6 +1413,15 @@ impl ModelWorkspace for EditorWorkspace {
 						shared.imgui_anilm.borrow_mut().blur();
 					}
 				}
+				PANEL_NODE_EDITOR => {
+					shared
+						.imgui_node_editor
+						.borrow_mut()
+						.pointer(event, permit_start);
+					if event.kind == InputEventKind::WindowBlur {
+						shared.imgui_node_editor.borrow_mut().blur();
+					}
+				}
 				PANEL_OUTLINER => {
 					{
 						let mut outliner = shared.imgui_outliner.borrow_mut();
@@ -1330,6 +1439,15 @@ impl ModelWorkspace for EditorWorkspace {
 						.pointer(event, permit_start);
 					if event.kind == InputEventKind::WindowBlur {
 						shared.imgui_timeline.borrow_mut().blur();
+					}
+				}
+				PANEL_SHELF => {
+					shared
+						.imgui_shelf
+						.borrow_mut()
+						.handle_pointer(event, permit_start);
+					if event.kind == InputEventKind::WindowBlur {
+						shared.imgui_shelf.borrow_mut().blur();
 					}
 				}
 				_ => {}
@@ -1353,7 +1471,9 @@ impl ModelWorkspace for EditorWorkspace {
 			PANEL_NAMESPACES => shared.imgui_namespaces.borrow().owns_press(),
 			PANEL_PROPERTIES => shared.imgui_properties.borrow().owns_press(),
 			PANEL_ANILM => shared.imgui_anilm.borrow().owns_press(),
+			PANEL_NODE_EDITOR => shared.imgui_node_editor.borrow().owns_press(),
 			PANEL_TIMELINE => shared.imgui_timeline.borrow().owns_press(),
+			PANEL_SHELF => shared.imgui_shelf.borrow().owns_press(),
 			_ => false,
 		};
 		let button_event = matches!(
@@ -1443,6 +1563,11 @@ struct AnilmItem {
 	shared: Rc<RefCell<EditorState>>,
 }
 
+/// Maya-style node graph editor (materials first).
+struct NodeEditorItem {
+	shared: Rc<RefCell<EditorState>>,
+}
+
 /// Interactive Maya-style animation timeline and playback range slider.
 struct TimelineItem {
 	shared: Rc<RefCell<EditorState>>,
@@ -1484,13 +1609,14 @@ impl EditorState {
 			self.environment_error = None;
 		}
 		*self.imgui_timeline.borrow_mut() = ImguiTimeline::new();
+		self.imgui_shelf.borrow_mut().blur();
 		self.transform_tool = Some(tool::transform_gizmo());
 	}
 
 	/// Graft a freshly evaluated stage into the live scene: the previous
 	/// stage subtree is retired, then the new evaluation merges under its
 	/// stage container next to any imported content.
-	pub(super) fn merge_stage_preview(&mut self, asset: GlbAsset, path: &str) -> Result<()> {
+	pub(super) fn merge_stage_preview(&mut self, asset: SceneAsset, path: &str) -> Result<()> {
 		self.cancel_tool();
 		self.view.orbit.cancel_pointer();
 		self.active_tool = ViewportTool::Navigate;
@@ -1508,7 +1634,7 @@ impl EditorState {
 	/// staged subtree, import the new one beside other content, refresh rows,
 	/// bounds, and renderer budgets. Tool and selection state is untouched;
 	/// callers re-select via `select_stage_path`/`locate_stage_path`.
-	fn merge_stage_evaluation(&mut self, asset: GlbAsset) -> Result<()> {
+	fn merge_stage_evaluation(&mut self, asset: SceneAsset) -> Result<()> {
 		if let Some(stage_root) = self.view.asset.scene().stage_root
 			&& let Some(index) = self
 				.view
@@ -1768,6 +1894,13 @@ impl EditorState {
 				.imgui_timeline
 				.borrow_mut()
 				.text_event(event, &mut *clipboard)
+		{
+			return true;
+		}
+		if self
+			.imgui_node_editor
+			.borrow_mut()
+			.route_key(event, &mut *clipboard)
 		{
 			return true;
 		}
@@ -2379,6 +2512,7 @@ impl EditorState {
 					.view
 					.asset
 					.restore_skeleton_animation_snapshot(scene_snapshot);
+				self.view.mark_asset_geometry_changed();
 				self.rows = scene_rows(self.view.asset.scene());
 				self.selected = ModelSelection::default();
 				self.hovered_node = None;
@@ -2395,7 +2529,7 @@ impl EditorState {
 				} else {
 					self.view.playback.set_playing(false);
 				}
-				self.view.show_joints = self.view.asset.animation().has_skeletons();
+				self.view.xray_joints = self.view.asset.animation().has_skeletons();
 				self.view.dirty = true;
 			}
 			_ => {}
@@ -2455,7 +2589,7 @@ impl EditorState {
 			self.view.playback.set_playing(false);
 			None
 		};
-		self.view.show_joints = self.view.asset.animation().has_skeletons();
+		self.view.xray_joints = self.view.asset.animation().has_skeletons();
 		self.view.dirty = true;
 
 		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
@@ -2589,6 +2723,10 @@ impl EditorState {
 	}
 
 	fn next_group_name(&self) -> String {
+		self.next_numbered_name("group")
+	}
+
+	fn next_numbered_name(&self, stem: &str) -> String {
 		let cur_ns = self.view.asset.current_namespace();
 		let existing: HashSet<&str> = self
 			.view
@@ -2599,12 +2737,420 @@ impl EditorState {
 			.map(|n| n.name.as_str())
 			.collect();
 		for n in 1usize.. {
-			let candidate = join_namespace(cur_ns, &format!("group{n}"));
+			let candidate = join_namespace(cur_ns, &format!("{stem}{n}"));
 			if !existing.contains(candidate.as_str()) {
 				return candidate;
 			}
 		}
-		join_namespace(cur_ns, "group1")
+		join_namespace(cur_ns, &format!("{stem}1"))
+	}
+
+	/// Build a live status snapshot for the Maya-style Shelf panel.
+	pub(super) fn shelf_status(&self) -> ShelfStatus {
+		let (level_active, can_save) = self
+			.level_stage
+			.as_ref()
+			.map_or((false, true), |stage| (true, stage.is_writable()));
+		ShelfStatus {
+			has_selection: !self.selected.nodes().is_empty(),
+			level_active,
+			can_save,
+			gi_on: self.view.post.world_gi || self.view.post.indirect_lighting,
+			shadows_on: self.view.studio.shadows,
+			ao_on: self.view.post.ambient_occlusion,
+			post_fx_on: self.view.post.enabled,
+			joints_on: self.view.xray_joints,
+			joint_axes_on: self.view.show_joint_axes,
+			playing: self.view.playback.is_playing(),
+			has_clips: self.view.asset.animation().has_clips(),
+			env_selected: self.selected.includes(ViewportEntry::Studio),
+			renderer_selected: self.selected.includes(ViewportEntry::Renderer),
+		}
+	}
+
+	/// Create a procedural polygon primitive mesh node at `transform` with full
+	/// Undo/Redo journaling, Outliner selection, and lazy GPU upload.
+	pub(super) fn create_mesh_primitive(
+		&mut self,
+		stem: &str,
+		label: &str,
+		mesh: oa::render::MeshData,
+		transform: Transform,
+	) -> bool {
+		let before_clip = self
+			.view
+			.asset
+			.animation()
+			.has_clips()
+			.then(|| self.view.playback.active_clip());
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
+		let expanded = self.expanded_by_id();
+		let name = self.next_numbered_name(stem);
+		let node_idx = self.view.asset.add_mesh_node(&name, mesh, transform);
+		let Some(node_id) = self.view.asset.scene().nodes.get(node_idx).map(|n| n.id) else {
+			return false;
+		};
+		self.cancel_tool();
+		self.hovered_node = None;
+		self.marquee_hovered.clear();
+		self.rebuild_rows(&expanded, &[node_id]);
+		self.imgui_timeline.borrow_mut().invalidate_keyframe_cache();
+		self.view.mark_asset_geometry_changed();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
+		self.record_edit(
+			label,
+			false,
+			JournalKind::SceneAnimation,
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
+		);
+		true
+	}
+
+	/// Create a scene-authored light node (Directional, Point, or Spot) with full
+	/// Undo/Redo journaling and Outliner selection.
+	pub(super) fn create_scene_light(
+		&mut self,
+		stem: &str,
+		label: &str,
+		mut light: SceneLight,
+		transform: Transform,
+	) -> bool {
+		let before_clip = self
+			.view
+			.asset
+			.animation()
+			.has_clips()
+			.then(|| self.view.playback.active_clip());
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
+		let expanded = self.expanded_by_id();
+		let name = self.next_numbered_name(stem);
+		match &mut light {
+			SceneLight::Distant { name: l_name, .. }
+			| SceneLight::Dome { name: l_name, .. }
+			| SceneLight::Point { name: l_name, .. }
+			| SceneLight::Spot { name: l_name, .. } => *l_name = name.clone(),
+		}
+		let node_idx = self.view.asset.add_light_node(&name, light, transform);
+		let Some(node_id) = self.view.asset.scene().nodes.get(node_idx).map(|n| n.id) else {
+			return false;
+		};
+		self.cancel_tool();
+		self.hovered_node = None;
+		self.marquee_hovered.clear();
+		self.rebuild_rows(&expanded, &[node_id]);
+		self.imgui_timeline.borrow_mut().invalidate_keyframe_cache();
+		self.view.mark_asset_geometry_changed();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
+		self.record_edit(
+			label,
+			false,
+			JournalKind::SceneAnimation,
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
+		);
+		true
+	}
+
+	/// Create a physical 35mm perspective scene camera node with full Undo/Redo
+	/// journaling and Outliner selection.
+	pub(super) fn create_scene_camera(&mut self) -> bool {
+		let before_clip = self
+			.view
+			.asset
+			.animation()
+			.has_clips()
+			.then(|| self.view.playback.active_clip());
+		let before_snapshot = self.view.asset.skeleton_animation_snapshot();
+		let expanded = self.expanded_by_id();
+		let name = self.next_numbered_name("camera");
+		let camera = SceneCamera {
+			node: SceneNodeId(0),
+			name: name.clone(),
+			projection: SceneProjection::Perspective,
+			focal_length_mm: 35.0,
+			sensor_width_mm: 36.0,
+			sensor_height_mm: 24.0,
+			clip_near: 0.1,
+			clip_far: 1000.0,
+		};
+		let mut tr = Transform::new();
+		tr.set_position(Vec3 {
+			x: 0.0,
+			y: 1.5,
+			z: 4.0,
+		});
+		let node_idx = self.view.asset.add_camera_node(&name, camera, tr);
+		let Some(node_id) = self.view.asset.scene().nodes.get(node_idx).map(|n| n.id) else {
+			return false;
+		};
+		self.cancel_tool();
+		self.hovered_node = None;
+		self.marquee_hovered.clear();
+		self.rebuild_rows(&expanded, &[node_id]);
+		self.imgui_timeline.borrow_mut().invalidate_keyframe_cache();
+		self.view.mark_asset_geometry_changed();
+		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
+		self.record_edit(
+			"Create Camera",
+			false,
+			JournalKind::SceneAnimation,
+			JournalValue::SceneAnimation(Box::new((before_snapshot, before_clip))),
+			JournalValue::SceneAnimation(Box::new((after_snapshot, before_clip))),
+		);
+		true
+	}
+
+	/// Execute one action clicked from the Maya-style Shelf panel.
+	pub(super) fn execute_shelf_command(&mut self, cmd: ShelfCommand) {
+		match cmd {
+			ShelfCommand::CreateSphere => {
+				if let Ok(mesh) = create_sphere(0.5, 16, 24) {
+					let mut tr = Transform::new();
+					tr.set_position(Vec3 {
+						x: 0.0,
+						y: 0.5,
+						z: 0.0,
+					});
+					self.create_mesh_primitive("pSphere", "Create Sphere", mesh, tr);
+				}
+			}
+			ShelfCommand::CreateCube => {
+				if let Ok(mesh) = create_poly_cube(1.0) {
+					let mut tr = Transform::new();
+					tr.set_position(Vec3 {
+						x: 0.0,
+						y: 0.5,
+						z: 0.0,
+					});
+					self.create_mesh_primitive("pCube", "Create Cube", mesh, tr);
+				}
+			}
+			ShelfCommand::CreateCylinder => {
+				if let Ok(mesh) = create_cylinder(0.5, 1.0, 24) {
+					let mut tr = Transform::new();
+					tr.set_position(Vec3 {
+						x: 0.0,
+						y: 0.5,
+						z: 0.0,
+					});
+					self.create_mesh_primitive("pCylinder", "Create Cylinder", mesh, tr);
+				}
+			}
+			ShelfCommand::CreateCone => {
+				if let Ok(mesh) = create_cone(0.5, 1.0, 24) {
+					let mut tr = Transform::new();
+					tr.set_position(Vec3 {
+						x: 0.0,
+						y: 0.5,
+						z: 0.0,
+					});
+					self.create_mesh_primitive("pCone", "Create Cone", mesh, tr);
+				}
+			}
+			ShelfCommand::CreateTorus => {
+				if let Ok(mesh) = create_torus(0.5, 0.2, 24, 16) {
+					let mut tr = Transform::new();
+					tr.set_position(Vec3 {
+						x: 0.0,
+						y: 0.2,
+						z: 0.0,
+					});
+					self.create_mesh_primitive("pTorus", "Create Torus", mesh, tr);
+				}
+			}
+			ShelfCommand::CreatePlane => {
+				if let Ok(mesh) = create_plane(2.0, 2.0, 4, 4) {
+					self.create_mesh_primitive("pPlane", "Create Plane", mesh, Transform::new());
+				}
+			}
+			ShelfCommand::Group => {
+				self.group_selected_nodes();
+			}
+			ShelfCommand::Duplicate => {
+				self.duplicate_selected_nodes();
+			}
+			ShelfCommand::Delete => {
+				self.delete_selected_nodes();
+			}
+			ShelfCommand::CreateDirectionalLight => {
+				let mut tr = Transform::new();
+				tr.set_position(Vec3 {
+					x: 0.0,
+					y: 3.0,
+					z: 0.0,
+				});
+				tr.set_rotation_degrees(
+					Vec3 {
+						x: -45.0,
+						y: 30.0,
+						z: 0.0,
+					},
+					RotationOrder::Xyz,
+				);
+				self.create_scene_light(
+					"directionalLight",
+					"Create Directional Light",
+					SceneLight::Distant {
+						node: SceneNodeId(0),
+						name: String::new(),
+						color: [1.0, 0.98, 0.95],
+						intensity: 3.0,
+					},
+					tr,
+				);
+			}
+			ShelfCommand::CreatePointLight => {
+				let mut tr = Transform::new();
+				tr.set_position(Vec3 {
+					x: 0.0,
+					y: 2.0,
+					z: 0.0,
+				});
+				self.create_scene_light(
+					"pointLight",
+					"Create Point Light",
+					SceneLight::Point {
+						node: SceneNodeId(0),
+						name: String::new(),
+						color: [1.0, 0.96, 0.90],
+						intensity: 10.0,
+						radius: 0.0,
+					},
+					tr,
+				);
+			}
+			ShelfCommand::CreateSpotLight => {
+				let mut tr = Transform::new();
+				tr.set_position(Vec3 {
+					x: 0.0,
+					y: 3.0,
+					z: 2.0,
+				});
+				tr.set_rotation_degrees(
+					Vec3 {
+						x: -45.0,
+						y: 0.0,
+						z: 0.0,
+					},
+					RotationOrder::Xyz,
+				);
+				self.create_scene_light(
+					"spotLight",
+					"Create Spot Light",
+					SceneLight::Spot {
+						node: SceneNodeId(0),
+						name: String::new(),
+						color: [1.0, 0.97, 0.92],
+						intensity: 25.0,
+						radius: 0.0,
+						cone_inner_rad: 25.0_f32.to_radians(),
+						cone_outer_rad: 40.0_f32.to_radians(),
+					},
+					tr,
+				);
+			}
+			ShelfCommand::CreateCamera => {
+				self.create_scene_camera();
+			}
+			ShelfCommand::SelectEnvironment => {
+				self.selected = ModelSelection::viewport_only(ViewportEntry::Studio);
+				self.pending_focus_panel = Some(PANEL_PROPERTIES);
+			}
+			ShelfCommand::SelectRenderer => {
+				self.selected = ModelSelection::viewport_only(ViewportEntry::Renderer);
+				self.pending_focus_panel = Some(PANEL_PROPERTIES);
+			}
+			ShelfCommand::ToggleGlobalIllumination => {
+				let before = self.view.post;
+				let enable = !(self.view.post.world_gi || self.view.post.indirect_lighting);
+				self.view.post.world_gi = enable;
+				self.view.post.indirect_lighting = enable;
+				self.view.dirty = true;
+				self.record_edit(
+					"Global Illumination",
+					false,
+					JournalKind::Post,
+					JournalValue::Post(before),
+					JournalValue::Post(self.view.post),
+				);
+			}
+			ShelfCommand::ToggleShadows => {
+				let before = Box::new(self.view.studio.clone());
+				self.view.studio.shadows = !self.view.studio.shadows;
+				self.view.dirty = true;
+				self.record_edit(
+					"Shadows",
+					false,
+					JournalKind::Studio,
+					JournalValue::Studio(before),
+					JournalValue::Studio(Box::new(self.view.studio.clone())),
+				);
+			}
+			ShelfCommand::ToggleAmbientOcclusion => {
+				let before = self.view.post;
+				self.view.post.ambient_occlusion = !self.view.post.ambient_occlusion;
+				self.view.dirty = true;
+				self.record_edit(
+					"Ambient Occlusion",
+					false,
+					JournalKind::Post,
+					JournalValue::Post(before),
+					JournalValue::Post(self.view.post),
+				);
+			}
+			ShelfCommand::TogglePostFx => {
+				let before = self.view.post;
+				self.view.post.enabled = !self.view.post.enabled;
+				self.view.dirty = true;
+				self.record_edit(
+					"Post FX",
+					false,
+					JournalKind::Post,
+					JournalValue::Post(before),
+					JournalValue::Post(self.view.post),
+				);
+			}
+			ShelfCommand::ToggleJoints => {
+				self.view.xray_joints = !self.view.xray_joints;
+				self.view.dirty = true;
+			}
+			ShelfCommand::ToggleJointAxes => {
+				self.view.show_joint_axes = !self.view.show_joint_axes;
+				self.view.dirty = true;
+			}
+			ShelfCommand::TogglePlayback => {
+				if self.view.asset.animation().has_clips() {
+					self.view.playback.toggle_play();
+					if !self.view.playback.is_playing() {
+						self.view.evaluate_current_animation();
+					}
+					self.view.dirty = true;
+				}
+			}
+			ShelfCommand::PrevFrame => {
+				if self.view.asset.animation().has_clips() {
+					self.view.playback.step_backward();
+					self.view.evaluate_current_animation();
+					self.view.dirty = true;
+				}
+			}
+			ShelfCommand::NextFrame => {
+				if self.view.asset.animation().has_clips() {
+					self.view.playback.step_forward();
+					self.view.evaluate_current_animation();
+					self.view.dirty = true;
+				}
+			}
+			ShelfCommand::FocusAnilm => self.pending_focus_panel = Some(PANEL_ANILM),
+			ShelfCommand::FocusTimeline => self.pending_focus_panel = Some(PANEL_TIMELINE),
+			ShelfCommand::FocusStage => self.pending_focus_panel = Some(PANEL_STAGE),
+			ShelfCommand::FocusNamespaces => self.pending_focus_panel = Some(PANEL_NAMESPACES),
+			ShelfCommand::NewScene => self.pending_menu_actions.new_scene = true,
+			ShelfCommand::OpenFile => self.pending_menu_actions.open_file = true,
+			ShelfCommand::ImportFile => self.pending_menu_actions.import_file = true,
+			ShelfCommand::SaveScene => self.pending_menu_actions.save_scene = true,
+		}
 	}
 
 	/// Create a new Maya namespace under `parent_ns` with Undo/Redo journaling.
@@ -2718,7 +3264,7 @@ impl EditorState {
 			self.view.playback.set_playing(false);
 			None
 		};
-		self.view.show_joints = self.view.asset.animation().has_skeletons();
+		self.view.xray_joints = self.view.asset.animation().has_skeletons();
 		self.view.dirty = true;
 
 		let after_snapshot = self.view.asset.skeleton_animation_snapshot();
@@ -2843,7 +3389,7 @@ impl EditorState {
 			self.selected_node_ids()
 		};
 		self.rebuild_rows(&expanded, &selected_ids);
-		self.view.show_joints = true;
+		self.view.xray_joints = true;
 		self.imgui_timeline.borrow_mut().invalidate_keyframe_cache();
 		self.view.select_skeleton_clip(skel_idx, Some(clip_idx));
 		self.view.playback.jump_to_start();
@@ -2990,12 +3536,12 @@ impl WorkspaceItem for ViewportItem {
 			.view
 			.studio
 			.use_all_lights
-			.unwrap_or(shared.view.display_mode == GlbDisplayMode::Rendered);
+			.unwrap_or(shared.view.display_mode == SceneDisplayMode::Rendered);
 		let shadows_on = shared.view.studio.shadows;
 		let isolate_enabled = !shared.selected.nodes().is_empty() || shared.isolate_selection;
 		let isolate_on = shared.isolate_selection && !shared.selected.nodes().is_empty();
 		let has_skeletons = shared.view.asset.animation().has_skeletons();
-		let joints_on = shared.view.show_joints;
+		let joints_on = shared.view.xray_joints;
 		let gpu_skeleton = shared
 			.view
 			.frame()
@@ -3053,7 +3599,7 @@ impl WorkspaceItem for ViewportItem {
 			camera,
 		)?;
 		if action.joints && has_skeletons {
-			shared.view.show_joints = !shared.view.show_joints;
+			shared.view.xray_joints = !shared.view.xray_joints;
 			shared.view.dirty = true;
 		}
 		if action.backface_culling {
@@ -3103,7 +3649,7 @@ impl WorkspaceItem for ViewportItem {
 			shared.view.post.indirect_lighting = next;
 		}
 		if action.anti_aliasing {
-			shared.view.set_msaa_enabled(post.msaa_samples == 1);
+			shared.view.toggle_anti_aliasing();
 		}
 		if action.ambient_occlusion {
 			shared.view.post.ambient_occlusion = !post.ambient_occlusion;
@@ -3527,6 +4073,65 @@ impl WorkspaceItem for NamespaceItem {
 	}
 }
 
+struct ShelfItem {
+	shared: Rc<RefCell<EditorState>>,
+}
+
+impl WorkspaceItem for NodeEditorItem {
+	fn id(&self) -> &str {
+		PANEL_NODE_EDITOR
+	}
+
+	fn title(&self) -> &str {
+		"Node Editor"
+	}
+
+	fn closable(&self) -> bool {
+		true
+	}
+
+	fn render(&mut self, ui: &mut Ui<'_>, rect: PixelRect) -> Result<()> {
+		let mut shared = self.shared.borrow_mut();
+		let pane = shared.imgui_node_editor.clone();
+		pane.borrow_mut().draw(ui, rect, &mut shared)
+	}
+}
+
+impl WorkspaceItem for ShelfItem {
+	fn id(&self) -> &str {
+		PANEL_SHELF
+	}
+
+	fn title(&self) -> &str {
+		"Shelf"
+	}
+
+	fn closable(&self) -> bool {
+		true
+	}
+
+	fn min_content_height(&self) -> f32 {
+		self
+			.shared
+			.borrow()
+			.imgui_shelf
+			.borrow()
+			.min_content_height()
+	}
+
+	fn render(&mut self, ui: &mut Ui<'_>, rect: PixelRect) -> Result<()> {
+		let (shelf, status) = {
+			let shared = self.shared.borrow();
+			(shared.imgui_shelf.clone(), shared.shelf_status())
+		};
+		let triggered = shelf.borrow_mut().draw(ui, rect, status)?;
+		if let Some(cmd) = triggered {
+			self.shared.borrow_mut().execute_shelf_command(cmd);
+		}
+		Ok(())
+	}
+}
+
 impl WorkspaceItem for TimelineItem {
 	fn id(&self) -> &str {
 		PANEL_TIMELINE
@@ -3631,8 +4236,7 @@ fn expand(bounds: &mut Option<Aabb>, other: Aabb) {
 
 fn skeleton_display_options(view: &ModelView) -> SkeletonDisplayOptions<'_> {
 	let mut opts = SkeletonDisplayOptions::new();
-	opts.highlighted_only = !view.show_joints;
-	opts.uniform_radius = (view.joint_radius > 0.0).then_some(view.joint_radius);
+	opts.xray = view.xray_joints;
 	opts
 }
 
@@ -3701,7 +4305,7 @@ fn pick_viewport_node(
 /// Set each node's local transform pivot to its rest-pose object center while
 /// preserving its initial world pose, so Rotate and Scale pivot around the
 /// object's visual center without mutating `Translation`.
-fn initialize_object_center_pivots(asset: &mut GlbScene, rows: &[NodeRow]) {
+fn initialize_object_center_pivots(asset: &mut SceneModel, rows: &[NodeRow]) {
 	let worlds: Vec<Mat4> = {
 		let nodes = &asset.scene().nodes;
 		let mut worlds = Vec::with_capacity(nodes.len());
@@ -3779,8 +4383,7 @@ pub(super) fn pick_nodes_and_joints_in_rect(
 	} else {
 		pick_nodes_in_rect(scene, rows, &view.orbit.camera, rect, marquee)
 	};
-	if !view.show_joints
-		|| !view.asset.animation().has_skeletons()
+	if !view.asset.animation().has_skeletons()
 		|| rect.w == 0
 		|| rect.h == 0
 		|| marquee.width() <= 0.0
@@ -3813,6 +4416,94 @@ pub(super) fn pick_nodes_and_joints_in_rect(
 				&& !hits.contains(&node_idx)
 			{
 				hits.push(node_idx);
+			}
+		}
+		// Bone diamonds count toward the driving parent joint's footprint: the
+		// projected pyramid silhouette (base square + tip) must overlap the marquee.
+		for edge in skel_entry.skeleton.bone_edges() {
+			let (p_idx, c_idx) = (edge.parent as usize, edge.child as usize);
+			let (Some(&p_world), Some(&c_world)) = (worlds.get(p_idx), worlds.get(c_idx)) else {
+				continue;
+			};
+			let Some(parent_node) = skel_entry.joint_nodes.get(p_idx).copied().flatten() else {
+				continue;
+			};
+			if !inherited_visible.get(parent_node).copied().unwrap_or(false)
+				|| hits.contains(&parent_node)
+			{
+				continue;
+			}
+			let p_pos = p_world.translation_part();
+			let c_pos = c_world.translation_part();
+			let diff = c_pos - p_pos;
+			let len = diff.length();
+			let r_p = skel_entry
+				.joint_display_radii
+				.get(p_idx)
+				.copied()
+				.unwrap_or(0.015);
+			let r_c = skel_entry
+				.joint_display_radii
+				.get(c_idx)
+				.copied()
+				.unwrap_or(0.015);
+			if !len.is_finite() || len <= r_p + r_c + 1.0e-5 {
+				continue;
+			}
+			let dir = diff * (1.0 / len);
+			// Any perpendicular basis works — the pyramid base is a square of
+			// half-width `r_p`, so its pick footprint is rotation-invariant.
+			let ref_axis = if dir.y.abs() < 0.9 {
+				Vec3 {
+					x: 0.0,
+					y: 1.0,
+					z: 0.0,
+				}
+			} else {
+				Vec3 {
+					x: 1.0,
+					y: 0.0,
+					z: 0.0,
+				}
+			};
+			let Some(u) = dir.cross(ref_axis).try_normalized() else {
+				continue;
+			};
+			let Some(v) = dir.cross(u).try_normalized() else {
+				continue;
+			};
+			let base = p_pos + dir * r_p;
+			let tip = c_pos - dir * r_c;
+			let pts_w = [
+				tip,
+				base + u * r_p,
+				base + v * r_p,
+				base - u * r_p,
+				base - v * r_p,
+			];
+			let mut pts = [None; 5];
+			for (slot, w) in pts.iter_mut().zip(pts_w) {
+				*slot = project_to_viewport(w, &vp, rect);
+			}
+			if pts.iter().flatten().any(|&s| marquee.contains(s)) {
+				hits.push(parent_node);
+				continue;
+			}
+			// Side facets + base cap cover the whole projected silhouette.
+			let tris = [
+				(1, 2, 0),
+				(2, 3, 0),
+				(3, 4, 0),
+				(4, 1, 0),
+				(1, 3, 2),
+				(1, 4, 3),
+			];
+			let hit = tris.iter().any(|&(a, b, c)| {
+				matches!((pts[a], pts[b], pts[c]), (Some(p0), Some(p1), Some(p2))
+					if triangle_intersects_rect(p0, p1, p2, marquee))
+			});
+			if hit {
+				hits.push(parent_node);
 			}
 		}
 	}

@@ -22,11 +22,12 @@ use super::{
 	DeferredRetirement, Device, DevicePhysical, Event, ExecutionPlan, GraphicsPipeline, Instance,
 	MeshBuffer, NativeRgbaImage, OptionalSemanticDispatch, PushConstant, RecordedCommandBuffer,
 	RenderAttachment, RenderTarget, RetirementService, RetirementTicket, SceneCullDescriptors,
-	SceneDrawCmd, SceneExposureDescriptors, SceneGridDraw, SceneHizDescriptors, ScenePostDraw,
-	SceneSkinningDescriptors, SceneSkinningDispatch, SceneTransformDescriptors,
-	SceneTransformDispatch, SecretBuffer, SecretErasure, SemanticDispatch, Storage,
-	SurfaceDescriptorArena, SurfaceDescriptorLayouts, TimelineWait, Timer, TransientAttachmentPool,
-	TransientImageSpec, UnlitDescriptorArena, UnlitDescriptorLayouts,
+	SceneDrawCmd, SceneExposureDescriptors, SceneGridDraw, SceneHizDescriptors,
+	SceneLightGridDescriptors, ScenePostDraw, SceneSkinningDescriptors, SceneSkinningDispatch,
+	SceneTaaDescriptors, SceneTemporalDescriptors, SceneTransformDescriptors, SceneTransformDispatch,
+	SecretBuffer, SecretErasure, SemanticDispatch, Storage, SurfaceDescriptorArena,
+	SurfaceDescriptorLayouts, TaaHistoryTargets, TemporalHistoryTargets, TimelineWait, Timer,
+	TransientAttachmentPool, TransientImageSpec, UnlitDescriptorArena, UnlitDescriptorLayouts,
 	device::logical::command::RecordedBatch,
 	log::{LogSelection, Logger},
 	session::ExecutionSession,
@@ -1577,6 +1578,18 @@ impl Runtime {
 		});
 	}
 
+	/// True while any graphics shader specialization is compiling or waiting
+	/// to publish on the next frame.
+	pub(crate) fn has_pending_graphics_jit(&self) -> bool {
+		self.handle.has_pending_graphics_jit()
+	}
+
+	/// True when a background graphics shader compile has finished and is
+	/// ready to publish on the next frame submit.
+	pub(crate) fn has_ready_graphics_jit(&self) -> bool {
+		self.handle.has_ready_graphics_jit()
+	}
+
 	/// Return this thread's default compute runtime.
 	///
 	/// Initialization is lazy on first use and the returned handle clones the
@@ -2532,6 +2545,85 @@ impl RuntimeHandle {
 		state
 			.device
 			.jit_admit_scene_post_pipeline(post_flags, sampler_layout, scene_layout)
+	}
+
+	pub(crate) fn jit_admit_scene_post_compute_pipeline(
+		&self,
+		post_flags: u32,
+		sampler_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Option<Arc<ComputePipeline>> {
+		let state = self.state.borrow();
+		state
+			.device
+			.jit_admit_scene_post_compute_pipeline(post_flags, sampler_layout, scene_layout)
+	}
+
+	/// Request a background JIT-specialized `surface` fragment pipeline for an
+	/// editor node-graph material (see `Device::jit_admit_surface_graph`).
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn jit_admit_surface_graph(
+		&self,
+		feat_flags: u32,
+		statements: &str,
+		cull_back: bool,
+		mrt: bool,
+		blend: bool,
+		samples: vk::SampleCountFlags,
+		scene_layout: vk::DescriptorSetLayout,
+		surface_layout: vk::PipelineLayout,
+	) -> Option<Arc<GraphicsPipeline>> {
+		let state = self.state.borrow();
+		state.device.jit_admit_surface_graph(
+			feat_flags,
+			statements,
+			cull_back,
+			mrt,
+			blend,
+			samples,
+			scene_layout,
+			surface_layout,
+		)
+	}
+
+	/// Request a background JIT-specialized `surface` fragment pipeline for a
+	/// standard (non-graph) material keyed by `OA_SPECIALIZED_SURFACE_FLAGS`
+	/// (see `Device::jit_admit_surface_features`).
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn jit_admit_surface_features(
+		&self,
+		feat_flags: u32,
+		cull_back: bool,
+		mrt: bool,
+		blend: bool,
+		samples: vk::SampleCountFlags,
+		scene_layout: vk::DescriptorSetLayout,
+		surface_layout: vk::PipelineLayout,
+	) -> Option<Arc<GraphicsPipeline>> {
+		let state = self.state.borrow();
+		state.device.jit_admit_surface_features(
+			feat_flags,
+			cull_back,
+			mrt,
+			blend,
+			samples,
+			scene_layout,
+			surface_layout,
+		)
+	}
+
+	/// True while any graphics shader specialization is compiling or waiting
+	/// to publish on the next frame.
+	pub(crate) fn has_pending_graphics_jit(&self) -> bool {
+		let state = self.state.borrow();
+		state.device.has_pending_graphics_jit()
+	}
+
+	/// True when a background graphics shader compile has finished and is
+	/// ready to publish on the next frame submit.
+	pub(crate) fn has_ready_graphics_jit(&self) -> bool {
+		let state = self.state.borrow();
+		state.device.has_ready_graphics_jit()
 	}
 
 	/// Number of specialized graphics pipelines published on this runtime's device.
@@ -3955,7 +4047,7 @@ impl RuntimeHandle {
 		skinning: Option<&SceneSkinningDispatch>,
 	) -> Result<Event> {
 		let mut state = self.state.borrow_mut();
-		let command = state.device.record_scene_frame(
+		let mut batch = state.device.record_scene_frame(
 			target,
 			vertex_buf,
 			instance_buf,
@@ -3974,7 +4066,28 @@ impl RuntimeHandle {
 			transform,
 			skinning,
 		)?;
-		submit_recorded(&mut state, command)
+		if batch.len() == 1 {
+			let command = batch.next().expect("nonempty scene batch");
+			return submit_recorded(&mut state, command);
+		}
+		// Multi-queue async-compute fork/join: submit pre-raster compute runs
+		// on the async-compute queue and hand off via exact timeline wait.
+		let mut last_event: Option<Event> = None;
+		while let Some(command) = batch.next() {
+			let waits = last_event.as_ref().map(|ev| {
+				[TimelineWait {
+					epoch: ev.epoch(),
+					stage_mask: vk::PipelineStageFlagBits2::VERTEX_INPUT_BIT
+						| vk::PipelineStageFlagBits2::COMPUTE_SHADER_BIT,
+				}]
+			});
+			let wait_slice: &[TimelineWait] = match waits.as_ref() {
+				Some(w) => w,
+				None => &[],
+			};
+			last_event = Some(submit_recorded_with_waits(&mut state, command, wait_slice)?);
+		}
+		last_event.ok_or_else(|| Error::internal("empty scene command batch"))
 	}
 
 	/// Create the flat-color material Vulkan pipeline, borrowing the device.
@@ -4003,6 +4116,36 @@ impl RuntimeHandle {
 			.borrow()
 			.device
 			.create_scene_post_pipeline(sampler_layout, scene_layout)
+	}
+
+	/// Create the single-dispatch compute HDR → display resolve pipeline.
+	pub(crate) fn create_scene_post_compute_resolve_pipeline(
+		&self,
+		sampler_layout: vk::DescriptorSetLayout,
+		scene_layout: vk::DescriptorSetLayout,
+	) -> Result<ComputePipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_post_compute_resolve_pipeline(sampler_layout, scene_layout)
+	}
+
+	/// Create the depth-EQUAL rigid & GPU-skinned motion vector pipeline (Wave 4D).
+	pub(crate) fn create_scene_velocity_pipeline(&self) -> Result<GraphicsPipeline> {
+		self.state.borrow().device.create_scene_velocity_pipeline()
+	}
+
+	/// Create the Reverse-Z depth-only cutout pipeline for translucent DoF depth.
+	pub(crate) fn create_scene_dof_depth_pipeline(
+		&self,
+		layout: vk::PipelineLayout,
+	) -> Result<GraphicsPipeline> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_dof_depth_pipeline(layout)
 	}
 
 	/// Create the owned descriptor set layouts for the unlit pipeline.
@@ -4068,6 +4211,49 @@ impl RuntimeHandle {
 		set_count: u32,
 	) -> Result<(SceneHizDescriptors, ComputePipeline)> {
 		self.state.borrow().device.create_scene_hiz(set_count)
+	}
+
+	pub(crate) fn create_scene_light_grid(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneLightGridDescriptors, ComputePipeline)> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_light_grid(set_count)
+	}
+
+	pub(crate) fn create_scene_temporal(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneTemporalDescriptors, ComputePipeline)> {
+		self.state.borrow().device.create_scene_temporal(set_count)
+	}
+
+	pub(crate) fn create_temporal_history_targets(
+		&self,
+		half_width: u32,
+		half_height: u32,
+	) -> Result<TemporalHistoryTargets> {
+		let device = self.device();
+		TemporalHistoryTargets::new(&device, half_width, half_height)
+	}
+
+	pub(crate) fn create_scene_taa(
+		&self,
+		set_count: u32,
+	) -> Result<(SceneTaaDescriptors, ComputePipeline)> {
+		self.state.borrow().device.create_scene_taa(set_count)
+	}
+
+	pub(crate) fn create_taa_history_targets(
+		&self,
+		width: u32,
+		height: u32,
+	) -> Result<TaaHistoryTargets> {
+		let device = self.device();
+		TaaHistoryTargets::new(&device, width, height)
 	}
 
 	/// Create the GPU frustum + two-phase Hi-Z culling descriptor arena & pipeline.
@@ -4222,6 +4408,20 @@ impl RuntimeHandle {
 			.borrow()
 			.device
 			.create_scene_shadow_opaque_pipeline(layout)
+	}
+
+	/// Create `[double_sided, cull_back]` vertex-only Z-prepass pipelines for
+	/// dense opaque scenes at the given MSAA sample count.
+	pub(crate) fn create_scene_z_prepass_pipelines(
+		&self,
+		layout: vk::PipelineLayout,
+		samples: vk::SampleCountFlags,
+	) -> Result<[GraphicsPipeline; 2]> {
+		self
+			.state
+			.borrow()
+			.device
+			.create_scene_z_prepass_pipelines(layout, samples)
 	}
 
 	pub(crate) fn create_selection_mask_pipeline(

@@ -86,7 +86,7 @@ bool hiz_occluded(float3 center, float radius) {
 	}
 	float2 uv_min = float2(1.0, 1.0);
 	float2 uv_max = float2(0.0, 0.0);
-	float min_z = 1.0;
+	float max_z = 0.0;
 	[unroll] for (int c = 0; c < 8; ++c) {
 		float3 offset = float3(
 			(c & 1) != 0 ? radius : -radius,
@@ -102,9 +102,9 @@ bool hiz_occluded(float3 center, float radius) {
 		float2 uv = ndc.xy * 0.5 + 0.5;
 		uv_min = min(uv_min, uv);
 		uv_max = max(uv_max, uv);
-		min_z = min(min_z, ndc.z);
+		max_z = max(max_z, ndc.z);
 	}
-	if (min_z <= 0.0 || uv_min.x < 0.0 || uv_max.x > 1.0 || uv_min.y < 0.0 || uv_max.y > 1.0) {
+	if (max_z >= 1.0 || uv_min.x < 0.0 || uv_max.x > 1.0 || uv_min.y < 0.0 || uv_max.y > 1.0) {
 		return false;
 	}
 	if (uv_max.x <= uv_min.x || uv_max.y <= uv_min.y) {
@@ -117,81 +117,114 @@ bool hiz_occluded(float3 center, float radius) {
 	int mip_h = max(int(params.hiz_height) >> mip, 1);
 	int2 c_min = clamp(int2(floor(uv_min * float2(mip_w, mip_h))), int2(0, 0), int2(mip_w - 1, mip_h - 1));
 	int2 c_max = clamp(int2(floor(uv_max * float2(mip_w, mip_h))), int2(0, 0), int2(mip_w - 1, mip_h - 1));
-	float d00 = hiz_pyramid.Load(int3(c_min.x, c_min.y, mip)).y;
-	float d10 = hiz_pyramid.Load(int3(c_max.x, c_min.y, mip)).y;
-	float d01 = hiz_pyramid.Load(int3(c_min.x, c_max.y, mip)).y;
-	float d11 = hiz_pyramid.Load(int3(c_max.x, c_max.y, mip)).y;
-	float hiz_max = max(max(d00, d10), max(d01, d11));
-	return min_z > hiz_max + 1e-4;
-}
-
-void emit_draw(CullDrawInput d) {
-	uint slot;
-	InterlockedAdd(draw_counts[d.bucket_index], 1u, slot);
-	DrawIndexedIndirectCmd cmd;
-	cmd.index_count = d.index_count;
-	cmd.instance_count = 1u;
-	cmd.first_index = d.index_start;
-	cmd.vertex_offset = 0;
-	cmd.first_instance = d.node_index;
-	indirect_cmds[d.bucket_base + slot] = cmd;
+	float d00 = hiz_pyramid.Load(int3(c_min.x, c_min.y, mip)).x;
+	float d10 = hiz_pyramid.Load(int3(c_max.x, c_min.y, mip)).x;
+	float d01 = hiz_pyramid.Load(int3(c_min.x, c_max.y, mip)).x;
+	float d11 = hiz_pyramid.Load(int3(c_max.x, c_max.y, mip)).x;
+	float hiz_min = min(min(d00, d10), min(d01, d11));
+	return max_z < hiz_min - 1e-4;
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(uint3 tid : SV_DispatchThreadID) {
-	uint draw_idx;
+	// Keep all lanes in uniform control flow through subgroup compaction so
+	// WaveActive*/WavePrefix* execute cleanly across any Vulkan subgroup size.
+	bool valid = false;
+	uint draw_idx = 0u;
 	if (params.phase == 0u) {
-		draw_idx = tid.x;
-		if (draw_idx >= params.draw_count) {
-			return;
+		if (tid.x < params.draw_count) {
+			valid = true;
+			draw_idx = tid.x;
 		}
 	} else {
 		uint occ_count = min(occluded[0], params.draw_count);
-		if (tid.x >= occ_count) {
-			return;
+		if (tid.x < occ_count) {
+			valid = true;
+			draw_idx = occluded[1u + tid.x];
 		}
-		draw_idx = occluded[1u + tid.x];
 	}
 
-	CullDrawInput d = inputs[draw_idx];
-	bool is_skinned = (d.flags & 1u) != 0u;
-	if (is_skinned) {
-		if (params.phase == 0u) {
-			emit_draw(d);
+	CullDrawInput d = (CullDrawInput)0;
+	bool should_emit = false;
+	bool should_occ = false;
+	if (valid) {
+		d = inputs[draw_idx];
+		bool is_skinned = (d.flags & 1u) != 0u;
+		if (is_skinned) {
+			should_emit = (params.phase == 0u);
+		} else {
+			SceneInstanceRecord inst = instances[d.node_index];
+			float4 lc = float4(d.local_center, 1.0);
+			float3 world_center = float3(
+				dot(lc, inst.world_x),
+				dot(lc, inst.world_y),
+				dot(lc, inst.world_z)
+			);
+			float3 r0 = float3(inst.world_x.x, inst.world_y.x, inst.world_z.x);
+			float3 r1 = float3(inst.world_x.y, inst.world_y.y, inst.world_z.y);
+			float3 r2 = float3(inst.world_x.z, inst.world_y.z, inst.world_z.z);
+			float max_scale = sqrt(max(dot(r0, r0), max(dot(r1, r1), dot(r2, r2))));
+			float world_radius = d.local_radius * max_scale * 1.01;
+
+			if (params.phase == 0u) {
+				if (sphere_in_frustum(world_center, world_radius)) {
+					if (hiz_occluded(world_center, world_radius)) {
+						should_occ = true;
+					} else {
+						should_emit = true;
+					}
+				}
+			} else {
+				if (!hiz_occluded(world_center, world_radius)) {
+					should_emit = true;
+				}
+			}
 		}
-		return;
 	}
 
-	SceneInstanceRecord inst = instances[d.node_index];
-	float4 lc = float4(d.local_center, 1.0);
-	float3 world_center = float3(
-		dot(lc, inst.world_x),
-		dot(lc, inst.world_y),
-		dot(lc, inst.world_z)
-	);
-	float3 r0 = float3(inst.world_x.x, inst.world_y.x, inst.world_z.x);
-	float3 r1 = float3(inst.world_x.y, inst.world_y.y, inst.world_z.y);
-	float3 r2 = float3(inst.world_x.z, inst.world_y.z, inst.world_z.z);
-	float max_scale = sqrt(max(dot(r0, r0), max(dot(r1, r1), dot(r2, r2))));
-	float world_radius = d.local_radius * max_scale * 1.01;
-
-	if (params.phase == 0u) {
-		if (!sphere_in_frustum(world_center, world_radius)) {
-			return;
+	// Wave-coalesced compaction for phase-0 occluded list (1 atomic per subgroup).
+	uint occ_wave_count = WaveActiveCountBits(should_occ);
+	if (occ_wave_count > 0u) {
+		uint occ_prefix = WavePrefixCountBits(should_occ);
+		uint occ_base = 0u;
+		if (WaveIsFirstLane()) {
+			InterlockedAdd(occluded[0], occ_wave_count, occ_base);
 		}
-		if (hiz_occluded(world_center, world_radius)) {
-			uint occ_slot;
-			InterlockedAdd(occluded[0], 1u, occ_slot);
+		occ_base = WaveReadLaneFirst(occ_base);
+		if (should_occ) {
+			uint occ_slot = occ_base + occ_prefix;
 			if (occ_slot < params.draw_count) {
 				occluded[1u + occ_slot] = draw_idx;
 			}
-			return;
 		}
-		emit_draw(d);
-	} else {
-		if (!hiz_occluded(world_center, world_radius)) {
-			emit_draw(d);
+	}
+
+	// Wave-coalesced per-bucket indirect draw compaction (1 atomic per distinct
+	// active bucket per subgroup instead of 1 atomic per surviving thread).
+	bool pending_emit = should_emit;
+	while (true) {
+		uint target_bucket = WaveActiveMin(pending_emit ? d.bucket_index : 0xffffffffu);
+		if (target_bucket == 0xffffffffu) {
+			break;
+		}
+		bool match = pending_emit && (d.bucket_index == target_bucket);
+		uint count = WaveActiveCountBits(match);
+		uint prefix = WavePrefixCountBits(match);
+		uint base_slot = 0u;
+		if (WaveIsFirstLane()) {
+			InterlockedAdd(draw_counts[target_bucket], count, base_slot);
+		}
+		base_slot = WaveReadLaneFirst(base_slot);
+		if (match) {
+			DrawIndexedIndirectCmd cmd;
+			cmd.index_count = d.index_count;
+			cmd.instance_count = 1u;
+			cmd.first_index = d.index_start;
+			cmd.vertex_offset = 0;
+			cmd.first_instance = d.node_index;
+			indirect_cmds[d.bucket_base + base_slot + prefix] = cmd;
+			pending_emit = false;
 		}
 	}
 }

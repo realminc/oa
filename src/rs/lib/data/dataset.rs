@@ -6,7 +6,6 @@ pub use super::types::{DataLoaderConfig, SplitResult};
 pub use crate::data::types::Batch;
 use crate::{DType, Error, Matrix, Result, Runtime, matrix};
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 
 /// Multi-tensor sample: input `x` and optional label `y`.
 ///
@@ -1278,7 +1277,7 @@ pub struct PrefetchDataLoader {
 	config: DataLoaderConfig,
 	prefetch_batches: usize,
 	receiver: Option<mpsc::Receiver<Result<ShardedHostBatch>>>,
-	worker: Option<JoinHandle<()>>,
+	_worker: Option<crate::runtime::scheduler::TaskHandle<()>>,
 	epoch: u64,
 	current_batch: i64,
 	shard: Option<DistributedShard>,
@@ -1340,7 +1339,7 @@ impl PrefetchDataLoader {
 			config,
 			prefetch_batches,
 			receiver: None,
-			worker: None,
+			_worker: None,
 			epoch: 0,
 			current_batch: 0,
 			shard,
@@ -1487,34 +1486,59 @@ impl PrefetchDataLoader {
 		let start_step = cursor as usize;
 		let total_steps = num_batches as usize;
 		self.receiver = Some(receiver);
-		self.worker = Some(std::thread::spawn(move || {
-			for step in start_step..total_steps {
-				let slice = if let Some(shard) = shard {
-					let Some(slice) = shard_step_indices(&indices, batch_size, drop_last, shard, step) else {
-						break;
+		let scheduler = crate::runtime::scheduler::TaskScheduler::shared();
+		self._worker = Some(scheduler.spawn(
+			crate::runtime::scheduler::TaskClass::Background,
+			move || {
+				let sched = crate::runtime::scheduler::TaskScheduler::shared();
+				for step in start_step..total_steps {
+					let slice = if let Some(shard) = shard {
+						let Some(slice) = shard_step_indices(&indices, batch_size, drop_last, shard, step)
+						else {
+							break;
+						};
+						slice
+					} else {
+						let start = step * batch_size;
+						let end = (start + batch_size).min(indices.len());
+						&indices[start..end]
 					};
-					slice
-				} else {
-					let start = step * batch_size;
-					let end = (start + batch_size).min(indices.len());
-					&indices[start..end]
-				};
-				let produced = if slice.is_empty() {
-					Ok(ShardedHostBatch::EmptyTail)
-				} else {
-					slice
-						.iter()
-						.map(|&index| dataset.get_host_sample(index))
-						.collect::<Result<Vec<_>>>()
-						.and_then(|samples| collate_host(&samples))
-						.map(ShardedHostBatch::Samples)
-				};
-				let keep_going = produced.is_ok();
-				if sender.send(produced).is_err() || !keep_going {
-					return;
+					let produced = if slice.is_empty() {
+						Ok(ShardedHostBatch::EmptyTail)
+					} else if slice.len() >= 8 {
+						let mut slots: Vec<Option<Result<HostSample>>> =
+							(0..slice.len()).map(|_| None).collect();
+						sched.parallel_for_slice_mut(
+							crate::runtime::scheduler::TaskClass::Background,
+							&mut slots,
+							4,
+							|i, slot| {
+								*slot = Some(dataset.get_host_sample(slice[i]));
+							},
+						);
+						slots
+							.into_iter()
+							.map(|slot| {
+								slot.unwrap_or_else(|| Err(Error::internal("dataset sample slot missing")))
+							})
+							.collect::<Result<Vec<_>>>()
+							.and_then(|samples| collate_host(&samples))
+							.map(ShardedHostBatch::Samples)
+					} else {
+						slice
+							.iter()
+							.map(|&index| dataset.get_host_sample(index))
+							.collect::<Result<Vec<_>>>()
+							.and_then(|samples| collate_host(&samples))
+							.map(ShardedHostBatch::Samples)
+					};
+					let keep_going = produced.is_ok();
+					if sender.send(produced).is_err() || !keep_going {
+						return;
+					}
 				}
-			}
-		}));
+			},
+		));
 		self.epoch = epoch;
 		self.current_batch = cursor;
 		Ok(())

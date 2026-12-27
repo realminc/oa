@@ -129,6 +129,7 @@ pub struct Style {
 	pub(crate) child_border_size: f32,
 	pub(crate) popup_rounding: f32,
 	pub(crate) popup_border_size: f32,
+	pub(crate) popup_padding: [f32; 2],
 	pub(crate) frame_padding: [f32; 2],
 	pub frame_rounding: f32,
 	pub(crate) frame_border_size: f32,
@@ -168,6 +169,7 @@ impl Style {
 			child_border_size: 1.0,
 			popup_rounding: 0.0,
 			popup_border_size: 1.0,
+			popup_padding: [4.0, 4.0],
 			frame_padding: [6.0, 4.0],
 			frame_rounding: 0.0,
 			frame_border_size: 0.0,
@@ -241,6 +243,7 @@ impl Style {
 		out.window_rounding = s(self.window_rounding);
 		out.child_rounding = s(self.child_rounding);
 		out.popup_rounding = s(self.popup_rounding);
+		out.popup_padding = s2(self.popup_padding);
 		out.frame_padding = s2(self.frame_padding);
 		out.frame_rounding = s(self.frame_rounding);
 		out.item_spacing = s2(self.item_spacing);

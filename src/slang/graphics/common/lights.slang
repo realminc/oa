@@ -14,6 +14,25 @@
 static const int MAX_DIRECTIONAL_LIGHTS = 8;
 static const int MAX_POINT_LIGHTS       = 16;
 static const int MAX_SPOT_LIGHTS        = 8;
+static const uint MAX_CLUSTERED_LIGHTS  = 512u;
+static const uint FROXEL_X              = 16u;
+static const uint FROXEL_Y              = 9u;
+static const uint FROXEL_Z              = 24u;
+static const uint CLUSTER_INDEX_CAPACITY = 65536u;
+
+// Unified 64-byte local light record for Clustered 3D Froxel culling (Wave 3B).
+// When `cone_inner_cos > 1.5` the record is an omnidirectional point light;
+// otherwise it is a spot cone along `direction` with `cone_inner_cos`/`cone_outer_cos`.
+struct ClusteredLight {
+	float3 position;         // world-space position
+	float  intensity;        // linear candela-equivalent
+	float3 color;            // linear RGB
+	float  radius;           // smooth falloff window; <= 0 = infinite range
+	float3 direction;        // spot world-space unit axis
+	float  cone_inner_cos;   // spot cos(inner), or 2.0 sentinel for point light
+	float3 cull_view_center; // view-space tight bounding-sphere center
+	float  cone_outer_cos;   // spot cos(outer)
+};
 
 // ── Light structures (std140 layout) ─────────────────────────────────────────
 
@@ -90,6 +109,9 @@ struct SceneLights {
 	float4           grid_params; // spacing, major_every, fade_inner, fade_outer
 	float4           grid_origin; // center_x, center_z, plane_y, enabled (>0.5)
 	uint4            grid_colors; // minor_rgba, major_rgba, axis_x_rgba, axis_z_rgba
+	float4           camera_forward; // world-space view direction (away from the viewer)
+	float4           light_grid_params; // x = z_near, y = slice_scale (0 = inactive), z = inv_w, w = inv_h
+	float4           light_grid_view_z; // dot(float4(world_pos, 1), light_grid_view_z) = positive view depth
 };
 
 // Studio environment lobes — broad von-Mises energy centered on the punctual
@@ -344,7 +366,8 @@ SurfaceDirectResult evaluate_surface_lights(
 	float       coat_alpha,
 	bool        fuzz_active,
 	float3      fuzz_normal,
-	float4      fuzz
+	float4      fuzz,
+	bool        allow_local_lights = true
 ) {
 	SurfaceDirectResult accum;
 	accum.diffuse = float3(0.0);
@@ -364,38 +387,164 @@ SurfaceDirectResult evaluate_surface_lights(
 		);
 	}
 
-	int num_pt = clamp(lights.point_count, 0, MAX_POINT_LIGHTS);
-	for (int j = 0; j < num_pt; ++j) {
-		float3 delta = lights.point[j].position - surface_pos;
-		float dist_sq = dot(delta, delta);
-		float3 l = delta * rsqrt(max(dist_sq, 1e-8));
-		float atten = point_attenuation(dist_sq, lights.point[j].radius);
-		float3 light_rad = lights.point[j].color * (lights.point[j].intensity * atten);
-		accumulate_surface_light(
-			l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
-			tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
-			fuzz_active, fuzz_normal, fuzz, accum
-		);
-	}
+	if (allow_local_lights) {
+		int num_pt = clamp(lights.point_count, 0, MAX_POINT_LIGHTS);
+		for (int j = 0; j < num_pt; ++j) {
+			float3 delta = lights.point[j].position - surface_pos;
+			float dist_sq = dot(delta, delta);
+			float3 l = delta * rsqrt(max(dist_sq, 1e-8));
+			float atten = point_attenuation(dist_sq, lights.point[j].radius);
+			float3 light_rad = lights.point[j].color * (lights.point[j].intensity * atten);
+			accumulate_surface_light(
+				l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
+				tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
+				fuzz_active, fuzz_normal, fuzz, accum
+			);
+		}
 
-	int num_spot = clamp(lights.spot_count, 0, MAX_SPOT_LIGHTS);
-	for (int s = 0; s < num_spot; ++s) {
-		float3 delta = lights.spot[s].position - surface_pos;
-		float dist_sq = dot(delta, delta);
-		float3 l = delta * rsqrt(max(dist_sq, 1e-8));
-		float cos_off_axis = dot(normalize(lights.spot[s].direction), -l);
-		float cone = smoothstep(lights.spot[s].cone_outer_cos, lights.spot[s].cone_inner_cos, cos_off_axis);
-		if (cone <= 0.0) { continue; }
-		float atten = point_attenuation(dist_sq, lights.spot[s].radius);
-		float3 light_rad = lights.spot[s].color * (lights.spot[s].intensity * atten * cone);
-		accumulate_surface_light(
-			l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
-			tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
-			fuzz_active, fuzz_normal, fuzz, accum
-		);
+		int num_spot = clamp(lights.spot_count, 0, MAX_SPOT_LIGHTS);
+		for (int s = 0; s < num_spot; ++s) {
+			float3 delta = lights.spot[s].position - surface_pos;
+			float dist_sq = dot(delta, delta);
+			float3 l = delta * rsqrt(max(dist_sq, 1e-8));
+			float cos_off_axis = dot(normalize(lights.spot[s].direction), -l);
+			float cone = smoothstep(lights.spot[s].cone_outer_cos, lights.spot[s].cone_inner_cos, cos_off_axis);
+			if (cone <= 0.0) { continue; }
+			float atten = point_attenuation(dist_sq, lights.spot[s].radius);
+			float3 light_rad = lights.spot[s].color * (lights.spot[s].intensity * atten * cone);
+			accumulate_surface_light(
+				l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
+				tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
+				fuzz_active, fuzz_normal, fuzz, accum
+			);
+		}
 	}
 
 	// Preserve exact per-lobe fp16 ceilings before applying display exposure.
+	float3 cap = float3(60000.0, 60000.0, 60000.0);
+	float3 base_total = min(accum.diffuse + accum.specular, cap) * lights.exposure;
+	accum.specular = min(accum.specular, cap) * lights.exposure;
+	accum.diffuse = max(base_total - accum.specular, float3(0.0));
+	accum.coat = min(accum.coat, cap) * lights.exposure;
+	accum.fuzz = min(accum.fuzz, cap) * lights.exposure;
+	return accum;
+}
+
+// Clustered 3D Froxel local-light evaluator (Wave 3B): replaces the O(N) UBO
+// point/spot loops with an O(lights in froxel) lookup supporting up to 512
+// local lights when `lights.light_grid_params.y > 0.0 && cluster_grid[0].y != 0`.
+SurfaceDirectResult evaluate_surface_lights_clustered(
+	SceneLights                      lights,
+	float3                           surface_pos,
+	float2                           sv_pos_xy,
+	float3                           normal,
+	float3                           view_dir,
+	float3                           base_color,
+	float3                           f0,
+	float                            alpha,
+	float                            metalness,
+	float                            key_visibility,
+	float                            diffuse_roughness,
+	float4                           tangent,
+	float4                           scattering,
+	float3                           wrap,
+	bool                             coat_active,
+	float3                           coat_normal,
+	float                            coat_alpha,
+	bool                             fuzz_active,
+	float3                           fuzz_normal,
+	float4                           fuzz,
+	bool                             allow_local_lights,
+	StructuredBuffer<ClusteredLight> clustered_lights,
+	StructuredBuffer<uint2>          cluster_grid,
+	StructuredBuffer<uint>           cluster_indices
+) {
+	SurfaceDirectResult accum;
+	accum.diffuse = float3(0.0);
+	accum.specular = float3(0.0);
+	accum.coat = float3(0.0);
+	accum.fuzz = float3(0.0);
+
+	int num_dir = clamp(lights.directional_count, 0, MAX_DIRECTIONAL_LIGHTS);
+	for (int i = 0; i < num_dir; ++i) {
+		float vis = i == 0 ? key_visibility : 1.0;
+		float3 l = normalize(lights.directional[i].direction);
+		float3 light_rad = lights.directional[i].color * (lights.directional[i].intensity * vis);
+		accumulate_surface_light(
+			l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
+			tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
+			fuzz_active, fuzz_normal, fuzz, accum
+		);
+	}
+
+	if (allow_local_lights) {
+		if (lights.light_grid_params.y > 0.0 && cluster_grid[0].y != 0u) {
+			uint cx = min(uint(max(sv_pos_xy.x * lights.light_grid_params.z * float(FROXEL_X), 0.0)), FROXEL_X - 1u);
+			uint cy = min(uint(max(sv_pos_xy.y * lights.light_grid_params.w * float(FROXEL_Y), 0.0)), FROXEL_Y - 1u);
+			float view_d = dot(float4(surface_pos, 1.0), lights.light_grid_view_z);
+			float z_near = max(lights.light_grid_params.x, 1e-4);
+			float slice_f;
+			if (lights.orthographic_view.w > 0.5) {
+				slice_f = (view_d - z_near) * lights.light_grid_params.y;
+			} else {
+				slice_f = log2(max(view_d, z_near) / z_near) * lights.light_grid_params.y;
+			}
+			uint cz = min(uint(max(slice_f, 0.0)), FROXEL_Z - 1u);
+			uint cluster_idx = (cz * FROXEL_Y + cy) * FROXEL_X + cx;
+			uint2 cell = cluster_grid[1u + cluster_idx];
+			for (uint k = 0u; k < cell.y; ++k) {
+				ClusteredLight cl = clustered_lights[cluster_indices[cell.x + k]];
+				float3 delta = cl.position - surface_pos;
+				float dist_sq = dot(delta, delta);
+				float3 l = delta * rsqrt(max(dist_sq, 1e-8));
+				float cone = 1.0;
+				if (cl.cone_inner_cos <= 1.5) {
+					float cos_off_axis = dot(normalize(cl.direction), -l);
+					cone = smoothstep(cl.cone_outer_cos, cl.cone_inner_cos, cos_off_axis);
+					if (cone <= 0.0) { continue; }
+				}
+				float atten = point_attenuation(dist_sq, cl.radius);
+				float3 light_rad = cl.color * (cl.intensity * atten * cone);
+				accumulate_surface_light(
+					l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
+					tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
+					fuzz_active, fuzz_normal, fuzz, accum
+				);
+			}
+		} else {
+			int num_pt = clamp(lights.point_count, 0, MAX_POINT_LIGHTS);
+			for (int j = 0; j < num_pt; ++j) {
+				float3 delta = lights.point[j].position - surface_pos;
+				float dist_sq = dot(delta, delta);
+				float3 l = delta * rsqrt(max(dist_sq, 1e-8));
+				float atten = point_attenuation(dist_sq, lights.point[j].radius);
+				float3 light_rad = lights.point[j].color * (lights.point[j].intensity * atten);
+				accumulate_surface_light(
+					l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
+					tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
+					fuzz_active, fuzz_normal, fuzz, accum
+				);
+			}
+
+			int num_spot = clamp(lights.spot_count, 0, MAX_SPOT_LIGHTS);
+			for (int s = 0; s < num_spot; ++s) {
+				float3 delta = lights.spot[s].position - surface_pos;
+				float dist_sq = dot(delta, delta);
+				float3 l = delta * rsqrt(max(dist_sq, 1e-8));
+				float cos_off_axis = dot(normalize(lights.spot[s].direction), -l);
+				float cone = smoothstep(lights.spot[s].cone_outer_cos, lights.spot[s].cone_inner_cos, cos_off_axis);
+				if (cone <= 0.0) { continue; }
+				float atten = point_attenuation(dist_sq, lights.spot[s].radius);
+				float3 light_rad = lights.spot[s].color * (lights.spot[s].intensity * atten * cone);
+				accumulate_surface_light(
+					l, light_rad, normal, view_dir, base_color, f0, alpha, metalness, diffuse_roughness,
+					tangent, scattering, wrap, coat_active, coat_normal, coat_alpha,
+					fuzz_active, fuzz_normal, fuzz, accum
+				);
+			}
+		}
+	}
+
 	float3 cap = float3(60000.0, 60000.0, 60000.0);
 	float3 base_total = min(accum.diffuse + accum.specular, cap) * lights.exposure;
 	accum.specular = min(accum.specular, cap) * lights.exposure;

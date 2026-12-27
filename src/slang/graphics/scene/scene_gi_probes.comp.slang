@@ -105,11 +105,12 @@ static const float GOLDEN_ANGLE = 2.399963229728653;
 static const uint PROBE_TEXELS = 7u;
 static const float SECONDARY_BOUNCE_GAIN = 0.85;
 
-groupshared float4 s_face[6][64];
-groupshared float s_face_w[6][64];
-groupshared float s_dist[64];
-groupshared float s_dist_sq[64];
-groupshared uint s_back_hits[64];
+// Subgroup-reduced scratch (up to 16 waves for 64 threads with subgroup >= 4).
+groupshared float4 s_face[6][16];
+groupshared float s_face_w[6][16];
+groupshared float s_dist[16];
+groupshared float s_dist_sq[16];
+groupshared uint s_back_hits[16];
 
 float probe_hash(uint ix, uint iy, uint iz) {
 	uint h = ix * 374761393u + iy * 668265263u + iz * 2147483647u;
@@ -554,44 +555,65 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 			}
 		}
 
+		// Wave-accelerated reduction (1 barrier instead of 6, 4x smaller LDS).
+		uint lane_count = max(WaveGetLaneCount(), 4u);
+		uint wave_id = gidx / lane_count;
+		uint num_waves = (64u + lane_count - 1u) / lane_count;
+		float4 w_face[6];
+		float w_face_w[6];
 		[unroll] for (uint f = 0u; f < 6u; ++f) {
-			s_face[f][gidx] = local_face[f];
-			s_face_w[f][gidx] = local_w[f];
+			w_face[f] = WaveActiveSum(local_face[f]);
+			w_face_w[f] = WaveActiveSum(local_w[f]);
 		}
-		s_dist[gidx] = local_dist;
-		s_dist_sq[gidx] = local_dist_sq;
-		s_back_hits[gidx] = local_back;
+		float w_dist = WaveActiveSum(local_dist);
+		float w_dist_sq = WaveActiveSum(local_dist_sq);
+		uint w_back = WaveActiveSum(local_back);
+		if (WaveIsFirstLane() && wave_id < 16u) {
+			[unroll] for (uint f = 0u; f < 6u; ++f) {
+				s_face[f][wave_id] = w_face[f];
+				s_face_w[f][wave_id] = w_face_w[f];
+			}
+			s_dist[wave_id] = w_dist;
+			s_dist_sq[wave_id] = w_dist_sq;
+			s_back_hits[wave_id] = w_back;
+		}
 		GroupMemoryBarrierWithGroupSync();
 
-		for (uint s = 32u; s > 0u; s >>= 1u) {
-			if (gidx < s) {
-				[unroll] for (uint f = 0u; f < 6u; ++f) {
-					s_face[f][gidx] += s_face[f][gidx + s];
-					s_face_w[f][gidx] += s_face_w[f][gidx + s];
-				}
-				s_dist[gidx] += s_dist[gidx + s];
-				s_dist_sq[gidx] += s_dist_sq[gidx + s];
-				s_back_hits[gidx] += s_back_hits[gidx + s];
-			}
-			GroupMemoryBarrierWithGroupSync();
-		}
-
 		if (gidx == 0u) {
+			float4 total_face[6];
+			float total_w[6];
+			[unroll] for (uint f = 0u; f < 6u; ++f) {
+				total_face[f] = s_face[f][0];
+				total_w[f] = s_face_w[f][0];
+			}
+			float total_dist = s_dist[0];
+			float total_dist_sq = s_dist_sq[0];
+			uint total_back = s_back_hits[0];
+			for (uint w = 1u; w < num_waves; ++w) {
+				[unroll] for (uint f = 0u; f < 6u; ++f) {
+					total_face[f] += s_face[f][w];
+					total_w[f] += s_face_w[f][w];
+				}
+				total_dist += s_dist[w];
+				total_dist_sq += s_dist_sq[w];
+				total_back += s_back_hits[w];
+			}
+
 			float inv_rays = rcp(float(rays_per_probe));
-			float back_ratio = float(s_back_hits[0]) * inv_rays;
+			float back_ratio = float(total_back) * inv_rays;
 			float validity = saturate(1.0 - saturate((back_ratio - 0.15) / 0.25));
 			float t_alpha = saturate(params.env_temporal.y);
 
 			GiFaceWeights fw;
-			fw.w0 = float4(s_face_w[0][0], s_face_w[1][0], s_face_w[2][0], s_face_w[3][0]);
-			fw.w1 = float4(s_face_w[4][0], s_face_w[5][0], 0.0, 0.0);
+			fw.w0 = float4(total_w[0], total_w[1], total_w[2], total_w[3]);
+			fw.w1 = float4(total_w[4], total_w[5], 0.0, 0.0);
 			face_weights[probe_idx] = fw;
 
 			[unroll] for (uint f = 0u; f < 6u; ++f) {
-				float inv_w = s_face_w[f][0] > 1e-6 ? rcp(s_face_w[f][0]) : 0.0;
+				float inv_w = total_w[f] > 1e-6 ? rcp(total_w[f]) : 0.0;
 				float4 val = float4(
-					s_face[f][0].rgb * inv_w,
-					saturate(s_face[f][0].a * inv_w)
+					total_face[f].rgb * inv_w,
+					saturate(total_face[f].a * inv_w)
 				);
 				int2 coord = probe_texel_coord(ix, iy, iz, f);
 				if (t_alpha < 0.999) {
@@ -600,7 +622,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 				atlas_out[coord] = val;
 				atlas_prev[coord] = val;
 			}
-			float4 vis = float4(s_dist[0] * inv_rays, s_dist_sq[0] * inv_rays, validity, back_ratio);
+			float4 vis = float4(total_dist * inv_rays, total_dist_sq * inv_rays, validity, back_ratio);
 			int2 vcoord = probe_texel_coord(ix, iy, iz, 6u);
 			if (t_alpha < 0.999) {
 				vis = lerp(atlas_out[vcoord], vis, t_alpha);
@@ -644,24 +666,29 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
 			}
 		}
 	}
+	uint lane_count = max(WaveGetLaneCount(), 4u);
+	uint wave_id = gidx / lane_count;
+	uint num_waves = (64u + lane_count - 1u) / lane_count;
+	float3 w_bounce[6];
 	[unroll] for (uint f = 0u; f < 6u; ++f) {
-		s_face[f][gidx] = float4(local_bounce[f], 0.0);
+		w_bounce[f] = WaveActiveSum(local_bounce[f]);
+	}
+	if (WaveIsFirstLane() && wave_id < 16u) {
+		[unroll] for (uint f = 0u; f < 6u; ++f) {
+			s_face[f][wave_id] = float4(w_bounce[f], 0.0);
+		}
 	}
 	GroupMemoryBarrierWithGroupSync();
-	for (uint s = 32u; s > 0u; s >>= 1u) {
-		if (gidx < s) {
-			[unroll] for (uint f = 0u; f < 6u; ++f) {
-				s_face[f][gidx].rgb += s_face[f][gidx + s].rgb;
-			}
-		}
-		GroupMemoryBarrierWithGroupSync();
-	}
 	if (gidx == 0u) {
 		GiFaceWeights fw = face_weights[probe_idx];
 		float w_arr[6] = { fw.w0.x, fw.w0.y, fw.w0.z, fw.w0.w, fw.w1.x, fw.w1.y };
 		[unroll] for (uint f = 0u; f < 6u; ++f) {
+			float3 sum_b = s_face[f][0].rgb;
+			for (uint w = 1u; w < num_waves; ++w) {
+				sum_b += s_face[f][w].rgb;
+			}
 			float inv_w = w_arr[f] > 1e-6 ? (rcp(w_arr[f]) * SECONDARY_BOUNCE_GAIN) : 0.0;
-			float3 delta = s_face[f][0].rgb * inv_w;
+			float3 delta = sum_b * inv_w;
 			int2 coord = probe_texel_coord(ix, iy, iz, f);
 			float4 cur = atlas_out[coord];
 			cur.rgb += delta;

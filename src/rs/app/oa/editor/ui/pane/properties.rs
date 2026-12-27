@@ -11,21 +11,23 @@ use std::{cell::Cell, path::Path};
 use oa::{
 	Error, InputEvent, InputEventKind, Key as InputKey, Result,
 	render::{
-		AlphaMode, CameraFilmback, DepthOfFieldFocusMode, EnvironmentLightType, Material,
+		AlphaMode, CameraFilmback, DepthOfFieldFocusMode, EnvironmentLightType, Material, MaterialId,
 		ScenePostConfig, StudioSkyLight, SurfaceMaterial, ToneMappingMode,
 	},
 	ui::imgui::{
 		ColorEditFlags, Context, Display, Font, Key as WidgetKey, MouseCursor, Rect, RoundCorners,
 		SelectableFlags, SliderFlags, Style, TextFieldStyle, hex_rgba,
 	},
-	ui::{PixelRect, Ui, UiCursor},
+	ui::{FileDialogKind, PixelRect, Ui, UiCursor},
 	vlm::{RotationOrder, Vec3},
 };
 
 use crate::editor::{
 	controller::{
-		EditorState, JournalKind, JournalValue, VIEWPORT_ROWS, ViewportEntry, node_icon, node_label,
+		EditorState, JournalKind, JournalValue, ModelSelection, VIEWPORT_ROWS, ViewportEntry,
+		node_icon, node_label,
 	},
+	graph::types::{AttrKind, AttrValue, plug_label},
 	tool::DofPickerTool,
 	ui::widget::tone_curve::ToneCurve,
 };
@@ -47,6 +49,16 @@ pub(in crate::editor) struct ImguiProperties {
 	text_input: WidgetTextInput,
 	tone_curve: ToneCurve,
 	stage_error: Option<String>,
+	/// Active inspector tab: `scene:transform`, `scene:material`, or
+	/// `graph:{id}` (Maya's attribute-editor tab strip).
+	active_tab: String,
+	/// Last-seen selections — a change activates that source's tab so the
+	/// pane follows whatever the user last clicked (viewport vs node graph).
+	last_scene_sel: ModelSelection,
+	last_graph_sel: Vec<u64>,
+	/// `(graph node, attr)` an open file dialog should write back — set by
+	/// a texture node's `file` row `[…]` button.
+	pending_file_attr: Option<(u64, String)>,
 }
 
 impl ImguiProperties {
@@ -60,6 +72,10 @@ impl ImguiProperties {
 			text_input: WidgetTextInput::default(),
 			tone_curve: ToneCurve::default(),
 			stage_error: None,
+			active_tab: String::new(),
+			last_scene_sel: ModelSelection::default(),
+			last_graph_sel: Vec::new(),
+			pending_file_attr: None,
 		}
 	}
 
@@ -228,29 +244,137 @@ impl ImguiProperties {
 			shared.end_edit_merge();
 		}
 
+		// ── Inspector tabs (Maya's attribute-editor strip) ────────────
+		// Scene selection → Transform (+Material when every selected node
+		// carries one); node-editor selection → one tab per graph node.
+		let selection = shared.selected.clone();
+		let mut graph_sel = shared.imgui_node_editor.borrow().graph_selection();
+		graph_sel.sort_unstable();
+		let mut tabs: Vec<(String, String)> = Vec::new();
+		if !selection.nodes.is_empty() {
+			tabs.push(("scene:transform".to_owned(), "Transform".to_owned()));
+			if common_node_tabs(shared, &selection.nodes).1 {
+				// One shared material → the tab is its name; when that material
+				// has a surfacematerial node in the doc the tab IS its graph
+				// inspector (same `graph:` id — no duplicate tab). Mixed
+				// materials or no doc node fall back to the material card.
+				match selection_shared_material(shared, &selection.nodes) {
+					Some((mat_id, name)) => {
+						let gid = {
+							let ne = shared.imgui_node_editor.borrow();
+							ne.doc()
+								.nodes
+								.iter()
+								.find(|n| {
+									n.type_name == "surfacematerial"
+										&& matches!(n.attrs.get("material_id"), Some(AttrValue::I(m)) if *m == mat_id.0 as i64)
+								})
+								.map(|n| n.id)
+						};
+						match gid {
+							Some(id) => tabs.push((format!("graph:{id}"), name)),
+							None => tabs.push(("scene:material".to_owned(), name)),
+						}
+					}
+					None => tabs.push(("scene:material".to_owned(), "Material".to_owned())),
+				}
+			}
+		}
+		{
+			let ne = shared.imgui_node_editor.borrow();
+			for &id in &graph_sel {
+				let tab_id = format!("graph:{id}");
+				if let Some(n) = ne.doc().find_node(id)
+					&& !n.hidden
+					&& !tabs.iter().any(|(t, _)| *t == tab_id)
+				{
+					tabs.push((tab_id, n.display_name.clone()));
+				}
+			}
+		}
+		// Follow the most recently changed selection source.
+		let scene_changed = self.last_scene_sel != selection;
+		let graph_changed = self.last_graph_sel != graph_sel;
+		if graph_changed && !graph_sel.is_empty() {
+			self.active_tab = format!("graph:{}", graph_sel[0]);
+		} else if scene_changed && !selection.nodes.is_empty() {
+			self.active_tab = "scene:transform".to_owned();
+		}
+		if tabs.iter().all(|(id, _)| *id != self.active_tab) {
+			self.active_tab = tabs.first().map(|t| t.0.clone()).unwrap_or_default();
+		}
+		self.last_scene_sel = selection.clone();
+		self.last_graph_sel = graph_sel;
+
 		let scroll_w = (clip.width() - pad * 2.0).max(1.0);
-		let scroll_h = (clip.height() - pad * 2.0).max(1.0);
-		let scroll_origin = [clip.min()[0] + pad, clip.min()[1] + pad];
+		let tab_h = if tabs.is_empty() { 0.0 } else { row_h };
+		let scroll_h = (clip.height() - pad * 2.0 - tab_h).max(1.0);
+		let scroll_origin = [clip.min()[0] + pad, clip.min()[1] + pad + tab_h];
+		// Tab buttons — same flat-button vocabulary as the pane toolbars.
+		if tab_h > 0.0 {
+			let white = font.white_texel();
+			let tab_colors = [
+				style.colors.button,
+				style.colors.button_hovered,
+				style.colors.button_active,
+			];
+			let tab_on = [
+				style.colors.button_active,
+				style.colors.slider_grab_active,
+				style.colors.button_active,
+			];
+			let mut tx = scroll_origin[0];
+			let ty = clip.min()[1] + pad;
+			for (id, label) in &tabs {
+				let w = label.chars().count() as f32 * font_size * 0.55 + 16.0 * scale;
+				let rect = Rect::new([tx, ty], [tx + w, ty + tab_h]);
+				tx += w + 2.0 * scale;
+				let on = self.active_tab == *id;
+				let pressed = frame.button(
+					&format!("{id}##prop-tab"),
+					rect,
+					white,
+					if on { tab_on } else { tab_colors },
+				);
+				frame.label(label, font, font_size, rect, [0.5; 2], style.colors.text);
+				if pressed {
+					self.active_tab = id.clone();
+				}
+			}
+		}
 		frame.set_cursor(scroll_origin);
 		frame.with_child("##properties_scroll", [scroll_w, scroll_h], |frame| {
 			frame.set_layout(scroll_origin, [4.0 * scale, 3.0 * scale]);
-			let selection = shared.selected.clone();
 			self.stage_error = None;
+			if let Some(id) = self
+				.active_tab
+				.strip_prefix("graph:")
+				.and_then(|s| s.parse::<u64>().ok())
+			{
+				draw_graph_node_inspector(frame, shared, ui, id, &mut self.pending_file_attr, &ctx);
+			} else if self.active_tab == "scene:material" && !selection.nodes.is_empty() {
+				let nodes = &selection.nodes;
+				let drawn = if nodes.len() == 1 {
+					draw_node_inspector(frame, shared, nodes[0], merging, &ctx, SceneTab::Material)
+				} else {
+					draw_multi_node_inspector(frame, shared, nodes, merging, &ctx, SceneTab::Material)
+				};
+				self.stage_error = drawn.err().map(|error| error.to_string());
 			// A heterogeneous sweep (persp + nodes, env + nodes, …) shows the
 			// Node section only — the common inspector for the covered kinds.
-			if !selection.nodes.is_empty() {
+			} else if !selection.nodes.is_empty() {
 				let nodes = &selection.nodes;
 				let drawn = if nodes.len() == 1 && selection.viewport.is_empty() {
-					draw_node_inspector(frame, shared, nodes[0], merging, &ctx)
+					draw_node_inspector(frame, shared, nodes[0], merging, &ctx, SceneTab::Transform)
 				} else {
-					draw_multi_node_inspector(frame, shared, nodes, merging, &ctx)
+					draw_multi_node_inspector(frame, shared, nodes, merging, &ctx, SceneTab::Transform)
 				};
 				self.stage_error = drawn.err().map(|error| error.to_string());
 				if let Some(error) = &self.stage_error {
 					let width = frame.content_region_avail()[0].max(1.0);
 					frame.text_wrapped(error, ctx.font, ctx.font_size, width, ctx.text_col);
 				}
-			} else {
+			} else if tabs.is_empty() {
 				match selection.viewport.last() {
 					Some(ViewportEntry::Camera) => {
 						draw_camera_inspector(frame, shared, merging, &ctx);
@@ -569,6 +693,43 @@ fn small_button(
 	pressed
 }
 
+/// Optional trailing affix on scalar/color rows — the DoF focus picker, or
+/// a `[T]` texture-feed toggle that highlights while an `image` node drives
+/// the pin (Unreal's texture×factor convention).
+enum RowAffix<'a> {
+	Picker(&'a mut DofPickerTool),
+	Tex { wired: bool, pressed: &'a mut bool },
+}
+
+/// The `[T]` texture-feed toggle — blue while wired.
+fn tex_affix_button(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	id: &str,
+	rect: Rect,
+	wired: bool,
+	ctx: &RowCtx<'_>,
+) -> bool {
+	let blue = hex_rgba(0x5080DCFF);
+	let colors = if wired { [blue; 3] } else { ctx.btn_colors };
+	let pressed = frame.button(&format!("{id}##tex"), rect, ctx.font.white_texel(), colors);
+	frame.set_item_tooltip(
+		if wired {
+			"Unplug the texture feed"
+		} else {
+			"Plug a texture feed (factor × texture)"
+		},
+		ctx.font,
+		ctx.font_size,
+	);
+	let glyph_col = if wired {
+		hex_rgba(0xFFFF_FFFF)
+	} else {
+		ctx.text_col
+	};
+	frame.label("T", ctx.font, ctx.font_size, rect, [0.5, 0.5], glyph_col);
+	pressed
+}
+
 /// Bounded numeric input field with Maya-style Ctrl+LMB virtual sliding and
 /// `[-][+][R]` step/reset affixes.
 #[allow(clippy::too_many_arguments)]
@@ -634,7 +795,7 @@ fn scalar_row_flags(
 	default: f32,
 	ctx: &RowCtx<'_>,
 	extra_flags: SliderFlags,
-	focus_picker: Option<&mut DofPickerTool>,
+	affix: Option<RowAffix>,
 ) -> bool {
 	let mut edited = false;
 	let row_id = frame.id(id);
@@ -647,16 +808,24 @@ fn scalar_row_flags(
 	}
 	let btn_w = (ctx.row_h * 0.9).round();
 	let gap = ctx.gap;
-	let has_picker = focus_picker.is_some();
+	let has_picker = matches!(&affix, Some(RowAffix::Picker(_)));
+	let has_tex = matches!(&affix, Some(RowAffix::Tex { .. }));
 	let avail = frame.content_region_avail()[0].max(40.0);
 	let stacked =
-		has_picker && avail - (avail / 3.0).trunc() < 4.0 * (btn_w + gap) + 56.0 * ctx.scale;
+		affix.is_some() && avail - (avail / 3.0).trunc() < 4.0 * (btn_w + gap) + 56.0 * ctx.scale;
 	let row_rect = property_row_layout(frame, label, ctx, stacked, |frame, vrect| {
-		let reset_x = vrect.max()[0] - btn_w;
+		// `[T]` sits rightmost (`[-][+][R][T]`); the picker keeps its slot
+		// left of `R`.
+		let tex_x = vrect.max()[0] - btn_w;
+		let reset_x = if has_tex {
+			tex_x - gap - btn_w
+		} else {
+			vrect.max()[0] - btn_w
+		};
 		let pick_x = reset_x - gap - btn_w;
 		let plus_x = if has_picker { pick_x } else { reset_x } - gap - btn_w;
 		let minus_x = plus_x - gap - btn_w;
-		let min_field = if has_picker { 1.0 } else { 24.0 };
+		let min_field = if affix.is_some() { 1.0 } else { 24.0 };
 		let field_max_x = (minus_x - gap).max(vrect.min()[0] + min_field);
 		let field_rect = Rect::new(vrect.min(), [field_max_x, vrect.max()[1]]);
 		let before_val = *value;
@@ -678,7 +847,7 @@ fn scalar_row_flags(
 		let step = (max - min) * 0.01;
 		let minus_rect = Rect::new([minus_x, vrect.min()[1]], [minus_x + btn_w, vrect.max()[1]]);
 		let plus_rect = Rect::new([plus_x, vrect.min()[1]], [plus_x + btn_w, vrect.max()[1]]);
-		let reset_rect = Rect::new([reset_x, vrect.min()[1]], vrect.max());
+		let reset_rect = Rect::new([reset_x, vrect.min()[1]], [reset_x + btn_w, vrect.max()[1]]);
 		if small_button(frame, &format!("{id}##minus"), "-", minus_rect, true, ctx) {
 			*value = (*value - step).clamp(min, max);
 			edited = true;
@@ -687,22 +856,31 @@ fn scalar_row_flags(
 			*value = (*value + step).clamp(min, max);
 			edited = true;
 		}
-		if let Some(picker) = focus_picker {
-			let rect = Rect::new([pick_x, vrect.min()[1]], [pick_x + btn_w, vrect.max()[1]]);
-			let colors = if picker.is_armed() {
-				[ctx.btn_colors[2]; 3]
-			} else {
-				ctx.btn_colors
-			};
-			if frame.button(&format!("{id}##pick"), rect, ctx.font.white_texel(), colors) {
-				picker.toggle();
-			}
-			frame.set_item_tooltip("Pick focus in the viewport", ctx.font, ctx.font_size);
-			frame.label("P", ctx.font, ctx.font_size, rect, [0.5; 2], ctx.text_col);
-		}
 		if small_button(frame, &format!("{id}##reset"), "R", reset_rect, false, ctx) {
 			*value = default;
 			edited = true;
+		}
+		match affix {
+			Some(RowAffix::Picker(picker)) => {
+				let rect = Rect::new([pick_x, vrect.min()[1]], [pick_x + btn_w, vrect.max()[1]]);
+				let colors = if picker.is_armed() {
+					[ctx.btn_colors[2]; 3]
+				} else {
+					ctx.btn_colors
+				};
+				if frame.button(&format!("{id}##pick"), rect, ctx.font.white_texel(), colors) {
+					picker.toggle();
+				}
+				frame.set_item_tooltip("Pick focus in the viewport", ctx.font, ctx.font_size);
+				frame.label("P", ctx.font, ctx.font_size, rect, [0.5; 2], ctx.text_col);
+			}
+			Some(RowAffix::Tex { wired, pressed }) => {
+				let rect = Rect::new([tex_x, vrect.min()[1]], vrect.max());
+				if tex_affix_button(frame, id, rect, wired, ctx) {
+					*pressed = true;
+				}
+			}
+			None => {}
 		}
 	});
 	match property_context_menu(frame, id, row_rect, true, true, ctx) {
@@ -734,6 +912,22 @@ fn drag_scalar_row(
 	default: f32,
 	ctx: &RowCtx<'_>,
 ) -> bool {
+	drag_scalar_row_affix(frame, id, label, value, speed, min, default, ctx, None)
+}
+
+/// `drag_scalar_row` with an optional trailing [`RowAffix`] (`[T]`).
+#[allow(clippy::too_many_arguments)]
+fn drag_scalar_row_affix(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	id: &str,
+	label: &str,
+	value: &mut f32,
+	speed: f32,
+	min: f32,
+	default: f32,
+	ctx: &RowCtx<'_>,
+	affix: Option<RowAffix>,
+) -> bool {
 	let mut edited = false;
 	let row_id = frame.id(id);
 	if ctx.pending_paste_id.get() == row_id {
@@ -746,7 +940,13 @@ fn drag_scalar_row(
 	let row_rect = property_row(frame, label, ctx, |frame, vrect| {
 		let btn_w = (ctx.row_h * 0.9).round();
 		let gap = ctx.gap;
-		let reset_x = vrect.max()[0] - btn_w;
+		let has_tex = matches!(&affix, Some(RowAffix::Tex { .. }));
+		let tex_x = vrect.max()[0] - btn_w;
+		let reset_x = if has_tex {
+			tex_x - gap - btn_w
+		} else {
+			vrect.max()[0] - btn_w
+		};
 		let field_max_x = (reset_x - gap).max(vrect.min()[0] + 36.0);
 		let field_rect = Rect::new(vrect.min(), [field_max_x, vrect.max()[1]]);
 		let before_val = *value;
@@ -766,10 +966,16 @@ fn drag_scalar_row(
 			*value = value.max(min);
 			edited = true;
 		}
-		let reset_rect = Rect::new([reset_x, vrect.min()[1]], vrect.max());
+		let reset_rect = Rect::new([reset_x, vrect.min()[1]], [reset_x + btn_w, vrect.max()[1]]);
 		if small_button(frame, &format!("{id}##reset"), "R", reset_rect, false, ctx) {
 			*value = default;
 			edited = true;
+		}
+		if let Some(RowAffix::Tex { wired, pressed }) = affix {
+			let rect = Rect::new([tex_x, vrect.min()[1]], vrect.max());
+			if tex_affix_button(frame, id, rect, wired, ctx) {
+				*pressed = true;
+			}
 		}
 	});
 	match property_context_menu(frame, id, row_rect, true, true, ctx) {
@@ -918,6 +1124,19 @@ fn color_row(
 	default: [f32; 3],
 	ctx: &RowCtx<'_>,
 ) -> bool {
+	color_row_affix(frame, id, label, rgb, default, ctx, None)
+}
+
+/// `color_row` with an optional trailing [`RowAffix`] (`[T]`).
+fn color_row_affix(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	id: &str,
+	label: &str,
+	rgb: &mut [f32; 3],
+	default: [f32; 3],
+	ctx: &RowCtx<'_>,
+	affix: Option<RowAffix>,
+) -> bool {
 	let mut edited = false;
 	let row_id = frame.id(id);
 	if ctx.pending_paste_id.get() == row_id {
@@ -930,7 +1149,13 @@ fn color_row(
 	let row_rect = property_row(frame, label, ctx, |frame, vrect| {
 		let btn_w = (ctx.row_h * 0.9).round();
 		let gap = ctx.gap;
-		let reset_x = vrect.max()[0] - btn_w;
+		let has_tex = matches!(&affix, Some(RowAffix::Tex { .. }));
+		let tex_x = vrect.max()[0] - btn_w;
+		let reset_x = if has_tex {
+			tex_x - gap - btn_w
+		} else {
+			vrect.max()[0] - btn_w
+		};
 		let field_w = (reset_x - gap - vrect.min()[0]).max(36.0);
 		frame.set_next_item_width(field_w);
 		if frame.color_edit3(
@@ -942,10 +1167,16 @@ fn color_row(
 		) {
 			edited = true;
 		}
-		let reset_rect = Rect::new([reset_x, vrect.min()[1]], vrect.max());
+		let reset_rect = Rect::new([reset_x, vrect.min()[1]], [reset_x + btn_w, vrect.max()[1]]);
 		if small_button(frame, &format!("{id}##reset"), "R", reset_rect, false, ctx) {
 			*rgb = default;
 			edited = true;
+		}
+		if let Some(RowAffix::Tex { wired, pressed }) = affix {
+			let rect = Rect::new([tex_x, vrect.min()[1]], vrect.max());
+			if tex_affix_button(frame, id, rect, wired, ctx) {
+				*pressed = true;
+			}
 		}
 	});
 	match property_context_menu(frame, id, row_rect, true, true, ctx) {
@@ -979,12 +1210,20 @@ fn text_ro_row(frame: &mut oa::ui::imgui::Frame<'_>, label: &str, value: &str, c
 	}
 }
 
+/// Which scene inspector the active tab draws (Maya's per-node tabs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneTab {
+	Transform,
+	Material,
+}
+
 fn draw_node_inspector(
 	frame: &mut oa::ui::imgui::Frame<'_>,
 	shared: &mut EditorState,
 	index: usize,
 	merging: bool,
 	ctx: &RowCtx<'_>,
+	tab: SceneTab,
 ) -> Result<()> {
 	let node = &shared.view.asset.scene().nodes[index];
 	let node_id = node.id;
@@ -1011,16 +1250,20 @@ fn draw_node_inspector(
 	};
 	let material_id = node.material;
 
-	section_card(frame, "node", "Node", true, ctx, |frame| {
-		text_ro_row(frame, "Name", &name, ctx);
-		text_ro_row(frame, "Namespace", &namespace_label, ctx);
-		text_ro_row(frame, "Type", kind, ctx);
-		if let Some(path) = &usd_path {
-			text_ro_row(frame, "USD Path", path, ctx);
-		}
-	});
+	if tab == SceneTab::Transform {
+		section_card(frame, "node", "Node", true, ctx, |frame| {
+			text_ro_row(frame, "Name", &name, ctx);
+			text_ro_row(frame, "Namespace", &namespace_label, ctx);
+			text_ro_row(frame, "Type", kind, ctx);
+			if let Some(path) = &usd_path {
+				text_ro_row(frame, "USD Path", path, ctx);
+			}
+		});
+	}
 
-	if let Some(skel_idx) = owning_skel {
+	if tab == SceneTab::Transform
+		&& let Some(skel_idx) = owning_skel
+	{
 		let anim = shared.view.asset.animation();
 		let skel_clips: Vec<(usize, String)> = anim
 			.clips_for_skeleton(skel_idx)
@@ -1075,7 +1318,116 @@ fn draw_node_inspector(
 		}
 	}
 
-	if let Some((skel_idx, joint_idx)) = joint_ref {
+	let mut node_edits = Vec::new();
+	let mut vis_edit = None;
+	let mut changed = false;
+
+	if tab == SceneTab::Transform {
+		section_card(frame, "transform", "Transform", true, ctx, |frame| {
+			frame.with_disabled(is_container, |frame| {
+				for (label, speed, which, defaults) in [
+					("Translate", 0.01f32, 0u8, [0.0f32; 3]),
+					("Rotate", 0.25, 1, [0.0; 3]),
+					("Scale", 0.005, 2, [1.0; 3]),
+					("Shear", 0.005, 3, [0.0; 3]),
+				] {
+					if let Some(before) = shared
+						.view
+						.asset
+						.scene()
+						.nodes
+						.get(index)
+						.map(|node| node.local_transform)
+					{
+						let mut channels = match which {
+							0 => {
+								let v = before.position();
+								[v.x, v.y, v.z]
+							}
+							1 => {
+								let v = before.rotation_degrees(RotationOrder::Xyz);
+								[v.x, v.y, v.z]
+							}
+							2 => {
+								let v = before.scale();
+								[v.x, v.y, v.z]
+							}
+							_ => {
+								let v = before.shear();
+								[v.x, v.y, v.z]
+							}
+						};
+						if vec_row(frame, label, label, &mut channels, speed, &defaults, ctx)
+							&& let Some(node) = shared.view.asset.node_mut(index)
+						{
+							let v = Vec3 {
+								x: channels[0],
+								y: channels[1],
+								z: channels[2],
+							};
+							match which {
+								0 => node.local_transform.set_position(v),
+								1 => node
+									.local_transform
+									.set_rotation_degrees(v, RotationOrder::Xyz),
+								2 => node.local_transform.set_scale(v),
+								_ => node.local_transform.set_shear(v),
+							}
+							node_edits.push((label.to_owned(), before, node.local_transform));
+							changed = true;
+						}
+					}
+				}
+			});
+			let mut visible = shared.view.asset.scene().nodes[index].visible;
+			property_row(frame, "Visible", ctx, |frame, _| {
+				if frame.checkbox("##node-visible", &mut visible, ctx.font, ctx.font_size) {
+					shared.view.asset.set_visible(index, visible);
+					vis_edit = Some(visible);
+					changed = true;
+				}
+			});
+		});
+	}
+
+	let had_tr_edits = !node_edits.is_empty() && tab == SceneTab::Transform;
+	// A staged prim takes its transform edit in the level layer; the scene
+	// node already carries the new local transform.
+	if tab == SceneTab::Transform {
+		match (&writable_path, node_edits.last()) {
+			(Some(path), Some((_, _, redo))) => {
+				shared.write_stage_transforms(&[(path.clone(), *redo)])?;
+			}
+			_ => {
+				for (label, undo, redo) in node_edits {
+					shared.record_edit(
+						&label,
+						merging,
+						JournalKind::Transform(node_id),
+						JournalValue::Transform(Box::new(undo)),
+						JournalValue::Transform(Box::new(redo)),
+					);
+				}
+			}
+		}
+		if had_tr_edits {
+			shared.view.asset.sync_skeletons_from_scene();
+			shared.refresh_row_bounds();
+		}
+	}
+	if let Some(v) = vis_edit {
+		shared.record_edit(
+			"Visible",
+			merging,
+			JournalKind::Visible(node_id),
+			JournalValue::Bool(!v),
+			JournalValue::Bool(v),
+		);
+	}
+
+	if tab == SceneTab::Transform
+		&& let Some((skel_idx, joint_idx)) = joint_ref
+	{
 		let joint_info = shared
 			.view
 			.asset
@@ -1125,135 +1477,52 @@ fn draw_node_inspector(
 						shared.view.dirty = true;
 					}
 				});
+				let rest_scale = shared.view.asset.animation().skeletons[skel_idx].rest_scale;
+				let unit = (rest_scale * 0.008).max(1.0e-6);
+				let mut radius = shared.view.asset.animation().skeletons[skel_idx]
+					.joint_display_radii
+					.get(joint_idx as usize)
+					.copied()
+					.unwrap_or(0.015)
+					/ unit;
 				if scalar_row(
 					frame,
 					"##joint-radius",
 					"Radius",
-					&mut shared.view.joint_radius,
+					&mut radius,
 					0.0,
 					5.0,
 					DEFAULT_JOINT_RADIUS,
 					ctx,
-				) {
+				) && let Some(slot) = shared
+					.view
+					.asset
+					.animation_mut()
+					.skeletons
+					.get_mut(skel_idx)
+					.and_then(|s| s.joint_display_radii.get_mut(joint_idx as usize))
+				{
+					*slot = radius * unit;
 					shared.view.dirty = true;
 				}
 			});
 		}
 	}
 
-	let mut node_edits = Vec::new();
-	let mut vis_edit = None;
-	let mut changed = false;
-
-	section_card(frame, "transform", "Transform", true, ctx, |frame| {
-		frame.with_disabled(is_container, |frame| {
-			for (label, speed, which, defaults) in [
-				("Translate", 0.01f32, 0u8, [0.0f32; 3]),
-				("Rotate", 0.25, 1, [0.0; 3]),
-				("Scale", 0.005, 2, [1.0; 3]),
-				("Shear", 0.005, 3, [0.0; 3]),
-			] {
-				if let Some(before) = shared
-					.view
-					.asset
-					.scene()
-					.nodes
-					.get(index)
-					.map(|node| node.local_transform)
-				{
-					let mut channels = match which {
-						0 => {
-							let v = before.position();
-							[v.x, v.y, v.z]
-						}
-						1 => {
-							let v = before.rotation_degrees(RotationOrder::Xyz);
-							[v.x, v.y, v.z]
-						}
-						2 => {
-							let v = before.scale();
-							[v.x, v.y, v.z]
-						}
-						_ => {
-							let v = before.shear();
-							[v.x, v.y, v.z]
-						}
-					};
-					if vec_row(frame, label, label, &mut channels, speed, &defaults, ctx)
-						&& let Some(node) = shared.view.asset.node_mut(index)
-					{
-						let v = Vec3 {
-							x: channels[0],
-							y: channels[1],
-							z: channels[2],
-						};
-						match which {
-							0 => node.local_transform.set_position(v),
-							1 => node
-								.local_transform
-								.set_rotation_degrees(v, RotationOrder::Xyz),
-							2 => node.local_transform.set_scale(v),
-							_ => node.local_transform.set_shear(v),
-						}
-						node_edits.push((label.to_owned(), before, node.local_transform));
-						changed = true;
-					}
-				}
-			}
-		});
-		let mut visible = shared.view.asset.scene().nodes[index].visible;
-		property_row(frame, "Visible", ctx, |frame, _| {
-			if frame.checkbox("##node-visible", &mut visible, ctx.font, ctx.font_size) {
-				shared.view.asset.set_visible(index, visible);
-				vis_edit = Some(visible);
-				changed = true;
-			}
-		});
-	});
-
-	let had_tr_edits = !node_edits.is_empty();
-	// A staged prim takes its transform edit in the level layer; the scene
-	// node already carries the new local transform.
-	match (&writable_path, node_edits.last()) {
-		(Some(path), Some((_, _, redo))) => {
-			shared.write_stage_transforms(&[(path.clone(), *redo)])?;
-		}
-		_ => {
-			for (label, undo, redo) in node_edits {
-				shared.record_edit(
-					&label,
-					merging,
-					JournalKind::Transform(node_id),
-					JournalValue::Transform(Box::new(undo)),
-					JournalValue::Transform(Box::new(redo)),
-				);
-			}
-		}
-	}
-	if had_tr_edits {
-		shared.view.asset.sync_skeletons_from_scene();
-		shared.refresh_row_bounds();
-	}
-	if let Some(v) = vis_edit {
-		shared.record_edit(
-			"Visible",
-			merging,
-			JournalKind::Visible(node_id),
-			JournalValue::Bool(!v),
-			JournalValue::Bool(v),
-		);
-	}
-
 	let mut mat_edits = Vec::new();
-	if let Some(mat_id) = material_id
+	if tab == SceneTab::Material
+		&& let Some(mat_id) = material_id
 		&& let Some(material) = shared.view.asset.material_mut(mat_id)
 	{
-		section_card(frame, "material", "Material", true, ctx, |frame| {
+		// Same layout as the graph-node inspector: a Node card, then the
+		// lobe groups as loose top-level sections.
+		section_card(frame, "material", "Node", true, ctx, |frame| {
 			text_ro_row(frame, "Name", &material.name, ctx);
-			if let Material::Surface(surface) = &mut material.data {
-				draw_surface_material_groups(frame, surface, &mut changed, &mut mat_edits, ctx);
-			}
+			text_ro_row(frame, "Type", "Surface Material", ctx);
 		});
+		if let Material::Surface(surface) = &mut material.data {
+			draw_surface_material_groups(frame, surface, &mut changed, &mut mat_edits, ctx);
+		}
 		for (label, undo, redo) in mat_edits {
 			shared.record_edit(
 				&label,
@@ -1290,12 +1559,684 @@ pub(in crate::editor) fn common_node_tabs(shared: &EditorState, nodes: &[usize])
 	(true, all_surface_material)
 }
 
+/// The single material shared by every selected node — `(id, name)`. `None`
+/// when the selection mixes materials or carries none.
+fn selection_shared_material(
+	shared: &EditorState,
+	nodes: &[usize],
+) -> Option<(MaterialId, String)> {
+	let scene = shared.view.asset.scene();
+	let mut id: Option<MaterialId> = None;
+	for &i in nodes {
+		let mat_id = scene.nodes.get(i)?.material?;
+		if let Some(prev) = id
+			&& prev != mat_id
+		{
+			return None;
+		}
+		id = Some(mat_id);
+	}
+	let id = id?;
+	let name = scene
+		.materials
+		.iter()
+		.find(|m| m.id == id)
+		.map(|m| m.name.clone())?;
+	Some((id, name))
+}
+
+/// Inspector for a node-editor graph node — a `graph:{id}` tab body. Attrs
+/// edit through `GraphCommand::SetAttr` on the shared document (journaled by
+/// the graph's own undo); attrs with a wire on their plug are read-only —
+/// the connection drives them, like Maya's connected attributes.
+fn draw_graph_node_inspector(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	shared: &mut EditorState,
+	ui: &mut Ui<'_>,
+	node_id: u64,
+	file_target: &mut Option<(u64, String)>,
+	ctx: &RowCtx<'_>,
+) {
+	// Clear stale file dialog target if the inspector switched to another node.
+	if file_target.as_ref().is_some_and(|(nid, _)| *nid != node_id) {
+		*file_target = None;
+	}
+	// A `[…]` browse on a `file` row resolves here.
+	if file_target.is_some()
+		&& let Some(path) = ui.take_file_dialog_result()
+		&& let Some((nid, name)) = file_target.take()
+	{
+		shared
+			.imgui_node_editor
+			.borrow_mut()
+			.set_node_attr(nid, name, AttrValue::S(path));
+	}
+	let (display_name, type_label, desc, attrs, wired, tex_wired, normal_feed, is_material) = {
+		let ne = shared.imgui_node_editor.borrow();
+		let Some(node) = ne.doc().find_node(node_id) else {
+			return;
+		};
+		let Some(desc) = ne.node_desc(&node.type_name) else {
+			return;
+		};
+		let wired: Vec<bool> = desc
+			.attrs
+			.iter()
+			.map(|a| {
+				ne.doc().input_wire(node_id, a.name).is_some()
+					|| ne.doc().has_input_channel_wires(node_id, a.name)
+			})
+			.collect();
+		// `image` feeds leave the attr live as the factor — the row stays
+		// editable and `[T]` highlights.
+		let tex_wired: Vec<bool> = desc
+			.attrs
+			.iter()
+			.map(|a| {
+				ne.doc()
+					.input_wire(node_id, a.name)
+					.and_then(|w| ne.doc().find_node(w.src_node))
+					.is_some_and(|n| n.type_name == "image")
+			})
+			.collect();
+		// Normal is connection-only (`normalmap` or custom vector feed).
+		let normal_feed = ne
+			.doc()
+			.input_wire(node_id, "normal")
+			.and_then(|w| ne.doc().find_node(w.src_node))
+			.map(|n| (n.display_name.clone(), n.type_name == "normalmap"));
+		(
+			node.display_name.clone(),
+			desc.display,
+			desc,
+			node.attrs.clone(),
+			wired,
+			tex_wired,
+			normal_feed,
+			node.type_name == "surfacematerial",
+		)
+	};
+	section_card(frame, "gnode", "Node", true, ctx, |frame| {
+		text_ro_row(frame, "Name", &display_name, ctx);
+		text_ro_row(frame, "Type", type_label, ctx);
+	});
+	if desc.attrs.is_empty() {
+		return;
+	}
+	let mut edits: Vec<(String, AttrValue)> = Vec::new();
+	let mut toggles: Vec<(u64, String)> = Vec::new();
+	// `wired`/`tex_wired` are positional over `desc.attrs`; resolve by name.
+	let wire_state = |name: &str| -> (bool, bool) {
+		desc
+			.attrs
+			.iter()
+			.position(|a| a.name == name)
+			.map(|i| {
+				(
+					wired.get(i).copied().unwrap_or(false),
+					tex_wired.get(i).copied().unwrap_or(false),
+				)
+			})
+			.unwrap_or((false, false))
+	};
+	// Texture nodes carry an embedded `texture` handle — with no `file`
+	// value the row greys out as embedded instead of editing a dead path.
+	let has_texture = matches!(attrs.get("texture"), Some(AttrValue::I(h)) if *h > 0);
+	if is_material {
+		// Grouped by `SurfaceMaterial` lobe, matching the Material card's
+		// sections (Base … UV).
+		for &(gid, title, names) in GRAPH_MATERIAL_GROUPS {
+			section_card(frame, gid, title, title == "Base", ctx, |frame| {
+				for &name in names {
+					if name == "normal" {
+						graph_normal_row(
+							frame,
+							node_id,
+							normal_feed
+								.as_ref()
+								.map(|(label, is_nm)| (label.as_str(), *is_nm)),
+							&mut toggles,
+							ctx,
+						);
+						continue;
+					}
+					let Some(ad) = desc.attrs.iter().find(|a| a.name == name) else {
+						continue;
+					};
+					let cur = attrs
+						.get(name)
+						.cloned()
+						.unwrap_or_else(|| ad.default.clone());
+					let (wired, tex) = wire_state(name);
+					graph_attr_row(
+						frame,
+						ui,
+						node_id,
+						ad,
+						&cur,
+						wired,
+						tex,
+						has_texture,
+						&mut edits,
+						&mut toggles,
+						file_target,
+						ctx,
+					);
+				}
+			});
+		}
+	} else {
+		section_card(frame, "gattrs", "Attributes", true, ctx, |frame| {
+			for ad in desc.attrs {
+				let cur = attrs
+					.get(ad.name)
+					.cloned()
+					.unwrap_or_else(|| ad.default.clone());
+				let (wired, tex) = wire_state(ad.name);
+				graph_attr_row(
+					frame,
+					ui,
+					node_id,
+					ad,
+					&cur,
+					wired,
+					tex,
+					has_texture,
+					&mut edits,
+					&mut toggles,
+					file_target,
+					ctx,
+				);
+			}
+		});
+	}
+	for (name, value) in edits {
+		shared
+			.imgui_node_editor
+			.borrow_mut()
+			.set_node_attr(node_id, name, value);
+	}
+	for (nid, pin) in toggles {
+		shared
+			.imgui_node_editor
+			.borrow_mut()
+			.toggle_texture_feed(nid, &pin);
+	}
+}
+
+/// `surfacematerial` attr sections — mirrors `draw_surface_material_groups`
+/// (Base … UV) so a graph node's inspector reads like the Material card.
+const GRAPH_MATERIAL_GROUPS: &[(&str, &str, &[&str])] = &[
+	(
+		"gmat-base",
+		"Base",
+		&[
+			"base_color",
+			"metalness",
+			"specular_roughness",
+			"diffuse_roughness",
+			"ambient_occlusion",
+		],
+	),
+	("gmat-normal", "Normal", &["normal", "normal_scale"]),
+	(
+		"gmat-specular",
+		"Specular",
+		&[
+			"specular_IOR",
+			"specular_anisotropy",
+			"specular_anisotropy_rotation",
+			"specular_color",
+		],
+	),
+	(
+		"gmat-transmission",
+		"Transmission",
+		&[
+			"transmission",
+			"transmission_thickness",
+			"transmission_depth",
+			"transmission_color",
+		],
+	),
+	("gmat-emission", "Emission", &["emission_color", "emission"]),
+	(
+		"gmat-coat",
+		"Coat",
+		&["coat_weight", "coat_roughness", "coat_IOR", "coat_color"],
+	),
+	(
+		"gmat-sheen",
+		"Sheen",
+		&["sheen_weight", "sheen_roughness", "sheen_color"],
+	),
+	(
+		"gmat-subsurface",
+		"Subsurface",
+		&["subsurface_weight", "subsurface_color", "subsurface_radius"],
+	),
+	(
+		"gmat-alpha",
+		"Alpha",
+		&[
+			"opacity",
+			"alpha_cutoff",
+			"alpha_mode",
+			"unlit",
+			"double_sided",
+		],
+	),
+	("gmat-uv", "UV", &["uv_scale", "uv_rotation", "uv_offset"]),
+];
+
+/// How a `surfacematerial` float pin edits, mirroring the Material card:
+/// bounded lobes get `scalar_row`'s `[-][+][R]` steppers; unbounded lobes
+/// (thickness, emission) get a plain drag with a floor.
+#[derive(Clone, Copy)]
+enum GraphFloatRow {
+	Bounded(f32, f32),
+	Drag(f32, f32),
+}
+
+/// Per-pin row spec for `surfacematerial`: `(pin, float_row, texable)`.
+/// `texable` follows Unreal / OpenPBR material conventions — only lobes whose
+/// per-pixel texture maps are physically meaningful and evaluated in the
+/// surface shader get a `[T]` button (physical IORs, thresholds, scalar
+/// intensities, distances, and UV transforms stay untextured).
+const GRAPH_MATERIAL_ROWS: &[(&str, Option<GraphFloatRow>, bool)] = &[
+	("base_color", None, true),
+	("metalness", Some(GraphFloatRow::Bounded(0.0, 1.0)), true),
+	(
+		"specular_roughness",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	(
+		"diffuse_roughness",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	(
+		"ambient_occlusion",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	(
+		"normal_scale",
+		Some(GraphFloatRow::Bounded(0.0, 4.0)),
+		false,
+	),
+	(
+		"specular_IOR",
+		Some(GraphFloatRow::Bounded(1.0, 2.5)),
+		false,
+	),
+	(
+		"specular_anisotropy",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	(
+		"specular_anisotropy_rotation",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	("specular_color", None, true),
+	("transmission", Some(GraphFloatRow::Bounded(0.0, 1.0)), true),
+	(
+		"transmission_thickness",
+		Some(GraphFloatRow::Drag(0.005, 0.0)),
+		true,
+	),
+	(
+		"transmission_depth",
+		Some(GraphFloatRow::Drag(0.005, 0.0)),
+		false,
+	),
+	("transmission_color", None, false),
+	("emission_color", None, true),
+	("emission", Some(GraphFloatRow::Drag(0.05, 0.0)), false),
+	("coat_weight", Some(GraphFloatRow::Bounded(0.0, 1.0)), true),
+	(
+		"coat_roughness",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	("coat_IOR", Some(GraphFloatRow::Bounded(1.0, 2.5)), false),
+	("coat_color", None, true),
+	("sheen_weight", Some(GraphFloatRow::Bounded(0.0, 1.0)), true),
+	(
+		"sheen_roughness",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	("sheen_color", None, true),
+	(
+		"subsurface_weight",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		true,
+	),
+	("subsurface_color", None, true),
+	("subsurface_radius", None, false),
+	("opacity", Some(GraphFloatRow::Bounded(0.0, 1.0)), true),
+	(
+		"alpha_cutoff",
+		Some(GraphFloatRow::Bounded(0.0, 1.0)),
+		false,
+	),
+	("alpha_mode", None, false),
+	("unlit", None, false),
+	("double_sided", None, false),
+	("uv_scale", None, false),
+	(
+		"uv_rotation",
+		Some(GraphFloatRow::Bounded(
+			-std::f32::consts::PI,
+			std::f32::consts::PI,
+		)),
+		false,
+	),
+	("uv_offset", None, false),
+];
+
+/// Row spec for a `surfacematerial` pin (`None` when `name` isn't a
+/// material pin). Row labels use the pin name (`plug_label`), never a
+/// parallel label.
+fn graph_material_row(name: &str) -> Option<&'static (&'static str, Option<GraphFloatRow>, bool)> {
+	GRAPH_MATERIAL_ROWS.iter().find(|row| row.0 == name)
+}
+
+/// Connection-only `Normal` row on `surfacematerial` with a `[T]` button that
+/// spawns/unplugs a `normalmap` node.
+fn graph_normal_row(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	node_id: u64,
+	feed: Option<(&str, bool)>,
+	toggles: &mut Vec<(u64, String)>,
+	ctx: &RowCtx<'_>,
+) {
+	let id = format!("gattr_{node_id}_normal");
+	let is_wired = feed.is_some();
+	let nm_wired = feed.is_some_and(|(_, is_nm)| is_nm);
+	let text = feed.map_or("None", |(name, _)| name);
+	let mut tex_pressed = false;
+	frame.with_disabled(is_wired && !nm_wired, |frame| {
+		property_row(frame, "Normal", ctx, |frame, vrect| {
+			let btn_w = (ctx.row_h * 0.9).round();
+			let tex_x = vrect.max()[0] - btn_w;
+			let label_rect = Rect::new(
+				vrect.min(),
+				[(tex_x - ctx.gap).max(vrect.min()[0] + 20.0), vrect.max()[1]],
+			);
+			let col = if is_wired {
+				ctx.text_col
+			} else {
+				frame.style().colors.text_disabled
+			};
+			frame.label(text, ctx.font, ctx.font_size, label_rect, [0.0, 0.5], col);
+			let tex_rect = Rect::new([tex_x, vrect.min()[1]], vrect.max());
+			if tex_affix_button(frame, &id, tex_rect, nm_wired, ctx) {
+				tex_pressed = true;
+			}
+		});
+	});
+	if tex_pressed {
+		toggles.push((node_id, "normal".to_owned()));
+	}
+}
+
+/// One editable row for a graph-node attr; wired attrs draw disabled — the
+/// connection drives them. Edits queue into `edits` for `SetAttr` dispatch.
+#[allow(clippy::too_many_arguments)]
+fn graph_attr_row(
+	frame: &mut oa::ui::imgui::Frame<'_>,
+	ui: &mut Ui<'_>,
+	node_id: u64,
+	ad: &crate::editor::graph::types::AttrDesc,
+	cur: &AttrValue,
+	is_wired: bool,
+	tex_wired: bool,
+	has_texture: bool,
+	edits: &mut Vec<(String, AttrValue)>,
+	toggles: &mut Vec<(u64, String)>,
+	file_target: &mut Option<(u64, String)>,
+	ctx: &RowCtx<'_>,
+) {
+	let id = format!("gattr_{node_id}_{}", ad.name);
+	// Rows are named after the pin — node canvas and inspector always agree.
+	let label = plug_label(ad.name);
+	let mat_row = graph_material_row(ad.name);
+	let float_row = mat_row.and_then(|row| row.1);
+	let label = label.as_str();
+	// `[T]` on texture-capable material pins (Unreal / OpenPBR lobes); wired
+	// to a non-image source the whole row greys out — the attr is dead.
+	let texable =
+		matches!(ad.kind, AttrKind::Float | AttrKind::Color3) && mat_row.is_some_and(|row| row.2);
+	frame.with_disabled(is_wired && !(tex_wired && texable), |frame| {
+		// alpha_mode is an enum — a combo like the Material card, not a drag.
+		if ad.name == "alpha_mode" {
+			let cur_i = match cur {
+				AttrValue::I(v) => *v,
+				_ => 0,
+			};
+			let modes = [("Opaque", 0i64), ("Alpha Test", 1), ("Blend", 2)];
+			let preview = modes
+				.iter()
+				.find(|m| m.1 == cur_i)
+				.map(|m| m.0)
+				.unwrap_or("Opaque");
+			let mut picked = None;
+			property_row(frame, label, ctx, |frame, vrect| {
+				frame.set_next_item_width(vrect.width());
+				frame.with_combo(
+					&format!("##{id}"),
+					preview,
+					ctx.font,
+					ctx.font_size,
+					|frame| {
+						for &(name, v) in &modes {
+							if frame.selectable(
+								name,
+								v == cur_i,
+								SelectableFlags::NONE,
+								[0.0; 2],
+								ctx.font,
+								ctx.font_size,
+							) {
+								picked = Some(v);
+							}
+						}
+					},
+				);
+			});
+			if let Some(v) = picked {
+				edits.push((ad.name.to_owned(), AttrValue::I(v)));
+			}
+			return;
+		}
+		match (ad.kind, cur) {
+			(AttrKind::Float, AttrValue::F(v)) => {
+				let mut val = *v as f32;
+				let default = match ad.default {
+					AttrValue::F(d) => d as f32,
+					_ => 0.0,
+				};
+				let mut tex_pressed = false;
+				let affix = texable.then_some(RowAffix::Tex {
+					wired: tex_wired,
+					pressed: &mut tex_pressed,
+				});
+				// Material pins reuse the Material card's row: bounded lobes
+				// get scalar_row's [-][+][R] steppers; unbounded lobes drag.
+				let changed = match float_row {
+					Some(GraphFloatRow::Bounded(min, max)) => scalar_row_flags(
+						frame,
+						&id,
+						label,
+						&mut val,
+						min,
+						max,
+						default,
+						ctx,
+						SliderFlags::NONE,
+						affix,
+					),
+					Some(GraphFloatRow::Drag(speed, min)) => {
+						drag_scalar_row_affix(frame, &id, label, &mut val, speed, min, default, ctx, affix)
+					}
+					None => drag_scalar_row_affix(
+						frame,
+						&id,
+						label,
+						&mut val,
+						0.01,
+						f32::NEG_INFINITY,
+						default,
+						ctx,
+						affix,
+					),
+				};
+				if tex_pressed {
+					toggles.push((node_id, ad.name.to_owned()));
+				}
+				if changed {
+					edits.push((ad.name.to_owned(), AttrValue::F(val as f64)));
+				}
+			}
+			(AttrKind::Int, AttrValue::I(v)) => {
+				let mut val = *v as f32;
+				if drag_scalar_row(frame, &id, label, &mut val, 0.05, 0.0, 0.0, ctx) {
+					edits.push((ad.name.to_owned(), AttrValue::I(val.round() as i64)));
+				}
+			}
+			(AttrKind::Bool, AttrValue::B(v)) => {
+				let mut flag = *v;
+				property_row(frame, label, ctx, |frame, _| {
+					if frame.checkbox(&format!("##{id}"), &mut flag, ctx.font, ctx.font_size) {
+						edits.push((ad.name.to_owned(), AttrValue::B(flag)));
+					}
+				});
+			}
+			(AttrKind::Color3, AttrValue::V3(c)) => {
+				let mut rgb = [c[0] as f32, c[1] as f32, c[2] as f32];
+				let default = match ad.default {
+					AttrValue::V3(d) => [d[0] as f32, d[1] as f32, d[2] as f32],
+					_ => [0.0; 3],
+				};
+				let mut tex_pressed = false;
+				let affix = texable.then_some(RowAffix::Tex {
+					wired: tex_wired,
+					pressed: &mut tex_pressed,
+				});
+				if color_row_affix(frame, &id, label, &mut rgb, default, ctx, affix) {
+					edits.push((
+						ad.name.to_owned(),
+						AttrValue::V3([rgb[0] as f64, rgb[1] as f64, rgb[2] as f64]),
+					));
+				}
+				if tex_pressed {
+					toggles.push((node_id, ad.name.to_owned()));
+				}
+			}
+			(AttrKind::Vector3, AttrValue::V3(c)) => {
+				let mut tmp = [c[0] as f32, c[1] as f32, c[2] as f32];
+				let dfl = match ad.default {
+					AttrValue::V3(d) => [d[0] as f32, d[1] as f32, d[2] as f32],
+					_ => [0.0; 3],
+				};
+				// uv_* attrs fold onto float2 fields — edit xy only.
+				let n = if ad.name.starts_with("uv_") { 2 } else { 3 };
+				if vec_row(frame, &id, label, &mut tmp[..n], 0.01, &dfl[..n], ctx) {
+					edits.push((
+						ad.name.to_owned(),
+						AttrValue::V3([tmp[0] as f64, tmp[1] as f64, tmp[2] as f64]),
+					));
+				}
+			}
+			(AttrKind::Path, AttrValue::S(s)) => {
+				// Textures embedded in a GLB/USDZ have no file to point at —
+				// keep the same [input][…][R] layout, greyed out.
+				let embedded = has_texture && s.is_empty();
+				let mut buf = if embedded {
+					String::from("Embedded texture")
+				} else {
+					s.clone()
+				};
+				let mut commit = false;
+				let mut open = false;
+				// Same `[…][R]` browse/clear as the environment EXR row.
+				frame.with_disabled(embedded, |frame| {
+					property_row(frame, label, ctx, |frame, vrect| {
+						let btn_w = (ctx.row_h * 0.9).round();
+						let gap = ctx.gap;
+						let reset_x = vrect.max()[0] - btn_w;
+						let browse_x = reset_x - gap - btn_w;
+						let field_w = (browse_x - gap - vrect.min()[0]).max(36.0);
+						let style = frame.style().clone();
+						frame.input_text(
+							&format!("##{id}"),
+							"Texture file…",
+							&mut buf,
+							field_w,
+							ctx.font,
+							&TextFieldStyle {
+								size: ctx.font_size,
+								padding: [
+									4.0 * ctx.scale,
+									((ctx.row_h - ctx.font_size) * 0.5).max(0.0),
+								],
+								background: style.colors.frame_bg,
+								text: style.colors.text,
+								hint: style.colors.text_disabled,
+								selection: style.colors.text_selected_bg,
+								auto_select_all: false,
+							},
+						);
+						if frame.is_item_deactivated_after_edit() {
+							commit = true;
+						}
+						let browse_rect = Rect::new(
+							[browse_x, vrect.min()[1]],
+							[browse_x + btn_w, vrect.max()[1]],
+						);
+						if small_button(
+							frame,
+							&format!("##{id}-browse"),
+							"…",
+							browse_rect,
+							false,
+							ctx,
+						) {
+							open = true;
+						}
+						let reset_rect = Rect::new([reset_x, vrect.min()[1]], vrect.max());
+						if small_button(frame, &format!("##{id}-reset"), "R", reset_rect, false, ctx) {
+							buf.clear();
+							commit = true;
+						}
+					});
+				});
+				if commit {
+					edits.push((ad.name.to_owned(), AttrValue::S(buf)));
+				}
+				if open {
+					*file_target = Some((node_id, ad.name.to_owned()));
+					ui.request_file_dialog(FileDialogKind::Image);
+				}
+			}
+			(_, AttrValue::S(s)) => text_ro_row(frame, label, s, ctx),
+			_ => text_ro_row(frame, label, "—", ctx),
+		}
+	});
+}
+
 fn draw_multi_node_inspector(
 	frame: &mut oa::ui::imgui::Frame<'_>,
 	shared: &mut EditorState,
 	nodes: &[usize],
 	merging: bool,
 	ctx: &RowCtx<'_>,
+	tab: SceneTab,
 ) -> Result<()> {
 	let (has_transform, has_material) = common_node_tabs(shared, nodes);
 	if !has_transform {
@@ -1323,10 +2264,12 @@ fn draw_multi_node_inspector(
 	};
 	let count_label = format!("{} nodes", nodes.len());
 
-	section_card(frame, "node", "Node", true, ctx, |frame| {
-		text_ro_row(frame, "Selected", &count_label, ctx);
-		text_ro_row(frame, "Type", common_kind, ctx);
-	});
+	if tab == SceneTab::Transform {
+		section_card(frame, "node", "Node", true, ctx, |frame| {
+			text_ro_row(frame, "Selected", &count_label, ctx);
+			text_ro_row(frame, "Type", common_kind, ctx);
+		});
+	}
 
 	type TransformSnapshot = Vec<(oa::render::SceneNodeId, oa::Transform)>;
 	type VisibleSnapshot = Vec<(oa::render::SceneNodeId, bool)>;
@@ -1334,168 +2277,240 @@ fn draw_multi_node_inspector(
 	let mut multi_vis_edit: Option<(VisibleSnapshot, VisibleSnapshot)> = None;
 	let mut changed = false;
 
-	section_card(frame, "transform", "Transform", true, ctx, |frame| {
-		for (label, speed, which, defaults) in [
-			("Translate", 0.01f32, 0u8, [0.0f32; 3]),
-			("Rotate", 0.25, 1, [0.0; 3]),
-			("Scale", 0.005, 2, [1.0; 3]),
-			("Shear", 0.005, 3, [0.0; 3]),
-		] {
-			let primary_tr = shared.view.asset.scene().nodes[primary].local_transform;
-			let before_channels = match which {
-				0 => {
-					let v = primary_tr.position();
-					[v.x, v.y, v.z]
-				}
-				1 => {
-					let v = primary_tr.rotation_degrees(RotationOrder::Xyz);
-					[v.x, v.y, v.z]
-				}
-				2 => {
-					let v = primary_tr.scale();
-					[v.x, v.y, v.z]
-				}
-				_ => {
-					let v = primary_tr.shear();
-					[v.x, v.y, v.z]
-				}
-			};
-			let mut channels = before_channels;
-			let edit = vec_row_ex(frame, label, label, &mut channels, speed, &defaults, ctx);
-			if edit != VecEdit::None {
-				let delta = [
-					channels[0] - before_channels[0],
-					channels[1] - before_channels[1],
-					channels[2] - before_channels[2],
-				];
-				let mut undo_list = Vec::with_capacity(nodes.len());
-				let mut redo_list = Vec::with_capacity(nodes.len());
-				for &idx in nodes {
-					// The stage container is a display marker — transforms
-					// don't apply to it.
-					if shared.is_stage_container(idx) {
-						continue;
+	if tab == SceneTab::Transform {
+		section_card(frame, "transform", "Transform", true, ctx, |frame| {
+			for (label, speed, which, defaults) in [
+				("Translate", 0.01f32, 0u8, [0.0f32; 3]),
+				("Rotate", 0.25, 1, [0.0; 3]),
+				("Scale", 0.005, 2, [1.0; 3]),
+				("Shear", 0.005, 3, [0.0; 3]),
+			] {
+				let primary_tr = shared.view.asset.scene().nodes[primary].local_transform;
+				let before_channels = match which {
+					0 => {
+						let v = primary_tr.position();
+						[v.x, v.y, v.z]
 					}
-					if let Some(node) = shared.view.asset.node_mut(idx) {
-						let id = node.id;
-						let before = node.local_transform;
-						let cur = match which {
-							0 => {
-								let v = before.position();
-								[v.x, v.y, v.z]
-							}
-							1 => {
-								let v = before.rotation_degrees(RotationOrder::Xyz);
-								[v.x, v.y, v.z]
-							}
-							2 => {
-								let v = before.scale();
-								[v.x, v.y, v.z]
-							}
-							_ => {
-								let v = before.shear();
-								[v.x, v.y, v.z]
-							}
-						};
-						let next = if edit == VecEdit::Reset {
-							defaults
-						} else {
-							[cur[0] + delta[0], cur[1] + delta[1], cur[2] + delta[2]]
-						};
-						let v = Vec3 {
-							x: next[0],
-							y: next[1],
-							z: next[2],
-						};
-						match which {
-							0 => node.local_transform.set_position(v),
-							1 => node
-								.local_transform
-								.set_rotation_degrees(v, RotationOrder::Xyz),
-							2 => node.local_transform.set_scale(v),
-							_ => node.local_transform.set_shear(v),
+					1 => {
+						let v = primary_tr.rotation_degrees(RotationOrder::Xyz);
+						[v.x, v.y, v.z]
+					}
+					2 => {
+						let v = primary_tr.scale();
+						[v.x, v.y, v.z]
+					}
+					_ => {
+						let v = primary_tr.shear();
+						[v.x, v.y, v.z]
+					}
+				};
+				let mut channels = before_channels;
+				let edit = vec_row_ex(frame, label, label, &mut channels, speed, &defaults, ctx);
+				if edit != VecEdit::None {
+					let delta = [
+						channels[0] - before_channels[0],
+						channels[1] - before_channels[1],
+						channels[2] - before_channels[2],
+					];
+					let mut undo_list = Vec::with_capacity(nodes.len());
+					let mut redo_list = Vec::with_capacity(nodes.len());
+					for &idx in nodes {
+						// The stage container is a display marker — transforms
+						// don't apply to it.
+						if shared.is_stage_container(idx) {
+							continue;
 						}
-						undo_list.push((id, before));
-						redo_list.push((id, node.local_transform));
+						if let Some(node) = shared.view.asset.node_mut(idx) {
+							let id = node.id;
+							let before = node.local_transform;
+							let cur = match which {
+								0 => {
+									let v = before.position();
+									[v.x, v.y, v.z]
+								}
+								1 => {
+									let v = before.rotation_degrees(RotationOrder::Xyz);
+									[v.x, v.y, v.z]
+								}
+								2 => {
+									let v = before.scale();
+									[v.x, v.y, v.z]
+								}
+								_ => {
+									let v = before.shear();
+									[v.x, v.y, v.z]
+								}
+							};
+							let next = if edit == VecEdit::Reset {
+								defaults
+							} else {
+								[cur[0] + delta[0], cur[1] + delta[1], cur[2] + delta[2]]
+							};
+							let v = Vec3 {
+								x: next[0],
+								y: next[1],
+								z: next[2],
+							};
+							match which {
+								0 => node.local_transform.set_position(v),
+								1 => node
+									.local_transform
+									.set_rotation_degrees(v, RotationOrder::Xyz),
+								2 => node.local_transform.set_scale(v),
+								_ => node.local_transform.set_shear(v),
+							}
+							undo_list.push((id, before));
+							redo_list.push((id, node.local_transform));
+						}
+					}
+					multi_tr_edits.push((label.to_owned(), undo_list, redo_list));
+					changed = true;
+				}
+			}
+			let mut visible = nodes
+				.iter()
+				.all(|&i| shared.view.asset.scene().nodes[i].visible);
+			property_row(frame, "Visible", ctx, |frame, _| {
+				if frame.checkbox("##node-visible", &mut visible, ctx.font, ctx.font_size) {
+					let mut undo_list = Vec::with_capacity(nodes.len());
+					let mut redo_list = Vec::with_capacity(nodes.len());
+					for &idx in nodes {
+						let node = &shared.view.asset.scene().nodes[idx];
+						undo_list.push((node.id, node.visible));
+						redo_list.push((node.id, visible));
+					}
+					for &idx in nodes {
+						shared.view.asset.set_visible(idx, visible);
+					}
+					multi_vis_edit = Some((undo_list, redo_list));
+					changed = true;
+				}
+			});
+		});
+	}
+
+	let had_multi_tr = !multi_tr_edits.is_empty() && tab == SceneTab::Transform;
+	let has_stage = shared.level_stage.is_some();
+	if tab == SceneTab::Transform {
+		for (label, undo, redo) in multi_tr_edits {
+			// Staged prims take the edit in the layer; the scene nodes already
+			// carry the new local transforms.
+			let mut staged = Vec::new();
+			let mut undo_plain = Vec::new();
+			let mut redo_plain = Vec::new();
+			for ((id, before), (_, after)) in undo.iter().zip(redo.iter()) {
+				let path = has_stage
+					.then(|| {
+						shared
+							.node_index(*id)
+							.and_then(|index| shared.stage_path_for_node(index))
+					})
+					.flatten();
+				match path {
+					Some(path) => staged.push((path, *after)),
+					None => {
+						undo_plain.push((*id, *before));
+						redo_plain.push((*id, *after));
 					}
 				}
-				multi_tr_edits.push((label.to_owned(), undo_list, redo_list));
-				changed = true;
+			}
+			if !staged.is_empty() {
+				shared.write_stage_transforms(&staged)?;
+			}
+			if !undo_plain.is_empty() {
+				shared.record_edit(
+					&label,
+					merging,
+					JournalKind::MultiTransform,
+					JournalValue::MultiTransform(undo_plain),
+					JournalValue::MultiTransform(redo_plain),
+				);
 			}
 		}
-		let mut visible = nodes
-			.iter()
-			.all(|&i| shared.view.asset.scene().nodes[i].visible);
-		property_row(frame, "Visible", ctx, |frame, _| {
-			if frame.checkbox("##node-visible", &mut visible, ctx.font, ctx.font_size) {
-				let mut undo_list = Vec::with_capacity(nodes.len());
-				let mut redo_list = Vec::with_capacity(nodes.len());
-				for &idx in nodes {
-					let node = &shared.view.asset.scene().nodes[idx];
-					undo_list.push((node.id, node.visible));
-					redo_list.push((node.id, visible));
-				}
-				for &idx in nodes {
-					shared.view.asset.set_visible(idx, visible);
-				}
-				multi_vis_edit = Some((undo_list, redo_list));
-				changed = true;
-			}
-		});
-	});
-
-	let had_multi_tr = !multi_tr_edits.is_empty();
-	let has_stage = shared.level_stage.is_some();
-	for (label, undo, redo) in multi_tr_edits {
-		// Staged prims take the edit in the layer; the scene nodes already
-		// carry the new local transforms.
-		let mut staged = Vec::new();
-		let mut undo_plain = Vec::new();
-		let mut redo_plain = Vec::new();
-		for ((id, before), (_, after)) in undo.iter().zip(redo.iter()) {
-			let path = has_stage
-				.then(|| {
-					shared
-						.node_index(*id)
-						.and_then(|index| shared.stage_path_for_node(index))
-				})
-				.flatten();
-			match path {
-				Some(path) => staged.push((path, *after)),
-				None => {
-					undo_plain.push((*id, *before));
-					redo_plain.push((*id, *after));
-				}
-			}
+		if had_multi_tr {
+			shared.refresh_row_bounds();
 		}
-		if !staged.is_empty() {
-			shared.write_stage_transforms(&staged)?;
-		}
-		if !undo_plain.is_empty() {
+		if let Some((undo, redo)) = multi_vis_edit {
 			shared.record_edit(
-				&label,
+				"Visible",
 				merging,
-				JournalKind::MultiTransform,
-				JournalValue::MultiTransform(undo_plain),
-				JournalValue::MultiTransform(redo_plain),
+				JournalKind::MultiVisible,
+				JournalValue::MultiVisible(undo),
+				JournalValue::MultiVisible(redo),
 			);
 		}
 	}
-	if had_multi_tr {
-		shared.refresh_row_bounds();
-	}
-	if let Some((undo, redo)) = multi_vis_edit {
-		shared.record_edit(
-			"Visible",
-			merging,
-			JournalKind::MultiVisible,
-			JournalValue::MultiVisible(undo),
-			JournalValue::MultiVisible(redo),
-		);
+
+	// Joint card is shown ONLY when every selected node is a skeleton joint.
+	let joint_refs: Option<Vec<(usize, u32)>> = if tab != SceneTab::Transform {
+		None
+	} else {
+		nodes
+			.iter()
+			.map(|&i| {
+				shared
+					.view
+					.asset
+					.animation()
+					.joint_for_node(shared.view.asset.scene().nodes[i].id)
+			})
+			.collect()
+	};
+	if let Some(joint_refs) = joint_refs.filter(|refs| !refs.is_empty()) {
+		let skels = &shared.view.asset.animation().skeletons;
+		let (p_skel, p_joint) = joint_refs[joint_refs.len() - 1];
+		let skel_label = if joint_refs.iter().all(|&(skel, _)| skel == p_skel) {
+			skels
+				.get(p_skel)
+				.map(|s| s.skeleton.name().to_owned())
+				.unwrap_or_else(|| "Mixed".to_owned())
+		} else {
+			"Mixed".to_owned()
+		};
+		let p_unit = (skels.get(p_skel).map_or(1.0, |s| s.rest_scale) * 0.008).max(1.0e-6);
+		let mut radius = skels
+			.get(p_skel)
+			.and_then(|s| s.joint_display_radii.get(p_joint as usize))
+			.copied()
+			.unwrap_or(0.015)
+			/ p_unit;
+		section_card(frame, "joint", "Joint", true, ctx, |frame| {
+			text_ro_row(frame, "Skeleton", &skel_label, ctx);
+			let mut show_axes = shared.view.show_joint_axes;
+			property_row(frame, "Local Axes", ctx, |frame, _| {
+				if frame.checkbox("##joint-axes", &mut show_axes, ctx.font, ctx.font_size) {
+					shared.view.show_joint_axes = show_axes;
+					shared.view.dirty = true;
+				}
+			});
+			if scalar_row(
+				frame,
+				"##joint-radius",
+				"Radius",
+				&mut radius,
+				0.0,
+				5.0,
+				DEFAULT_JOINT_RADIUS,
+				ctx,
+			) {
+				let anim = shared.view.asset.animation_mut();
+				for &(skel, joint) in &joint_refs {
+					let unit = (anim.skeletons.get(skel).map_or(1.0, |s| s.rest_scale) * 0.008).max(1.0e-6);
+					if let Some(slot) = anim
+						.skeletons
+						.get_mut(skel)
+						.and_then(|s| s.joint_display_radii.get_mut(joint as usize))
+					{
+						*slot = radius * unit;
+					}
+				}
+				shared.view.dirty = true;
+			}
+		});
 	}
 
 	// Material card is shown ONLY when every selected node carries a SurfaceMaterial.
-	if has_material {
+	if tab == SceneTab::Material && has_material {
 		let mut mat_ids = Vec::new();
 		for &idx in nodes {
 			if let Some(mat_id) = shared.view.asset.scene().nodes[idx].material
@@ -1508,12 +2523,13 @@ fn draw_multi_node_inspector(
 			let mat_id = mat_ids[0];
 			let mut mat_edits = Vec::new();
 			if let Some(material) = shared.view.asset.material_mut(mat_id) {
-				section_card(frame, "material", "Material", true, ctx, |frame| {
+				section_card(frame, "material", "Node", true, ctx, |frame| {
 					text_ro_row(frame, "Name", &material.name, ctx);
-					if let Material::Surface(surface) = &mut material.data {
-						draw_surface_material_groups(frame, surface, &mut changed, &mut mat_edits, ctx);
-					}
+					text_ro_row(frame, "Type", "Surface Material", ctx);
 				});
+				if let Material::Surface(surface) = &mut material.data {
+					draw_surface_material_groups(frame, surface, &mut changed, &mut mat_edits, ctx);
+				}
 				for (label, undo, redo) in mat_edits {
 					shared.record_edit(
 						&label,
@@ -1544,10 +2560,11 @@ fn draw_multi_node_inspector(
 				let mut mat_edits = Vec::new();
 				let mut proxy_changed = false;
 				let mat_label = format!("{} materials", mat_ids.len());
-				section_card(frame, "material", "Material", true, ctx, |frame| {
+				section_card(frame, "material", "Node", true, ctx, |frame| {
 					text_ro_row(frame, "Name", &mat_label, ctx);
-					draw_surface_material_groups(frame, &mut proxy, &mut proxy_changed, &mut mat_edits, ctx);
+					text_ro_row(frame, "Type", "Surface Material", ctx);
 				});
+				draw_surface_material_groups(frame, &mut proxy, &mut proxy_changed, &mut mat_edits, ctx);
 				if proxy_changed {
 					let label = mat_edits
 						.last()
@@ -1602,7 +2619,7 @@ fn apply_surface_diff(
 	sync!(specular_ior);
 	sync!(specular_anisotropy);
 	sync!(specular_anisotropy_rotation);
-	sync!(specular_tint);
+	sync!(specular_color);
 	sync!(transmission_weight);
 	sync!(transmission_thickness);
 	sync!(transmission_color);
@@ -1794,10 +2811,10 @@ fn draw_surface_material_groups(
 			);
 			mat_color(
 				frame,
-				"Specular Tint",
+				"Specular Color",
 				surface,
-				|s| &mut s.specular_tint,
-				defs.specular_tint,
+				|s| &mut s.specular_color,
+				defs.specular_color,
 				changed,
 				edits,
 			);
@@ -2219,7 +3236,7 @@ fn draw_surface_material_groups(
 				surface.specular_ior = defs.specular_ior;
 				surface.specular_anisotropy = defs.specular_anisotropy;
 				surface.specular_anisotropy_rotation = defs.specular_anisotropy_rotation;
-				surface.specular_tint = defs.specular_tint;
+				surface.specular_color = defs.specular_color;
 			}
 			"Transmission" => {
 				surface.transmission_weight = defs.transmission_weight;
@@ -2252,6 +3269,7 @@ fn draw_surface_material_groups(
 				surface.alpha_cutoff = defs.alpha_cutoff;
 				surface.alpha_mode = defs.alpha_mode;
 				surface.unlit = defs.unlit;
+				surface.double_sided = defs.double_sided;
 			}
 			"UV" => {
 				surface.uv_scale = defs.uv_scale;
@@ -2626,7 +3644,7 @@ fn draw_camera_inspector(
 			aim_dist,
 			ctx,
 			SliderFlags::NONE,
-			Some(&mut shared.dof_picker),
+			Some(RowAffix::Picker(&mut shared.dof_picker)),
 		) {
 			shared.view.post.dof_focus_mode = DepthOfFieldFocusMode::Manual;
 			shared.view.post.dof_focus_distance = distance;
@@ -2811,6 +3829,7 @@ fn draw_renderer_inspector(
 						1.0,
 						defaults.ssr_max_roughness,
 					),
+					("Blur", |p| &mut p.ssr_blur, 0.0, 2.0, defaults.ssr_blur),
 				],
 			);
 		},
@@ -3047,50 +4066,84 @@ fn draw_renderer_inspector(
 			],
 		);
 	});
-	if !shared.view.supported_msaa.is_empty() {
-		section_card(frame, "rdr-msaa", "Anti-Aliasing", true, ctx, |frame| {
-			let preview = if shared.view.post.msaa_samples > 1 {
-				format!("{}x", shared.view.post.msaa_samples)
-			} else {
-				"Off".to_owned()
-			};
-			let supported = shared.view.supported_msaa.clone();
-			let mut picked: Option<u32> = None;
-			property_row(frame, "MSAA", ctx, |frame, vrect| {
-				frame.set_next_item_width(vrect.width());
-				frame.with_combo("##msaa", &preview, ctx.font, ctx.font_size, |frame| {
+	section_card(frame, "rdr-msaa", "Anti-Aliasing", true, ctx, |frame| {
+		let preview = if shared.view.post.taa {
+			"TAA".to_owned()
+		} else if shared.view.post.msaa_samples > 1 {
+			format!("{}x MSAA", shared.view.post.msaa_samples)
+		} else {
+			"Off".to_owned()
+		};
+		let supported = shared.view.supported_msaa.clone();
+		#[derive(Clone, Copy, PartialEq, Eq)]
+		enum AaPick {
+			Off,
+			Taa,
+			Msaa(u32),
+		}
+		let current = if shared.view.post.taa {
+			AaPick::Taa
+		} else if shared.view.post.msaa_samples > 1 {
+			AaPick::Msaa(shared.view.post.msaa_samples)
+		} else {
+			AaPick::Off
+		};
+		let mut picked: Option<AaPick> = None;
+		property_row(frame, "Method", ctx, |frame, vrect| {
+			frame.set_next_item_width(vrect.width());
+			frame.with_combo("##aa", &preview, ctx.font, ctx.font_size, |frame| {
+				if frame.selectable(
+					"Off",
+					current == AaPick::Off,
+					SelectableFlags::NONE,
+					[0.0; 2],
+					ctx.font,
+					ctx.font_size,
+				) {
+					picked = Some(AaPick::Off);
+				}
+				if frame.selectable(
+					"TAA",
+					current == AaPick::Taa,
+					SelectableFlags::NONE,
+					[0.0; 2],
+					ctx.font,
+					ctx.font_size,
+				) {
+					picked = Some(AaPick::Taa);
+				}
+				for &samples in &supported {
+					let item = format!("{samples}x MSAA");
 					if frame.selectable(
-						"Off",
-						shared.view.post.msaa_samples <= 1,
+						&item,
+						current == AaPick::Msaa(samples),
 						SelectableFlags::NONE,
 						[0.0; 2],
 						ctx.font,
 						ctx.font_size,
 					) {
-						picked = Some(1);
+						picked = Some(AaPick::Msaa(samples));
 					}
-					for &samples in &supported {
-						let item = format!("{samples}x");
-						if frame.selectable(
-							&item,
-							shared.view.post.msaa_samples == samples,
-							SelectableFlags::NONE,
-							[0.0; 2],
-							ctx.font,
-							ctx.font_size,
-						) {
-							picked = Some(samples);
-						}
-					}
-				});
+				}
 			});
-			if let Some(samples) = picked.filter(|&samples| samples != shared.view.post.msaa_samples) {
-				let before = shared.view.post;
-				shared.view.set_msaa_samples(samples);
-				record_post_change(shared, "MSAA", false, before);
-			}
 		});
-	}
+		if let Some(choice) = picked.filter(|&choice| choice != current) {
+			let before = shared.view.post;
+			match choice {
+				AaPick::Off => {
+					shared.view.set_taa_enabled(false);
+					shared.view.set_msaa_samples(1);
+				}
+				AaPick::Taa => {
+					shared.view.set_taa_enabled(true);
+				}
+				AaPick::Msaa(samples) => {
+					shared.view.set_msaa_samples(samples);
+				}
+			}
+			record_post_change(shared, "Anti-Aliasing", false, before);
+		}
+	});
 }
 
 type PostScalar = (
@@ -3657,7 +4710,7 @@ fn draw_environment_image(
 		PropCtxAction::None => {}
 	}
 	if open_dialog {
-		ui.request_file_dialog();
+		ui.request_file_dialog(FileDialogKind::Environment);
 	}
 	if commit_path {
 		let path = shared.environment_path.trim();

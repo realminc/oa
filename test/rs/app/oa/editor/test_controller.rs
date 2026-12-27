@@ -363,10 +363,10 @@ impl<'a> ModelMode<'a> {
 	) -> Result<()> {
 		self.host.render(ui, rect, config)
 	}
-	fn display_mode(&self) -> GlbDisplayMode {
+	fn display_mode(&self) -> SceneDisplayMode {
 		self.shared.borrow().view.display_mode
 	}
-	fn set_display_mode(&mut self, mode: GlbDisplayMode) {
+	fn set_display_mode(&mut self, mode: SceneDisplayMode) {
 		self.shared.borrow_mut().view.set_display_mode(mode);
 	}
 	fn undo_edit(&mut self) -> bool {
@@ -624,7 +624,7 @@ fn edit_journal_apply_restores_post_transform_visible_and_material() -> oa::Resu
 #[test]
 #[ignore = "requires a Vulkan graphics device"]
 fn imgui_model_button_uses_the_captured_release_and_displays_the_model() -> oa::Result<()> {
-	use self::{CameraNavigationConfig, GlbDisplayMode, InputEvent, PixelRect, Ui};
+	use self::{CameraNavigationConfig, InputEvent, PixelRect, SceneDisplayMode, Ui};
 	use oa::{DeviceSelection, Runtime, ViewerConfig};
 	use std::path::Path;
 
@@ -693,18 +693,18 @@ fn imgui_model_button_uses_the_captured_release_and_displays_the_model() -> oa::
 
 	let down = InputEvent::mouse_down(x, y, 1, 1, 0);
 	let up = InputEvent::mouse_up(x, y, 1, 0);
-	model.set_display_mode(GlbDisplayMode::Wireframe);
+	model.set_display_mode(SceneDisplayMode::Wireframe);
 	assert!(model.handle_event(&down, true)?);
 	assert!(model.handle_event(&InputEvent::mouse_up(300.0, y, 1, 0), true)?);
 	draw(&mut model, &mut ui)?;
 	draw(&mut model, &mut ui)?;
-	assert_eq!(model.display_mode(), GlbDisplayMode::Wireframe);
+	assert_eq!(model.display_mode(), SceneDisplayMode::Wireframe);
 	assert!(model.handle_event(&down, true)?);
 	assert!(model.handle_event(&up, true)?);
 	draw(&mut model, &mut ui)?;
-	assert_eq!(model.display_mode(), GlbDisplayMode::Wireframe);
+	assert_eq!(model.display_mode(), SceneDisplayMode::Wireframe);
 	draw(&mut model, &mut ui)?;
-	assert_eq!(model.display_mode(), GlbDisplayMode::Shaded);
+	assert_eq!(model.display_mode(), SceneDisplayMode::Shaded);
 	assert!(!model.shared.borrow().view.orbit.is_dragging());
 
 	// The real Editor overlay owns its press and sends a projection request
@@ -744,7 +744,7 @@ fn imgui_model_button_uses_the_captured_release_and_displays_the_model() -> oa::
 }
 
 fn assert_editor_renderer_defaults(view: &ModelView) {
-	assert_eq!(view.display_mode, GlbDisplayMode::Textured);
+	assert_eq!(view.display_mode, SceneDisplayMode::Textured);
 	assert!(view.studio.shadows && view.studio.shadows_in_preview);
 	assert!(view.post.ambient_occlusion);
 	assert!(view.post.enabled && view.post.tone_mapping);
@@ -941,7 +941,7 @@ fn imgui_viewport_toggles_flip_post_flags() -> oa::Result<()> {
 		.shared
 		.borrow_mut()
 		.view
-		.set_display_mode(GlbDisplayMode::Rendered);
+		.set_display_mode(SceneDisplayMode::Rendered);
 	draw(&mut model, &mut ui)?;
 	assert!(!model.shared.borrow().view.post.ssr);
 	click(&mut model, &mut ui, sr)?;
@@ -2212,7 +2212,7 @@ fn glb_dome_path_changes_rendered_lighting() -> Result<()> {
 	const HEIGHT: u32 = 580;
 	let viewport = content_rect(WIDTH, HEIGHT, 1.0);
 	let mut model = ModelMode::open(&runtime, &path, viewport, Default::default())?;
-	model.set_display_mode(oa::render::GlbDisplayMode::Rendered);
+	model.set_display_mode(oa::render::SceneDisplayMode::Rendered);
 	model.shared.borrow_mut().view.studio.env.intensity = 0.62;
 	let config = ViewerConfig::default();
 	let mut ui = Ui::init_with_style(&runtime, WIDTH, HEIGHT, config.style.clone())?;
@@ -2323,6 +2323,7 @@ fn outliner_rows_follow_expansion_and_kind_icons() {
 		cameras: Vec::new(),
 		lights: Vec::new(),
 		stage_root: None,
+		texture_paths: Vec::new(),
 	};
 	let mut rows = scene_rows(&scene);
 	// Depth-first emission keeps sibling order.
@@ -2622,16 +2623,29 @@ fn split_tab_node_restores_editor_panels_to_expected_slots() {
 }
 
 #[test]
-fn default_layout_includes_timeline_under_viewport() {
+fn default_layout_includes_shelf_and_timeline_under_viewport() {
 	let layout = crate::editor::default_layout();
+	let WorkspaceNode::Split {
+		direction: UiDirection::Column,
+		first: shelf_node,
+		second: body_node,
+		..
+	} = &layout
+	else {
+		panic!("default layout should split Shelf above workspace body");
+	};
+	assert!(matches!(
+		&**shelf_node,
+		WorkspaceNode::Tabs { tabs, .. } if tabs.as_slice() == [PANEL_SHELF]
+	));
 	let WorkspaceNode::Split {
 		direction: UiDirection::Row,
 		first: left,
 		second: right,
 		..
-	} = &layout
+	} = &**body_node
 	else {
-		panic!("default layout should be a row split");
+		panic!("workspace body should be a row split");
 	};
 	let WorkspaceNode::Split {
 		direction: UiDirection::Column,
@@ -2665,7 +2679,7 @@ fn default_layout_includes_timeline_under_viewport() {
 	));
 	assert!(matches!(
 		&**props_node,
-		WorkspaceNode::Tabs { tabs, .. } if tabs.as_slice() == [PANEL_PROPERTIES, PANEL_ANILM]
+		WorkspaceNode::Tabs { tabs, .. } if tabs.as_slice() == [PANEL_PROPERTIES, PANEL_ANILM, PANEL_NODE_EDITOR]
 	));
 }
 
@@ -2688,7 +2702,7 @@ fn viewport_shading_opens_at_the_button_edge_and_toggles_joints() -> Result<()> 
 			ui,
 			rect,
 			None,
-			GlbDisplayMode::Wireframe,
+			SceneDisplayMode::Wireframe,
 			&ScenePostConfig::default(),
 			1.0,
 			false,
@@ -2764,7 +2778,7 @@ fn viewport_tm_field_opens_operator_menu_and_picks() -> Result<()> {
 			ui,
 			rect,
 			None,
-			GlbDisplayMode::Rendered,
+			SceneDisplayMode::Rendered,
 			&ScenePostConfig::default(),
 			1.0,
 			false,
@@ -2926,7 +2940,7 @@ fn timeline_scrub_releases_shortcuts_but_frame_field_captures_text() -> Result<(
 		assert_eq!(model.shared.borrow().active_tool, tool);
 	}
 	shortcut(&mut model, Key::Num4)?;
-	assert_eq!(model.display_mode(), GlbDisplayMode::Wireframe);
+	assert_eq!(model.display_mode(), SceneDisplayMode::Wireframe);
 
 	click(&mut model, &mut ui, 25.0, 190.0)?; // Edit Animation Start.
 	assert!(ui.wants_text_input());
@@ -3951,7 +3965,7 @@ fn move_tool_prefers_joints_over_meshes_with_xray_off() -> Result<()> {
 		let rig_transform = &mut shared.view.asset.node_mut(rig).unwrap().local_transform;
 		rig_transform.set_position(rig_transform.position() + hit.point + direction * 0.1 - pelvis);
 		shared.view.asset.sync_skeletons_from_scene();
-		shared.view.show_joints = false;
+		shared.view.xray_joints = false;
 		shared.selected = ModelSelection::default();
 		joint
 	};
@@ -4093,7 +4107,7 @@ fn anilm_editor_creates_reuses_and_undoes_generated_skeletons() -> Result<()> {
 		assert_eq!(shared.view.asset.animation().skeletons.len(), 1);
 		assert_eq!(shared.view.asset.animation().clips.len(), 1);
 		assert_eq!(shared.view.asset.animation().clips[0].end_frame, 7);
-		assert!(shared.view.show_joints);
+		assert!(shared.view.xray_joints);
 		assert!(shared.view.playback.is_playing());
 	}
 
@@ -4964,8 +4978,9 @@ fn outliner_selection_tints_ancestors_and_leaf_guide_dot() -> oa::Result<()> {
 	};
 	// Emitted order: 3 viewport rows then scene rows
 	// [Root, Rotated, Overlap/0, Overlap/1, Mirrored, Overlap/0, Overlap/1*].
-	// Row tops measured at scale 1: Root=139, then +25 per row.
-	let band_mid = |pos: usize| 150 + 25 * (pos - 3);
+	// Offset row Y positions relative to the Outliner content rect top (was 28px before Shelf).
+	let y_shift = (model.shared.borrow().imgui_outliner.borrow().rect.y as usize).saturating_sub(28);
+	let band_mid = |pos: usize| y_shift + 150 + 25 * (pos - 3);
 	// Sample the empty gap between the Name text and the Type column.
 	let tinted = |pos: usize| {
 		let (r, _g, b) = px(1160, band_mid(pos));
@@ -4996,7 +5011,7 @@ fn outliner_selection_tints_ancestors_and_leaf_guide_dot() -> oa::Result<()> {
 	};
 	// Rotated is not the last child of Root, so its leaf children draw the
 	// continuation rail through the level-0 column.
-	let rail_px: usize = (985..991).map(|x| col_bright(x, 189)).sum();
+	let rail_px: usize = (985..991).map(|x| col_bright(x, y_shift + 189)).sum();
 	assert!(rail_px >= 15, "missing continuation rail, got {rail_px}px");
 	// Icons are the first cluster of >=3-bright columns spanning >=8 px —
 	// the ~4px leaf dot, 1px box edges, rails, stubs, and text stems all
@@ -5021,8 +5036,8 @@ fn outliner_selection_tints_ancestors_and_leaf_guide_dot() -> oa::Result<()> {
 	};
 	// Every row's icon sits one indicator step right of its level's guides, so
 	// a depth-1 leaf lands ~indent_step right of its depth-0 parent's icon.
-	let leaf_icon_x = icon_clusters(189)[0].0;
-	let parent_icon_x = icon_clusters(164)[0].0;
+	let leaf_icon_x = icon_clusters(y_shift + 189)[0].0;
+	let parent_icon_x = icon_clusters(y_shift + 164)[0].0;
 	let delta = leaf_icon_x as i32 - parent_icon_x as i32;
 	assert!(
 		(4..=20).contains(&delta),
@@ -5030,9 +5045,131 @@ fn outliner_selection_tints_ancestors_and_leaf_guide_dot() -> oa::Result<()> {
 	);
 	// The leaf's filled dot sits one indicator column (~12px) left of its icon.
 	let dot_px: usize = (leaf_icon_x.saturating_sub(11)..leaf_icon_x.saturating_sub(3))
-		.map(|x| col_bright(x, 189))
+		.map(|x| col_bright(x, y_shift + 189))
 		.sum();
 	assert!(dot_px >= 3, "missing leaf guide dot, got {dot_px}px");
+	ui.close()?;
+	model.close()
+}
+
+#[test]
+fn shelf_tabs_and_custom_pinning_work() {
+	use crate::editor::ui::pane::shelf::{ImguiShelf, ShelfCommand, ShelfTab};
+
+	let mut shelf = ImguiShelf::new();
+	assert_eq!(shelf.active_tab(), ShelfTab::PolyModeling);
+	assert!(shelf.show_labels());
+	assert!(!shelf.custom_items().is_empty());
+
+	shelf.set_active_tab(ShelfTab::Rendering);
+	assert_eq!(shelf.active_tab(), ShelfTab::Rendering);
+
+	let initial_len = shelf.custom_items().len();
+	shelf.pin_custom(ShelfCommand::CreateTorus);
+	assert_eq!(shelf.custom_items().len(), initial_len + 1);
+	// Pinning an already-pinned command is idempotent.
+	shelf.pin_custom(ShelfCommand::CreateTorus);
+	assert_eq!(shelf.custom_items().len(), initial_len + 1);
+
+	shelf.unpin_custom(ShelfCommand::CreateTorus);
+	assert_eq!(shelf.custom_items().len(), initial_len);
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn shelf_creates_primitives_lights_and_cameras_with_undo_redo() -> oa::Result<()> {
+	use crate::editor::ui::pane::shelf::ShelfCommand;
+	use oa::{DeviceSelection, Runtime, ViewerConfig};
+	use std::path::Path;
+
+	let device = std::env::var("OA_TEST_DEVICE_INDEX")
+		.ok()
+		.map(|index| DeviceSelection::Index(index.parse().expect("device index")))
+		.unwrap_or_default();
+	let runtime = Runtime::builder().devices(device).build()?;
+	let extent = PixelRect::new(0, 0, 800, 540);
+	let mut ui = Ui::init(&runtime, extent.w, extent.h)?;
+	let mut model = ModelMode::open(
+		&runtime,
+		Path::new(concat!(
+			env!("CARGO_MANIFEST_DIR"),
+			"/test/fixtures/render/static-inspection.glb"
+		)),
+		extent,
+		CameraNavigationConfig::default(),
+	)?;
+	let config = ViewerConfig::default();
+
+	let (base_nodes, base_meshes, base_mats, base_lights, base_cams) = {
+		let shared = model.shared.borrow();
+		let scene = shared.view.asset.scene();
+		(
+			scene.nodes.len(),
+			scene.meshes.len(),
+			scene.materials.len(),
+			scene.lights.len(),
+			scene.cameras.len(),
+		)
+	};
+
+	{
+		let mut shared = model.shared.borrow_mut();
+		for cmd in [
+			ShelfCommand::CreateSphere,
+			ShelfCommand::CreateCube,
+			ShelfCommand::CreateCylinder,
+			ShelfCommand::CreateCone,
+			ShelfCommand::CreateTorus,
+			ShelfCommand::CreatePlane,
+			ShelfCommand::CreateDirectionalLight,
+			ShelfCommand::CreatePointLight,
+			ShelfCommand::CreateSpotLight,
+			ShelfCommand::CreateCamera,
+		] {
+			shared.execute_shelf_command(cmd);
+		}
+		let scene = shared.view.asset.scene();
+		assert_eq!(scene.nodes.len(), base_nodes + 10);
+		assert_eq!(scene.meshes.len(), base_meshes + 6);
+		assert_eq!(
+			scene.materials.len(),
+			base_mats + 1,
+			"primitives should share one lambert1 material"
+		);
+		assert_eq!(scene.lights.len(), base_lights + 3);
+		assert_eq!(scene.cameras.len(), base_cams + 1);
+	}
+
+	// Render two frames so the Shelf, Outliner, and backface-culled primitives draw cleanly.
+	for _ in 0..2 {
+		ui.begin_frame(16.0);
+		model.render(&mut ui, extent, 1.0, &config)?;
+		ui.end_frame();
+		let _ = ui.render_rgba8()?;
+	}
+
+	// Undo all 10 creations, then redo one to verify CoW snapshot + GlbMaterial/GlbMeshShading parity.
+	{
+		let mut shared = model.shared.borrow_mut();
+		for _ in 0..10 {
+			assert!(shared.undo_edit());
+		}
+		let scene = shared.view.asset.scene();
+		assert_eq!(scene.nodes.len(), base_nodes);
+		assert_eq!(scene.meshes.len(), base_meshes);
+		assert_eq!(scene.materials.len(), base_mats);
+		assert_eq!(scene.lights.len(), base_lights);
+		assert_eq!(scene.cameras.len(), base_cams);
+		assert!(shared.redo_edit());
+		assert_eq!(shared.view.asset.scene().nodes.len(), base_nodes + 1);
+		assert_eq!(shared.view.asset.scene().meshes.len(), base_meshes + 1);
+	}
+
+	ui.begin_frame(16.0);
+	model.render(&mut ui, extent, 1.0, &config)?;
+	ui.end_frame();
+	let _ = ui.render_rgba8()?;
+
 	ui.close()?;
 	model.close()
 }

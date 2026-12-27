@@ -321,6 +321,7 @@ test_vk!(
 		};
 		let scene = oa::render::Scene {
 			stage_root: None,
+			texture_paths: Vec::new(),
 			default_camera: None,
 			meshes: vec![oa::render::SceneMesh {
 				id: mesh_id,
@@ -553,6 +554,7 @@ test_vk!(
 		};
 		let scene = oa::render::Scene {
 			stage_root: None,
+			texture_paths: Vec::new(),
 			default_camera: None,
 			meshes: vec![
 				oa::render::SceneMesh {
@@ -639,6 +641,7 @@ test_vk!(
 fn scene_validation_rejects_a_parent_cycle() {
 	let scene = oa::render::Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![],
 		materials: vec![],
@@ -812,6 +815,7 @@ test_vk!(
 		});
 		let mut scene = Scene {
 			stage_root: None,
+			texture_paths: Vec::new(),
 			default_camera: None,
 			meshes: vec![SceneMesh {
 				id: SceneMeshId(1),

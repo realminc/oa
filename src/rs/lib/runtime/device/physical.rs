@@ -63,6 +63,11 @@ pub(in crate::runtime) struct DevicePhysical {
 	pub(in crate::runtime) swapchain_supported: bool,
 	pub(in crate::runtime) calibrated_timestamps_khr: bool,
 	pub(in crate::runtime) calibrated_timestamps_ext: bool,
+	/// Optional PCIe `(domain, bus, device, function)` from `VK_EXT_pci_bus_info`.
+	pub(in crate::runtime) pcie_bus_info: Option<[u32; 4]>,
+	/// Host CPU NUMA node directly attached to this GPU's PCIe root complex,
+	/// when discoverable via Linux sysfs.
+	pub(in crate::runtime) pcie_numa_node: Option<u32>,
 	pub(in crate::runtime) video: VideoPhysicalCapabilities,
 	pub(in crate::runtime) features: DeviceFeatures,
 	pub(in crate::runtime) cooperative_matrix: CooperativeMatrixCapabilities,
@@ -365,6 +370,32 @@ impl DevicePhysical {
 			let video = query_video_capabilities(instance, handle, &queue_families)?;
 			let swapchain_supported =
 				has_device_extension(instance, handle, vk::KHR_SWAPCHAIN_EXTENSION_NAME)?;
+			let pci_bus_info_supported =
+				has_device_extension(instance, handle, vk::EXT_PCI_BUS_INFO_EXTENSION_NAME)?;
+			let pcie_bus_info = if pci_bus_info_supported {
+				let mut pci_props = vk::PhysicalDevicePCIBusInfoPropertiesEXT::new();
+				let mut pci_query = vk::PhysicalDeviceProperties2::new()
+					.push_next(&mut pci_props)
+					.map_err(Error::from)?;
+				// SAFETY: `VK_EXT_pci_bus_info` was advertised by `handle`.
+				unsafe {
+					instance
+						.raw()
+						.get_physical_device_properties2(handle, &mut pci_query)
+						.map_err(Error::from)?;
+				}
+				Some([
+					pci_props.pci_domain,
+					pci_props.pci_bus,
+					pci_props.pci_device,
+					pci_props.pci_function,
+				])
+			} else {
+				None
+			};
+			let pcie_numa_node = pcie_bus_info.and_then(|[d, b, dev, f]| {
+				crate::runtime::scheduler::topology::query_pcie_numa_node(d, b, dev, f)
+			});
 
 			// Exact selection includes software Vulkan, with the same capability
 			// admission as hardware. Automatic never silently falls back to CPU.
@@ -577,6 +608,8 @@ impl DevicePhysical {
 				swapchain_supported,
 				calibrated_timestamps_khr,
 				calibrated_timestamps_ext,
+				pcie_bus_info,
+				pcie_numa_node,
 				video,
 				features,
 				cooperative_matrix,

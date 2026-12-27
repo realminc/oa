@@ -94,6 +94,19 @@ impl WorkspaceNode {
 		}
 	}
 
+	/// Split where `first` opens at exactly its declared minimum extent.
+	///
+	/// The stored sentinel ratio (`-2.0`) resolves on the first layout pass to
+	/// the fraction giving `first` precisely `min_node_extent(first)` pixels,
+	/// after which it behaves like a normal draggable ratio.
+	pub fn split_min_first(
+		direction: UiDirection,
+		first: WorkspaceNode,
+		second: WorkspaceNode,
+	) -> Self {
+		Self::split(direction, -2.0, first, second)
+	}
+
 	/// Split where `second` opens at exactly its declared minimum extent.
 	///
 	/// The stored negative `ratio` is a startup sentinel: at the first layout
@@ -1339,10 +1352,16 @@ fn render_chrome_node(
 			let handle_size = (4.0 * pass.scale).round().max(2.0);
 			let min_first = min_node_extent(first, pass.items, *direction, pass.scale, handle_size);
 			let min_second = min_node_extent(second, pass.items, *direction, pass.scale, handle_size);
-			// A negative ratio is the `split_min_second` startup sentinel:
-			// resolve it once to the fraction that gives `second` its declared
+			// Negative ratios are startup sentinels (`-2.0` for `split_min_first`,
+			// `-1.0` for `split_min_second`): resolve once to the child's declared
 			// minimum extent, then treat it as an ordinary draggable ratio.
-			if *ratio < 0.0 {
+			if *ratio <= -1.5 {
+				let total = match axis {
+					SplitAxis::Horizontal => rect.w as f32,
+					SplitAxis::Vertical => rect.h as f32,
+				};
+				*ratio = min_first / (total - handle_size).max(1.0);
+			} else if *ratio < 0.0 {
 				let total = match axis {
 					SplitAxis::Horizontal => rect.w as f32,
 					SplitAxis::Vertical => rect.h as f32,
@@ -1392,7 +1411,7 @@ fn min_node_extent(
 				.map(|item| item.min_content_height())
 				.fold(0.0_f32, f32::max);
 			if max_content > 0.0 {
-				(bar_h + (max_content * scale).round()).max(default_min)
+				(bar_h + (max_content * scale).round()).max(bar_h + (24.0 * scale).round())
 			} else {
 				default_min
 			}

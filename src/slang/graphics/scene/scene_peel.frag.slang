@@ -40,14 +40,20 @@ void main(SurfaceVertexOutput input, bool front_face : SV_IsFrontFace
 #ifdef PEEL_MULTISAMPLE
 	float solid = solid_depth.Load(pixel, sample_index);
 	float previous = previous_depth.Load(pixel, sample_index);
+	// Evaluate depth at the exact MSAA sample location (Mesa ANV 26.3+ may
+	// interpolate FragCoord.z at pixel center even with SV_SampleIndex).
+	float3 sample_world = EvaluateAttributeAtSample(input.world_position, sample_index);
+	float4 sample_clip = mul(float4(sample_world, 1.0), pc.world_to_clip);
+	float depth = sample_clip.z / sample_clip.w;
+	float tolerance = max(depth * 9.53674316e-7, 1e-6);
 #else
 	float solid = solid_depth.Load(int3(pixel, 0));
 	float previous = previous_depth.Load(int3(pixel, 0));
-#endif
 	float depth = input.sv_position.z;
-	// Reserve a few D32 ULPs for fixed-function depth interpolation rounding.
+	// Reserve a few D32 ULPs for fixed-function depth interpolation rounding (Reverse-Z).
 	float tolerance = max(depth * 2.38418579e-7, 1e-10);
-	if (depth >= solid || (pc.peel_previous != 0 && depth <= previous + tolerance)) {
+#endif
+	if (depth <= solid || (pc.peel_previous != 0 && depth >= previous - tolerance)) {
 		discard;
 	}
 }

@@ -10,6 +10,7 @@ use std::{
 
 type Handle = *mut c_void;
 
+#[derive(Clone, Copy)]
 struct Api {
 	create_session: unsafe extern "C" fn(*const c_char) -> Handle,
 	destroy_session: unsafe extern "C" fn(Handle),
@@ -44,16 +45,15 @@ pub(in crate::runtime) enum SlangStage {
 pub(in crate::runtime) struct SlangCompiler {
 	api: Api,
 	session: NonNull<c_void>,
-	_library: libloading::Library,
+	_library: std::sync::Arc<libloading::Library>,
 	_thread: PhantomData<std::rc::Rc<()>>,
 	pub(in crate::runtime) version: String,
 }
 
-// SAFETY: the compiler is opened under the device `JitFusion` mutex, then
-// moved once into the single compile worker, which serializes every
-// subsequent Slang API call; no session or request object is ever used
-// concurrently. The retained library outlives all session/request owners
-// inside this value.
+// SAFETY: each `SlangCompiler` owns an exclusive Slang `SlangSession` handle
+// (`spCreateSession`) and shares only the immutable loaded library via `Arc`.
+// Once moved into a dedicated worker thread, all calls on that session are
+// strictly serialized on that worker; the `Arc<Library>` outlives all sessions.
 unsafe impl Send for SlangCompiler {}
 
 impl SlangCompiler {
@@ -221,9 +221,26 @@ impl SlangCompiler {
 		Ok(Self {
 			api,
 			session,
-			_library: library,
+			_library: std::sync::Arc::new(library),
 			_thread: PhantomData,
 			version,
+		})
+	}
+
+	/// Create an independent Slang compiler session sharing the already-loaded
+	/// library handle so multiple background E-core JIT workers can compile
+	/// shaders concurrently with zero lock contention or extra `dlopen`.
+	pub(in crate::runtime) fn clone_session(&self) -> Result<Self> {
+		// SAFETY: `self._library` stays alive through the cloned `Arc`;
+		// `spCreateSession` returns a fresh independent session handle.
+		let session = NonNull::new(unsafe { (self.api.create_session)(std::ptr::null()) })
+			.ok_or_else(|| jit_error("cannot create worker compiler session"))?;
+		Ok(Self {
+			api: self.api,
+			session,
+			_library: std::sync::Arc::clone(&self._library),
+			_thread: PhantomData,
+			version: self.version.clone(),
 		})
 	}
 
@@ -283,9 +300,17 @@ impl SlangCompiler {
 			(self.api.target_flags)(raw, 0, 1 << 10); // direct SPIR-V, no glslang
 			(self.api.set_opt_level)(raw, 2); // SLANG_OPTIMIZATION_LEVEL_HIGH (enables DCE)
 			let profile = (self.api.find_profile)(self.session.as_ptr(), c"glsl_460".as_ptr());
+			// Match build.rs: Slang lowers fragment `discard` to
+			// `OpDemoteToHelperInvocation` on SPIR-V 1.6 (requiring the optional
+			// Vulkan feature), while SPIR-V 1.5 lowers `discard` to core `OpKill`.
 			let capability = (self.api.find_capability)(
 				self.session.as_ptr(),
-				if bounded { c"spirv_1_5" } else { c"spirv_1_6" }.as_ptr(),
+				if bounded || stage == SlangStage::Fragment {
+					c"spirv_1_5"
+				} else {
+					c"spirv_1_6"
+				}
+				.as_ptr(),
 			);
 			if profile == 0 || capability == 0 {
 				return Err(jit_error("compiler lacks requested profile/capability"));

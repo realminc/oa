@@ -16,6 +16,8 @@
 //!
 //! Shading follows the OA material and lighting contracts.
 
+use std::sync::Arc;
+
 use crate::{Color, Error, Result};
 
 // ── Ids and handles ───────────────────────────────────────────────────────────
@@ -146,6 +148,42 @@ impl UnlitMaterial {
 	}
 }
 
+// ── MaterialShader ────────────────────────────────────────────────────────────
+
+/// Maximum number of graph-authored texture inputs admitted alongside the 10
+/// stock PBR texture slots (`tex_idx2.zw`, `tex_idx3.xyzw`, `tex_idx4.xyzw`).
+pub const MATERIAL_GRAPH_TEXTURE_SLOTS: usize = 10;
+
+/// One graph texture binding: scene handle plus color-space sampling mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MaterialGraphTexture {
+	pub handle: TextureHandle,
+	/// `true` for color/albedo/emission/tint maps (sRGB decode on sample);
+	/// `false` for linear data maps (roughness, metalness, normal, masks).
+	pub srgb: bool,
+}
+
+/// Graph-authored shader override for [`SurfaceMaterial`].
+///
+/// `statements` are emitted Slang statements assigning `material.<lobe>`
+/// fields, spliced into the `OA_MATERIAL_GRAPH` block of
+/// `surface.frag.slang`; the renderer JIT-specializes one fragment pipeline
+/// per unique statement body (content-keyed, `OA_JIT_GRAPHICS` gated) while
+/// the flat material record stays the CPU-visible fallback.
+///
+/// `textures` are graph image-node inputs. Slot *k* is admitted into
+/// material tex-idx slot `10 + k` (`tex_idx2.zw`, `tex_idx3.xyzw`,
+/// `tex_idx4.xyzw`); an unadmitted slot indexes the bindless white fallback.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaterialShader {
+	/// Emitted statement body (Slang), evaluated after `uv` is derived in
+	/// `surface.frag.slang` — may reference `material`, `oa_graph_mask`,
+	/// `oa_graph_normal`, `uv`, `input`, `material_textures`, and `pc`.
+	pub statements: Arc<str>,
+	/// Graph texture inputs, up to [`MATERIAL_GRAPH_TEXTURE_SLOTS`].
+	pub textures: [Option<MaterialGraphTexture>; MATERIAL_GRAPH_TEXTURE_SLOTS],
+}
+
 // ── SurfaceMaterial ───────────────────────────────────────────────────
 
 /// Metallic/roughness PBR material for scene geometry.
@@ -182,6 +220,14 @@ pub struct SurfaceMaterial {
 	pub diffuse_roughness: f32,
 	/// Optional ORM texture (R=occlusion, G=roughness, B=metalness).
 	pub orm_texture: Option<TextureHandle>,
+	/// Optional standalone roughness texture (linear R channel) when distinct
+	/// from a packed `orm_texture` (e.g. OpenUSD / Quixel assets).
+	pub roughness_texture: Option<TextureHandle>,
+	/// Optional standalone metalness texture (linear R channel) when distinct
+	/// from a packed `orm_texture` (e.g. OpenUSD / Quixel assets).
+	pub metalness_texture: Option<TextureHandle>,
+	/// Optional ambient occlusion texture (linear R channel).
+	pub occlusion_texture: Option<TextureHandle>,
 
 	// ── Normal ────────────────────────────────────────────────────────────────
 	/// Optional tangent-space normal texture (BC5 SNORM XY).
@@ -198,7 +244,7 @@ pub struct SurfaceMaterial {
 	/// Rotation from the material tangent in radians.
 	pub specular_anisotropy_rotation: f32,
 	/// Linear RGB tint applied to the specular F0. Default `[1, 1, 1]`.
-	pub specular_tint: [f32; 3],
+	pub specular_color: [f32; 3],
 
 	// ── Transmission ─────────────────────────────────────────────────────────
 	/// Mix weight of transmissive and opaque dielectric lighting in `[0, 1]`.
@@ -212,6 +258,10 @@ pub struct SurfaceMaterial {
 	/// walls and native volumes with zero distance use constant tint. Imported
 	/// glTF uses its authored surface tint and applies attenuation at nonzero distance.
 	pub transmission_depth: f32,
+	/// Optional transmission weight texture (linear R channel).
+	pub transmission_texture: Option<TextureHandle>,
+	/// Optional volume thickness texture (linear G channel, glTF `KHR_materials_volume`).
+	pub thickness_texture: Option<TextureHandle>,
 
 	// ── Emission ──────────────────────────────────────────────────────────────
 	/// Linear RGB emissive color. Default `[0, 0, 0]`.
@@ -230,6 +280,10 @@ pub struct SurfaceMaterial {
 	pub coat_ior: f32,
 	/// Linear RGB normal-incidence transmittance for a round trip through the coat.
 	pub coat_color: [f32; 3],
+	/// Optional clearcoat weight texture (linear R channel).
+	pub coat_weight_texture: Option<TextureHandle>,
+	/// Optional clearcoat roughness texture (linear G channel).
+	pub coat_roughness_texture: Option<TextureHandle>,
 	/// Optional separate tangent-space normal for the coat layer. Rendering is Planned.
 	pub coat_normal_texture: Option<TextureHandle>,
 
@@ -275,6 +329,18 @@ pub struct SurfaceMaterial {
 	pub uv_rotation: f32,
 	/// UV offset applied after scaling and rotation. Default `[0, 0]`.
 	pub uv_offset: [f32; 2],
+
+	// ── Graph shader override ─────────────────────────────────────────────────
+	/// Optional node-graph shader override (`MaterialShader`). When present,
+	/// the renderer JIT-specializes the surface fragment for this material;
+	/// the flat fields above remain the CPU-side fold and the no-JIT fallback.
+	/// Default `None`.
+	pub shader: Option<MaterialShader>,
+	/// Serialized node-graph source (`OAGRAPH1:` block) for round-trip
+	/// persistence through the `oa:materialGraph` USD attribute. The editor
+	/// rehydrates its document from this text and regenerates `shader`;
+	/// renderers ignore it. Default `None`.
+	pub graph: Option<Arc<str>>,
 }
 
 impl Default for SurfaceMaterial {
@@ -289,16 +355,21 @@ impl Default for SurfaceMaterial {
 			roughness: 0.5,
 			diffuse_roughness: 0.0,
 			orm_texture: None,
+			roughness_texture: None,
+			metalness_texture: None,
+			occlusion_texture: None,
 			normal_texture: None,
 			normal_scale: 1.0,
 			specular_ior: 1.5,
 			specular_anisotropy: 0.0,
 			specular_anisotropy_rotation: 0.0,
-			specular_tint: [1.0, 1.0, 1.0],
+			specular_color: [1.0, 1.0, 1.0],
 			transmission_weight: 0.0,
 			transmission_thickness: 0.0,
 			transmission_color: [1.0; 3],
 			transmission_depth: 0.0,
+			transmission_texture: None,
+			thickness_texture: None,
 			emission_color: [0.0, 0.0, 0.0],
 			emission_scale: 0.0,
 			emission_texture: None,
@@ -306,6 +377,8 @@ impl Default for SurfaceMaterial {
 			coat_roughness: 0.03,
 			coat_ior: 1.5,
 			coat_color: [1.0; 3],
+			coat_weight_texture: None,
+			coat_roughness_texture: None,
 			coat_normal_texture: None,
 			sheen_weight: 0.0,
 			sheen_color: [1.0, 1.0, 1.0],
@@ -322,6 +395,8 @@ impl Default for SurfaceMaterial {
 			uv_scale: [1.0, 1.0],
 			uv_rotation: 0.0,
 			uv_offset: [0.0, 0.0],
+			shader: None,
+			graph: None,
 		}
 	}
 }
@@ -335,8 +410,15 @@ impl SurfaceMaterial {
 		let texture_handles = [
 			self.base_color_texture,
 			self.orm_texture,
+			self.roughness_texture,
+			self.metalness_texture,
+			self.occlusion_texture,
 			self.normal_texture,
+			self.transmission_texture,
+			self.thickness_texture,
 			self.emission_texture,
+			self.coat_weight_texture,
+			self.coat_roughness_texture,
 			self.coat_normal_texture,
 			self.opacity_texture,
 		];
@@ -353,7 +435,7 @@ impl SurfaceMaterial {
 			|| self.specular_ior <= 0.0
 			|| !in_unit(self.specular_anisotropy)
 			|| !self.specular_anisotropy_rotation.is_finite()
-			|| !finite3(self.specular_tint)
+			|| !finite3(self.specular_color)
 			|| !in_unit(self.transmission_weight)
 			|| (self.transmission_weight > 0.0 && self.specular_ior < 1.0)
 			|| !self.transmission_thickness.is_finite()

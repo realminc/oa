@@ -587,3 +587,78 @@ fn meshdata_default_is_dirty() {
 	assert!(mesh.vertices.is_empty());
 	assert!(mesh.indices.is_empty());
 }
+
+// ── Procedural Maya-style polygon primitives ─────────────────────────────────
+
+#[test]
+fn procedural_primitives_have_outward_ccw_winding_and_valid_bounds() {
+	use oa::render::{
+		create_cone, create_cylinder, create_plane, create_poly_cube, create_sphere, create_torus,
+	};
+
+	let meshes = [
+		("cube", create_poly_cube(1.0).expect("poly cube")),
+		("plane", create_plane(2.0, 2.0, 4, 4).expect("plane")),
+		("sphere", create_sphere(0.5, 12, 20).expect("sphere")),
+		("cylinder", create_cylinder(0.5, 1.0, 20).expect("cylinder")),
+		("cone", create_cone(0.5, 1.0, 20).expect("cone")),
+		("torus", create_torus(0.5, 0.2, 20, 12).expect("torus")),
+	];
+	for (name, mesh) in meshes {
+		assert!(!mesh.vertices.is_empty(), "{name} should have vertices");
+		assert!(!mesh.indices.is_empty(), "{name} should have indices");
+		assert_eq!(
+			mesh.indices.len() % 3,
+			0,
+			"{name} index count divisible by 3"
+		);
+		assert!(!mesh.bounds_dirty, "{name} bounds must be computed");
+		assert!(mesh.bounds.min.x <= mesh.bounds.max.x);
+		assert!(mesh.bounds.min.y <= mesh.bounds.max.y);
+		assert!(mesh.bounds.min.z <= mesh.bounds.max.z);
+		for tri in mesh.indices.as_chunks::<3>().0 {
+			let v0 = &mesh.vertices[tri[0] as usize];
+			let v1 = &mesh.vertices[tri[1] as usize];
+			let v2 = &mesh.vertices[tri[2] as usize];
+			let e1 = v1.position - v0.position;
+			let e2 = v2.position - v0.position;
+			let face_n = e1.cross(e2);
+			let area2 = face_n.length();
+			if area2 < 1.0e-7 {
+				continue;
+			}
+			let avg_n = v0.normal + v1.normal + v2.normal;
+			assert!(
+				face_n.dot(avg_n) > 0.0,
+				"{name} triangle {:?} is not outward CCW (dot={})",
+				tri,
+				face_n.dot(avg_n)
+			);
+		}
+	}
+
+	assert_eq!(
+		create_poly_cube(0.0).unwrap_err().kind(),
+		ErrorKind::InvalidArgument
+	);
+	assert_eq!(
+		create_plane(1.0, 1.0, 0, 2).unwrap_err().kind(),
+		ErrorKind::InvalidArgument
+	);
+	assert_eq!(
+		create_sphere(0.5, 1, 8).unwrap_err().kind(),
+		ErrorKind::InvalidArgument
+	);
+	assert_eq!(
+		create_cylinder(0.5, -1.0, 12).unwrap_err().kind(),
+		ErrorKind::InvalidArgument
+	);
+	assert_eq!(
+		create_cone(0.5, 1.0, 2).unwrap_err().kind(),
+		ErrorKind::InvalidArgument
+	);
+	assert_eq!(
+		create_torus(0.5, 0.0, 12, 8).unwrap_err().kind(),
+		ErrorKind::InvalidArgument
+	);
+}

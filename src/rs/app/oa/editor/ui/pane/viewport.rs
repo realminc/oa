@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use oa::{
 	Error, InputEvent, InputEventKind, Key as InputKey, Result, Texture,
-	render::{Camera, GlbDisplayMode, SceneAnimation, ScenePostConfig, ToneMappingMode},
+	render::{Camera, SceneAnimation, SceneDisplayMode, ScenePostConfig, ToneMappingMode},
 	ui::imgui::{
 		Context, Dir, Display, Font, Key as WidgetKey, MouseCursor, Rect, RoundCorners,
 		SelectableFlags, SliderFlags, Style, TextFieldStyle, TextureId, hex_rgba,
@@ -31,14 +31,13 @@ const DISPLAY_FIRST: usize = 2;
 pub(in crate::editor) const LIGHT_FIRST: usize = DISPLAY_FIRST + DISPLAY_MODES.len();
 pub(in crate::editor) const EFFECT_FIRST: usize = LIGHT_FIRST + 3;
 pub(in crate::editor) const ISOLATE_INDEX: usize = EFFECT_FIRST + 5;
-pub(in crate::editor) const JOINTS_INDEX: usize = ISOLATE_INDEX + 1;
-const BUTTON_COUNT: usize = JOINTS_INDEX + 1;
+const BUTTON_COUNT: usize = ISOLATE_INDEX + 1;
 const SEPARATOR_COUNT: usize = 9;
 const TOOL_BUTTON_COUNT: usize = 5;
 
 #[derive(Default)]
 pub(in crate::editor) struct ImguiViewportAction {
-	pub(in crate::editor) display_mode: Option<GlbDisplayMode>,
+	pub(in crate::editor) display_mode: Option<SceneDisplayMode>,
 	pub(in crate::editor) camera: bool,
 	pub(in crate::editor) grid: bool,
 	pub(in crate::editor) use_all_lights: bool,
@@ -126,7 +125,7 @@ impl Toolbar {
 			(DISPLAY_FIRST + 1, [height; DISPLAY_MODES.len()].as_slice()),
 			(LIGHT_FIRST + 1, [height; 3].as_slice()),
 			(EFFECT_FIRST + 1, [height; 5].as_slice()),
-			(ISOLATE_INDEX + 1, [height; 2].as_slice()),
+			(ISOLATE_INDEX + 1, [height].as_slice()),
 			(BUTTON_COUNT + 1, [exposure_box_w].as_slice()),
 			(BUTTON_COUNT + 2, [sp_box_w].as_slice()),
 			(BUTTON_COUNT + 3, [tm_box_w].as_slice()),
@@ -271,7 +270,7 @@ pub(in crate::editor) struct ImguiViewport {
 	context: Context,
 	font: Option<BakedFont>,
 	pub(in crate::editor) toolbar: Toolbar,
-	msaa_available: bool,
+	_msaa_available: bool,
 	owns_press: bool,
 	text_input: WidgetTextInput,
 	sp_text: String,
@@ -295,7 +294,7 @@ impl ImguiViewport {
 			context: Context::new("Viewport"),
 			font: None,
 			toolbar: Toolbar::default(),
-			msaa_available,
+			_msaa_available: msaa_available,
 			owns_press: false,
 			text_input: WidgetTextInput::default(),
 			sp_text: String::from("100%"),
@@ -489,7 +488,7 @@ impl ImguiViewport {
 		ui: &mut Ui<'_>,
 		rect: PixelRect,
 		model: Option<&Texture>,
-		mode: GlbDisplayMode,
+		mode: SceneDisplayMode,
 		post: &ScenePostConfig,
 		resolved_exposure: f32,
 		camera_active: bool,
@@ -543,6 +542,10 @@ impl ImguiViewport {
 		let mut dark = Style::dark_modern().scaled(scale);
 		// The Shading dropdown reads as part of the toolbar button, not a window.
 		dark.colors.popup_bg = dark.colors.button;
+		// Neutral hovers, lifted to the grab greys so they read on the
+		// button-colored popup background.
+		dark.colors.header_hovered = hex_rgba(0x4F4F_4FFF);
+		dark.colors.header_active = hex_rgba(0x5A5A_5AFF);
 		let size = 12.0 * scale;
 		self.context.set_font_size(size);
 		self.context.set_style(dark.clone());
@@ -613,14 +616,15 @@ impl ImguiViewport {
 			let bounds = to_bounds(shading);
 			frame.filled_rect(bounds, atlas.white_texel(), colors[0]);
 			frame.with_menu_in_rect("Shading", bounds, atlas, size, |frame| {
-				let mut cull = backface_culling;
-				action.backface_culling = frame.checkbox("Backface Culling", &mut cull, atlas, size);
+				// menu_item rows (not bare checkboxes): full-row hover like the
+				// node palette, checkmark in the trailing column.
+				action.backface_culling =
+					frame.menu_item("Backface Culling", "", backface_culling, true, atlas, size);
 				frame.set_item_tooltip("Hide backfaces of single-sided opaque meshes.", atlas, size);
 				if has_skeletons {
-					let mut xray = joints_on;
-					action.joints = frame.checkbox("X-Ray Joints", &mut xray, atlas, size);
+					action.joints = frame.menu_item("X-Ray Joints", "", joints_on, true, atlas, size);
 					frame.set_item_tooltip(
-						"Show the full rig through meshes. When off, hovered and selected joints still appear.",
+						"Draw joints through scene geometry. When off, joints depth-sort like normal geometry.",
 						atlas,
 						size,
 					);
@@ -693,7 +697,7 @@ impl ImguiViewport {
 				action.display_mode = Some(*display_mode);
 			}
 		}
-		let rendered = mode == GlbDisplayMode::Rendered;
+		let rendered = mode == SceneDisplayMode::Rendered;
 		action.use_all_lights = button(
 			&mut frame,
 			self.toolbar.buttons[LIGHT_FIRST],
@@ -722,9 +726,9 @@ impl ImguiViewport {
 			&mut frame,
 			self.toolbar.buttons[EFFECT_FIRST],
 			"AA",
-			"Anti-Aliasing (MSAA)",
-			post.msaa_samples > 1,
-			self.msaa_available,
+			"Anti-Aliasing (TAA / MSAA)",
+			post.taa || post.msaa_samples > 1,
+			true,
 		);
 		action.ambient_occlusion = button(
 			&mut frame,
@@ -765,14 +769,6 @@ impl ImguiViewport {
 			"Isolate Selection",
 			isolate_on,
 			isolate_enabled,
-		);
-		action.joints |= button(
-			&mut frame,
-			self.toolbar.buttons[JOINTS_INDEX],
-			"J##joints",
-			"Toggle Full Joint Overlay (J)",
-			joints_on && has_skeletons,
-			has_skeletons,
 		);
 
 		for separator in self.toolbar.separators.into_iter().flatten() {

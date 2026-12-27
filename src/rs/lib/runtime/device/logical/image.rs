@@ -27,10 +27,14 @@ pub(crate) struct RenderTarget {
 	device: Arc<Device>,
 	pub(crate) color_image: vk::Image,
 	pub(crate) color_view: vk::ImageView,
+	pub(crate) color_supports_storage: bool,
 	color_allocation: Option<vk::mem::Allocation>,
 	pub(crate) hdr_image: vk::Image,
 	pub(crate) hdr_view: vk::ImageView,
 	pub(crate) hdr_sample_view: vk::ImageView,
+	/// Per-mip storage views for levels `1..hdr_mip_levels` (empty when the device
+	/// lacks formatless storage-image writes on `RENDER_HDR_FORMAT`).
+	pub(crate) hdr_mip_views: Vec<vk::ImageView>,
 	pub(crate) hdr_mip_levels: u32,
 	hdr_allocation: Option<vk::mem::Allocation>,
 	pub(crate) depth_image: vk::Image,
@@ -64,6 +68,8 @@ pub(crate) struct RenderTarget {
 	pub(crate) gbuffer_layout: vk::ImageLayout,
 	/// Lazy single-sample depth buffer for translucent draws consumed by DoF.
 	pub(crate) dof_depth: Option<RenderAttachment>,
+	/// Lazy full-res `R16G16_SFLOAT` per-object rigid + skinned motion vector buffer (Wave 4D).
+	pub(crate) velocity: Option<RenderAttachment>,
 	/// Lazy conservative min/max depth Hi-Z pyramid (`R32G32_SFLOAT`, full mip chain
 	/// from `(width/2).max(1) × (height/2).max(1)` down to `1×1`) used for
 	/// two-phase GPU occlusion culling (.y max) and Hi-Z SSR (.x min).
@@ -98,10 +104,18 @@ impl RenderTarget {
 				"sampleable D32 scene depth is required",
 			));
 		}
-		// Color: R8G8B8A8_UNORM — color attachment, transfer src, sampled
-		let color_usage = vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT
+		// Color: R8G8B8A8_UNORM — color attachment, transfer src, sampled, plus
+		// optional storage writes for full-res TAA compute resolve.
+		let color_supports_storage = device.optimal_format_supports(
+			RENDER_COLOR_FORMAT,
+			vk::FormatFeatureFlagBits::STORAGE_IMAGE_BIT,
+		);
+		let mut color_usage = vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT
 			| vk::ImageUsageFlagBits::TRANSFER_SRC_BIT
 			| vk::ImageUsageFlagBits::SAMPLED_BIT;
+		if color_supports_storage {
+			color_usage = color_usage | vk::ImageUsageFlagBits::STORAGE_BIT;
+		}
 		let (color_image, mut color_alloc) = alloc_image(
 			device,
 			width,
@@ -180,6 +194,9 @@ impl RenderTarget {
 		let mut hdr_usage = vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT
 			| vk::ImageUsageFlagBits::SAMPLED_BIT
 			| vk::ImageUsageFlagBits::TRANSFER_SRC_BIT;
+		let hdr_storage_req = vk::FormatFeatureFlagBits2::STORAGE_IMAGE_BIT
+			| vk::FormatFeatureFlagBits2::STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+		let hdr_storage_ok = device.optimal_format_supports2(RENDER_HDR_FORMAT, hdr_storage_req);
 		let hdr_mip_levels = if device.optimal_format_supports(
 			RENDER_HDR_FORMAT,
 			vk::FormatFeatureFlagBits::BLIT_SRC_BIT
@@ -187,6 +204,9 @@ impl RenderTarget {
 				| vk::FormatFeatureFlagBits::SAMPLED_IMAGE_FILTER_LINEAR_BIT,
 		) {
 			hdr_usage = hdr_usage | vk::ImageUsageFlagBits::TRANSFER_DST_BIT;
+			if hdr_storage_ok {
+				hdr_usage = hdr_usage | vk::ImageUsageFlagBits::STORAGE_BIT;
+			}
 			(width.max(height).ilog2() + 1).min(5)
 		} else {
 			1
@@ -371,14 +391,63 @@ impl RenderTarget {
 			}
 		};
 
+		let mut hdr_mip_views = Vec::new();
+		if hdr_storage_ok && hdr_mip_levels > 1 {
+			for level in 1..hdr_mip_levels {
+				let range = vk::ImageSubresourceRange::new()
+					.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+					.set_base_mip_level(level)
+					.set_level_count(1)
+					.set_layer_count(1);
+				let info = vk::ImageViewCreateInfo::new()
+					.set_image(hdr_image)
+					.set_view_type(vk::ImageViewType::_2D)
+					.set_format(RENDER_HDR_FORMAT)
+					.set_subresource_range(range);
+				match unsafe { device.raw().create_image_view(&info, None) } {
+					Ok(v) => hdr_mip_views.push(v),
+					Err(s) => {
+						unsafe {
+							for v in hdr_mip_views {
+								let _ = device.destroy_image_view(v, None);
+							}
+							device.destroy_image_view(hdr_sample_view, None)?;
+							device.destroy_image_view(hdr_view, None)?;
+							device
+								.allocator()
+								.with_allocator(|a| a.destroy_image(hdr_image, &mut hdr_alloc))??;
+							device.destroy_image_view(depth_view, None)?;
+							device
+								.allocator()
+								.with_allocator(|a| a.destroy_image(depth_image, &mut depth_alloc))??;
+							device.destroy_image_view(color_view, None)?;
+							device
+								.allocator()
+								.with_allocator(|a| a.destroy_image(color_image, &mut color_alloc))??;
+							device
+								.allocator()
+								.with_allocator(|a| a.destroy_buffer(readback, &mut readback_alloc))??;
+						}
+						return Err(Error::backend_failure(
+							"Vulkan",
+							"HDR mip storage image view creation",
+							s,
+						));
+					}
+				}
+			}
+		}
+
 		Ok(Self {
 			device: device.clone(),
 			color_image,
 			color_view,
+			color_supports_storage,
 			color_allocation: Some(color_alloc),
 			hdr_image,
 			hdr_view,
 			hdr_sample_view,
+			hdr_mip_views,
 			hdr_mip_levels,
 			hdr_allocation: Some(hdr_alloc),
 			depth_image,
@@ -398,6 +467,7 @@ impl RenderTarget {
 			gbuffer: None,
 			gbuffer_layout: vk::ImageLayout::UNDEFINED,
 			dof_depth: None,
+			velocity: None,
 			hiz: None,
 			post_compute: None,
 			pick: None,
@@ -482,6 +552,23 @@ impl RenderTarget {
 	pub(crate) fn ensure_peel_layer0_view(&mut self) -> Result<vk::ImageView> {
 		self.ensure_peel_depths(vk::SampleCountFlagBits::_1_BIT, 1)?;
 		Ok(self.peel_depths[0].view)
+	}
+
+	pub(crate) fn ensure_velocity(&mut self) -> Result<(vk::Image, vk::ImageView)> {
+		if let Some(vel) = &self.velocity {
+			return Ok((vel.image, vel.view));
+		}
+		let vel = RenderAttachment::new(
+			&self.device,
+			[self.width, self.height],
+			vk::SampleCountFlagBits::_1_BIT,
+			vk::Format::R16G16_SFLOAT,
+			vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		)?;
+		let pair = (vel.image, vel.view);
+		self.velocity = Some(vel);
+		Ok(pair)
 	}
 
 	pub(crate) fn ensure_gbuffer(&mut self) -> Result<[vk::ImageView; 2]> {
@@ -909,6 +996,9 @@ impl Drop for RenderTarget {
 					.allocator()
 					.with_allocator(|a| a.destroy_image(self.color_image, &mut alloc));
 			}
+			for &v in &self.hdr_mip_views {
+				let _ = self.device.destroy_image_view(v, None);
+			}
 			let _ = self.device.destroy_image_view(self.hdr_sample_view, None);
 			let _ = self.device.destroy_image_view(self.hdr_view, None);
 			if let Some(mut alloc) = self.hdr_allocation.take() {
@@ -1040,6 +1130,13 @@ impl Drop for HizPyramid {
 
 /// Half-resolution compute post-processing and bloom pyramid attachments
 /// lazily owned by a [`RenderTarget`].
+///
+/// The 8 screen-space post intermediates (`ss_a`, `ss_b`, `ssr_add`,
+/// `ssr_replace`, `dof_result`, `dof_coc`, `dof_tile_a`, `dof_tile_b`) are
+/// backed by a VMA-aliased [`TransientAttachmentPool`], automatically aliasing
+/// `ss_b` (lifetime passes 1..=2) with post-SS targets (passes 3..=5).
+/// Unsigned linear HDR targets (`bloom`, `ssr_replace`) use
+/// `B10G11R11_UFLOAT_PACK32` when formatless storage read/write is supported.
 pub(crate) struct PostComputeTargets {
 	device: Arc<Device>,
 	pub(crate) half_width: u32,
@@ -1052,15 +1149,17 @@ pub(crate) struct PostComputeTargets {
 	pub(crate) bloom_dims: Vec<[u32; 2]>,
 	pub(crate) bloom_mips: u32,
 	pub(crate) bloom_layout: vk::ImageLayout,
-	pub(crate) ss_a: RenderAttachment,
-	pub(crate) ss_b: RenderAttachment,
-	pub(crate) ssr_add: RenderAttachment,
-	pub(crate) ssr_replace: RenderAttachment,
-	pub(crate) dof_result: RenderAttachment,
-	pub(crate) dof_coc: RenderAttachment,
-	pub(crate) dof_tile_a: RenderAttachment,
-	pub(crate) dof_tile_b: RenderAttachment,
+	pub(in crate::runtime) fx_pool: TransientAttachmentPool,
 	pub(crate) fx_layout: vk::ImageLayout,
+	/// 32-byte `DEVICE_LOCAL` indirect dispatch arguments buffer:
+	/// offset 0 = DoF Mode 2 `[x, 1, 1]`, offset 16 = SSR Mode 1 `[x, 1, 1]`.
+	pub(crate) tile_indirect_buf: vk::Buffer,
+	tile_indirect_alloc: Option<vk::mem::Allocation>,
+	/// Compacted active tile coordinate worklist (`tx | (ty << 16)`):
+	/// `[0..dof_tiles)` for DoF 16×16 tiles, `[dof_tiles..)` for SSR 8×8 tiles.
+	pub(crate) active_tiles_buf: vk::Buffer,
+	active_tiles_alloc: Option<vk::mem::Allocation>,
+	pub(crate) active_tiles_bytes: u64,
 }
 
 impl PostComputeTargets {
@@ -1071,11 +1170,21 @@ impl PostComputeTargets {
 		let tile_height = half_height.div_ceil(16).max(1);
 		let bloom_mips = (half_width.max(half_height).ilog2() + 1).clamp(1, 4);
 		let usage = vk::ImageUsageFlagBits::STORAGE_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT;
+		let compact_hdr_req = vk::FormatFeatureFlagBits2::STORAGE_IMAGE_BIT
+			| vk::FormatFeatureFlagBits2::SAMPLED_IMAGE_FILTER_LINEAR_BIT
+			| vk::FormatFeatureFlagBits2::STORAGE_READ_WITHOUT_FORMAT_BIT
+			| vk::FormatFeatureFlagBits2::STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+		let compact_hdr_fmt =
+			if device.optimal_format_supports2(vk::Format::B10G11R11_UFLOAT_PACK32, compact_hdr_req) {
+				vk::Format::B10G11R11_UFLOAT_PACK32
+			} else {
+				vk::Format::R16G16B16A16_SFLOAT
+			};
 		let (bloom_image, mut bloom_alloc) = alloc_image(
 			device,
 			half_width,
 			half_height,
-			vk::Format::R16G16B16A16_SFLOAT,
+			compact_hdr_fmt,
 			usage,
 			vk::SampleCountFlagBits::_1_BIT,
 			bloom_mips,
@@ -1091,7 +1200,7 @@ impl PostComputeTargets {
 			let info = vk::ImageViewCreateInfo::new()
 				.set_image(bloom_image)
 				.set_view_type(vk::ImageViewType::_2D)
-				.set_format(vk::Format::R16G16B16A16_SFLOAT)
+				.set_format(compact_hdr_fmt)
 				.set_subresource_range(range);
 			match unsafe { device.raw().create_image_view(&info, None) } {
 				Ok(v) => {
@@ -1115,26 +1224,140 @@ impl PostComputeTargets {
 				}
 			}
 		}
-		let make_att = |extent, format| {
-			RenderAttachment::new(
-				device,
-				extent,
-				vk::SampleCountFlagBits::_1_BIT,
-				format,
-				usage,
-				vk::ImageAspectFlagBits::COLOR_BIT,
-			)
+		let spec = |w, h, format, first_pass, last_pass| TransientImageSpec {
+			width: w,
+			height: h,
+			format,
+			usage,
+			aspect: vk::ImageAspectFlagBits::COLOR_BIT,
+			mip_levels: 1,
+			samples: vk::SampleCountFlagBits::_1_BIT,
+			first_pass,
+			last_pass,
 		};
-		let half = [half_width, half_height];
-		let tiles = [tile_width, tile_height];
-		let ss_a = make_att(half, vk::Format::R16G16B16A16_SFLOAT)?;
-		let ss_b = make_att(half, vk::Format::R16G16B16A16_SFLOAT)?;
-		let ssr_add = make_att(half, vk::Format::R16G16B16A16_SFLOAT)?;
-		let ssr_replace = make_att(half, vk::Format::R16G16B16A16_SFLOAT)?;
-		let dof_result = make_att(half, vk::Format::R16G16B16A16_SFLOAT)?;
-		let dof_coc = make_att(half, vk::Format::R16G16_SFLOAT)?;
-		let dof_tile_a = make_att(tiles, vk::Format::R16G16_SFLOAT)?;
-		let dof_tile_b = make_att(tiles, vk::Format::R16G16_SFLOAT)?;
+		let specs = [
+			// 0: ss_a (SSAO/SSGI output -> scene_post)
+			spec(
+				half_width,
+				half_height,
+				vk::Format::R16G16B16A16_SFLOAT,
+				0,
+				5,
+			),
+			// 1: ss_b (bilateral blur scratch only -> disjoint from passes 3..=5)
+			spec(
+				half_width,
+				half_height,
+				vk::Format::R16G16B16A16_SFLOAT,
+				1,
+				2,
+			),
+			// 2: ssr_add (SSR output -> scene_post)
+			spec(
+				half_width,
+				half_height,
+				vk::Format::R16G16B16A16_SFLOAT,
+				3,
+				5,
+			),
+			// 3: ssr_replace (unsigned RGB -> scene_post)
+			spec(half_width, half_height, compact_hdr_fmt, 3, 5),
+			// 4: dof_result (DoF gather output -> scene_post; aliases ss_b)
+			spec(
+				half_width,
+				half_height,
+				vk::Format::R16G16B16A16_SFLOAT,
+				4,
+				5,
+			),
+			// 5: dof_coc (DoF CoC -> scene_post)
+			spec(half_width, half_height, vk::Format::R16G16_SFLOAT, 4, 5),
+			// 6: dof_tile_a (DoF Mode 0->1 scratch)
+			spec(tile_width, tile_height, vk::Format::R16G16_SFLOAT, 4, 4),
+			// 7: dof_tile_b (DoF Mode 1->2 scratch)
+			spec(tile_width, tile_height, vk::Format::R16G16_SFLOAT, 4, 4),
+		];
+		let fx_pool = match TransientAttachmentPool::new(device, &specs) {
+			Ok(pool) => pool,
+			Err(err) => {
+				unsafe {
+					for v in bloom_mip_views {
+						let _ = device.destroy_image_view(v, None);
+					}
+					let _ = device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(bloom_image, &mut bloom_alloc));
+				}
+				return Err(err);
+			}
+		};
+		let ssr_tile_w = half_width.div_ceil(8).max(1);
+		let ssr_tile_h = half_height.div_ceil(8).max(1);
+		let total_tile_entries = u64::from(tile_width) * u64::from(tile_height)
+			+ u64::from(ssr_tile_w) * u64::from(ssr_tile_h);
+		let active_tiles_bytes = (total_tile_entries * 4).max(16);
+		let dev_alloc_info = vk::mem::AllocationCreateInfo::new()
+			.set_usage(vk::mem::MemoryUsage::PreferDevice)
+			.set_required_flags(vk::MemoryPropertyFlagBits::DEVICE_LOCAL_BIT);
+		let ind_info = vk::BufferCreateInfo::new()
+			.set_size(32)
+			.set_usage(
+				vk::BufferUsageFlagBits::STORAGE_BUFFER_BIT
+					| vk::BufferUsageFlagBits::INDIRECT_BUFFER_BIT
+					| vk::BufferUsageFlagBits::TRANSFER_DST_BIT,
+			)
+			.set_sharing_mode(vk::SharingMode::EXCLUSIVE);
+		let (tile_indirect_buf, mut tile_indirect_alloc) = match unsafe {
+			device
+				.allocator()
+				.with_allocator(|a| a.create_buffer_with_options(&ind_info, &dev_alloc_info))
+		} {
+			Ok(Ok(pair)) => pair,
+			Ok(Err(s)) | Err(s) => {
+				unsafe {
+					for v in bloom_mip_views {
+						let _ = device.destroy_image_view(v, None);
+					}
+					let _ = device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(bloom_image, &mut bloom_alloc));
+				}
+				return Err(Error::backend_failure(
+					"Vulkan",
+					"post-compute tile indirect buffer creation",
+					s,
+				));
+			}
+		};
+		let tiles_info = vk::BufferCreateInfo::new()
+			.set_size(active_tiles_bytes)
+			.set_usage(vk::BufferUsageFlagBits::STORAGE_BUFFER_BIT)
+			.set_sharing_mode(vk::SharingMode::EXCLUSIVE);
+		let (active_tiles_buf, active_tiles_alloc) = match unsafe {
+			device
+				.allocator()
+				.with_allocator(|a| a.create_buffer_with_options(&tiles_info, &dev_alloc_info))
+		} {
+			Ok(Ok(pair)) => pair,
+			Ok(Err(s)) | Err(s) => {
+				unsafe {
+					let _ = device
+						.allocator()
+						.with_allocator(|a| a.destroy_buffer(tile_indirect_buf, &mut tile_indirect_alloc));
+					for v in bloom_mip_views {
+						let _ = device.destroy_image_view(v, None);
+					}
+					let _ = device
+						.allocator()
+						.with_allocator(|a| a.destroy_image(bloom_image, &mut bloom_alloc));
+				}
+				return Err(Error::backend_failure(
+					"Vulkan",
+					"post-compute active tiles buffer creation",
+					s,
+				));
+			}
+		};
 		Ok(Self {
 			device: device.clone(),
 			half_width,
@@ -1147,15 +1370,233 @@ impl PostComputeTargets {
 			bloom_dims,
 			bloom_mips,
 			bloom_layout: vk::ImageLayout::UNDEFINED,
-			ss_a,
-			ss_b,
-			ssr_add,
-			ssr_replace,
-			dof_result,
-			dof_coc,
-			dof_tile_a,
-			dof_tile_b,
+			fx_pool,
 			fx_layout: vk::ImageLayout::UNDEFINED,
+			tile_indirect_buf,
+			tile_indirect_alloc: Some(tile_indirect_alloc),
+			active_tiles_buf,
+			active_tiles_alloc: Some(active_tiles_alloc),
+			active_tiles_bytes,
+		})
+	}
+
+	pub(crate) fn fx_images(&self) -> [vk::Image; 8] {
+		std::array::from_fn(|i| self.fx_pool.attachment(i).0)
+	}
+
+	pub(crate) fn fx_views(&self) -> [vk::ImageView; 8] {
+		std::array::from_fn(|i| self.fx_pool.attachment(i).1)
+	}
+
+	pub(crate) fn post_resolve_views(&self) -> [vk::ImageView; 6] {
+		[
+			self.bloom_mip_views[0],
+			self.fx_pool.attachment(0).1,
+			self.fx_pool.attachment(2).1,
+			self.fx_pool.attachment(3).1,
+			self.fx_pool.attachment(4).1,
+			self.fx_pool.attachment(5).1,
+		]
+	}
+}
+
+/// One ping-pong bank of half-resolution persistent temporal history targets:
+/// `[depth (R32F), ss (RGBA16F), ssr_add (RGBA16F), ssr_rep (B10G11R11/RGBA16F)]`.
+pub(crate) struct TemporalHistoryBank {
+	pub(crate) images: [vk::Image; 4],
+	pub(crate) views: [vk::ImageView; 4],
+	allocations: [Option<vk::mem::Allocation>; 4],
+}
+
+/// Persistent 2-bank ping-pong temporal history for half-res SSAO/SSGI + Hi-Z SSR
+/// denoising (Wave 4A). Owned by `RendererState` and lazily allocated/resized.
+pub(crate) struct TemporalHistoryTargets {
+	device: Arc<Device>,
+	pub(crate) half_width: u32,
+	pub(crate) half_height: u32,
+	pub(crate) banks: [TemporalHistoryBank; 2],
+}
+
+impl TemporalHistoryTargets {
+	pub(crate) fn new(device: &Arc<Device>, half_width: u32, half_height: u32) -> Result<Self> {
+		let usage = vk::ImageUsageFlagBits::STORAGE_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT;
+		let compact_hdr_req = vk::FormatFeatureFlagBits2::STORAGE_IMAGE_BIT
+			| vk::FormatFeatureFlagBits2::SAMPLED_IMAGE_FILTER_LINEAR_BIT
+			| vk::FormatFeatureFlagBits2::STORAGE_READ_WITHOUT_FORMAT_BIT
+			| vk::FormatFeatureFlagBits2::STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+		let compact_hdr_fmt =
+			if device.optimal_format_supports2(vk::Format::B10G11R11_UFLOAT_PACK32, compact_hdr_req) {
+				vk::Format::B10G11R11_UFLOAT_PACK32
+			} else {
+				vk::Format::R16G16B16A16_SFLOAT
+			};
+		let formats = [
+			vk::Format::R32_SFLOAT,
+			vk::Format::R16G16B16A16_SFLOAT,
+			vk::Format::R16G16B16A16_SFLOAT,
+			compact_hdr_fmt,
+		];
+		let create_bank = || -> Result<TemporalHistoryBank> {
+			let mut images = [vk::Image::default(); 4];
+			let mut views = [vk::ImageView::default(); 4];
+			let mut allocations: [Option<vk::mem::Allocation>; 4] = [None, None, None, None];
+			for i in 0..4 {
+				let (img, alloc) = match alloc_image(
+					device,
+					half_width,
+					half_height,
+					formats[i],
+					usage,
+					vk::SampleCountFlagBits::_1_BIT,
+					1,
+				) {
+					Ok(pair) => pair,
+					Err(err) => {
+						unsafe {
+							for j in 0..i {
+								let _ = device.destroy_image_view(views[j], None);
+								if let Some(mut a) = allocations[j].take() {
+									let _ = device
+										.allocator()
+										.with_allocator(|al| al.destroy_image(images[j], &mut a));
+								}
+							}
+						}
+						return Err(err);
+					}
+				};
+				let range = vk::ImageSubresourceRange::new()
+					.set_aspect_mask(vk::ImageAspectFlagBits::COLOR_BIT)
+					.set_level_count(1)
+					.set_layer_count(1);
+				let info = vk::ImageViewCreateInfo::new()
+					.set_image(img)
+					.set_view_type(vk::ImageViewType::_2D)
+					.set_format(formats[i])
+					.set_subresource_range(range);
+				let view = match unsafe { device.raw().create_image_view(&info, None) } {
+					Ok(v) => v,
+					Err(s) => {
+						let mut alloc = alloc;
+						unsafe {
+							let _ = device
+								.allocator()
+								.with_allocator(|al| al.destroy_image(img, &mut alloc));
+							for j in 0..i {
+								let _ = device.destroy_image_view(views[j], None);
+								if let Some(mut a) = allocations[j].take() {
+									let _ = device
+										.allocator()
+										.with_allocator(|al| al.destroy_image(images[j], &mut a));
+								}
+							}
+						}
+						return Err(Error::backend_failure(
+							"Vulkan",
+							"temporal history image view creation",
+							s,
+						));
+					}
+				};
+				images[i] = img;
+				views[i] = view;
+				allocations[i] = Some(alloc);
+			}
+			Ok(TemporalHistoryBank {
+				images,
+				views,
+				allocations,
+			})
+		};
+		let bank0 = create_bank()?;
+		let bank1 = match create_bank() {
+			Ok(b) => b,
+			Err(err) => {
+				let mut b0 = bank0;
+				unsafe {
+					for i in 0..4 {
+						let _ = device.destroy_image_view(b0.views[i], None);
+						if let Some(mut a) = b0.allocations[i].take() {
+							let _ = device
+								.allocator()
+								.with_allocator(|al| al.destroy_image(b0.images[i], &mut a));
+						}
+					}
+				}
+				return Err(err);
+			}
+		};
+		Ok(Self {
+			device: device.clone(),
+			half_width,
+			half_height,
+			banks: [bank0, bank1],
+		})
+	}
+}
+
+impl Drop for TemporalHistoryTargets {
+	fn drop(&mut self) {
+		unsafe {
+			for bank in &mut self.banks {
+				for i in 0..4 {
+					let _ = self.device.destroy_image_view(bank.views[i], None);
+					if let Some(mut a) = bank.allocations[i].take() {
+						let _ = self
+							.device
+							.allocator()
+							.with_allocator(|al| al.destroy_image(bank.images[i], &mut a));
+					}
+				}
+			}
+		}
+	}
+}
+
+/// Persistent full-resolution staging color + 2-bank ping-pong `RGBA16F` history
+/// for Halton-jittered Temporal Anti-Aliasing (Wave 4B). Owned by `RendererState`
+/// and lazily allocated only when `ScenePostConfig::taa` is enabled.
+pub(crate) struct TaaHistoryTargets {
+	pub(crate) width: u32,
+	pub(crate) height: u32,
+	pub(crate) staging_color: RenderAttachment,
+	pub(crate) history: [RenderAttachment; 2],
+}
+
+impl TaaHistoryTargets {
+	pub(crate) fn new(device: &Arc<Device>, width: u32, height: u32) -> Result<Self> {
+		let staging_color = RenderAttachment::new(
+			device,
+			[width, height],
+			vk::SampleCountFlagBits::_1_BIT,
+			RENDER_COLOR_FORMAT,
+			vk::ImageUsageFlagBits::COLOR_ATTACHMENT_BIT
+				| vk::ImageUsageFlagBits::STORAGE_BIT
+				| vk::ImageUsageFlagBits::SAMPLED_BIT,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		)?;
+		let history_usage = vk::ImageUsageFlagBits::STORAGE_BIT | vk::ImageUsageFlagBits::SAMPLED_BIT;
+		let history0 = RenderAttachment::new(
+			device,
+			[width, height],
+			vk::SampleCountFlagBits::_1_BIT,
+			vk::Format::R16G16B16A16_SFLOAT,
+			history_usage,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		)?;
+		let history1 = RenderAttachment::new(
+			device,
+			[width, height],
+			vk::SampleCountFlagBits::_1_BIT,
+			vk::Format::R16G16B16A16_SFLOAT,
+			history_usage,
+			vk::ImageAspectFlagBits::COLOR_BIT,
+		)?;
+		Ok(Self {
+			width,
+			height,
+			staging_color,
+			history: [history0, history1],
 		})
 	}
 }
@@ -1171,6 +1612,18 @@ impl Drop for PostComputeTargets {
 					.device
 					.allocator()
 					.with_allocator(|a| a.destroy_image(self.bloom_image, &mut alloc));
+			}
+			if let Some(mut alloc) = self.active_tiles_alloc.take() {
+				let _ = self
+					.device
+					.allocator()
+					.with_allocator(|a| a.destroy_buffer(self.active_tiles_buf, &mut alloc));
+			}
+			if let Some(mut alloc) = self.tile_indirect_alloc.take() {
+				let _ = self
+					.device
+					.allocator()
+					.with_allocator(|a| a.destroy_buffer(self.tile_indirect_buf, &mut alloc));
 			}
 		}
 	}

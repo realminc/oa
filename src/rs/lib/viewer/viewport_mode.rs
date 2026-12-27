@@ -18,9 +18,9 @@ use crate::{
 		InputModifiers, Key,
 	},
 	render::{
-		Aabb, Camera, CameraProjection, EnvironmentLight, EnvironmentLightType, GlbDisplayMode,
-		GlbScene, RenderFrame, Renderer, RendererConfig, Scene, SceneCamera, SceneGridConfig,
-		SceneLight, ScenePostConfig, SceneProjection, load_glb, load_gltf, load_usd, load_usd_preview,
+		Aabb, Camera, CameraProjection, EnvironmentLight, EnvironmentLightType, RenderFrame, Renderer,
+		RendererConfig, Scene, SceneCamera, SceneDisplayMode, SceneGridConfig, SceneLight, SceneModel,
+		ScenePostConfig, SceneProjection, load_glb, load_gltf, load_usd, load_usd_preview,
 		renderer::SceneSelectionHighlight,
 	},
 	ui::{PixelRect, Ui, UiStyle, imgui::BakedFont},
@@ -133,23 +133,23 @@ const OA_CLEAR_COLOR: Color = Color {
 	a: 0.0,
 };
 
-pub const DISPLAY_MODES: [(Key, GlbDisplayMode, &str, &str); 4] = [
+pub const DISPLAY_MODES: [(Key, SceneDisplayMode, &str, &str); 4] = [
 	(
 		Key::Num4,
-		GlbDisplayMode::Wireframe,
+		SceneDisplayMode::Wireframe,
 		"Wireframe",
 		"Wireframe (4)",
 	),
-	(Key::Num5, GlbDisplayMode::Shaded, "Shaded", "Shaded (5)"),
+	(Key::Num5, SceneDisplayMode::Shaded, "Shaded", "Shaded (5)"),
 	(
 		Key::Num6,
-		GlbDisplayMode::Textured,
+		SceneDisplayMode::Textured,
 		"Textured",
 		"Textured (6)",
 	),
 	(
 		Key::Num7,
-		GlbDisplayMode::Rendered,
+		SceneDisplayMode::Rendered,
 		"Rendered",
 		"Rendered (7)",
 	),
@@ -277,11 +277,11 @@ pub struct ViewportHighlights {
 
 /// Uploaded model and the inputs needed to render and present it.
 pub struct ModelView {
-	pub asset: GlbScene,
+	pub asset: SceneModel,
 	pub orbit: Orbit,
 	pub bounds: Aabb,
 	frame: Option<RenderFrame>,
-	pub display_mode: GlbDisplayMode,
+	pub display_mode: SceneDisplayMode,
 	config: ViewerConfig,
 	grid: SceneGridConfig,
 	pub post: ScenePostConfig,
@@ -290,12 +290,17 @@ pub struct ModelView {
 	/// back for the toolbar's live EV readout; `1.0` before the first frame.
 	pub resolved_exposure: f32,
 	default_msaa_samples: u32,
+	last_aa_taa: bool,
 	pub supported_msaa: Vec<u32>,
 	/// Map sizes that fit a four-cascade atlas on the selected device.
 	pub supported_shadow_map_resolutions: Vec<ShadowMapResolution>,
 	pub studio: StudioLighting,
 	pub viewport_rect: PixelRect,
 	pub dirty: bool,
+	/// Remaining Halton sub-pixel frames to converge after the last dirty edit
+	/// when TAA is enabled, so idle viewports settle to 8× temporal supersampling
+	/// before parking.
+	taa_converge_remaining: u8,
 	preview_asset_changed: bool,
 	last_isolated_nodes: Vec<usize>,
 	pub screen_percentage: u32,
@@ -304,25 +309,32 @@ pub struct ModelView {
 	last_config_grid: bool,
 	/// Live animation transport and dual-range timeline state.
 	pub playback: PlaybackState,
-	/// Whether Unreal/Maya 3D skeletal joint display is enabled.
-	pub show_joints: bool,
+	/// Whether skeleton joints draw through scene geometry (x-ray). When
+	/// off, joints render depth-sorted like normal geometry.
+	pub xray_joints: bool,
 	/// Whether single-sided opaque surfaces cull backfaces (Maya-style
 	/// viewport shading override; defaults to enabled).
 	pub backface_culling: bool,
 	/// Whether Local Rotation Axes (LRA) are drawn on all skeleton joints.
 	pub show_joint_axes: bool,
-	/// Uniform display radius within each skeleton (`1.0` default; `0.0`
-	/// uses per-joint proportions from the rest pose).
-	pub joint_radius: f32,
 	last_playback_tick: Instant,
 	preview_overlay_ctx: RefCell<ImguiContext>,
 	preview_overlay_font: RefCell<Option<BakedFont>>,
 }
 
 impl ModelView {
+	/// Mark that scene meshes or materials changed in-place (e.g. primitive
+	/// creation from the Editor Shelf or Undo/Redo) so the viewport renderer
+	/// expands vertex/index/material budgets before the next frame.
+	#[doc(hidden)]
+	pub fn mark_asset_geometry_changed(&mut self) {
+		self.preview_asset_changed = true;
+		self.dirty = true;
+	}
+
 	/// Replace the evaluated preview without changing the current camera.
 	#[doc(hidden)]
-	pub fn replace_preview_asset(&mut self, asset: GlbScene) {
+	pub fn replace_preview_asset(&mut self, asset: SceneModel) {
 		let mut bounds = None;
 		for row in scene_node_info(asset.scene())
 			.iter()
@@ -386,7 +398,7 @@ impl ModelView {
 			&& !event.shift()
 			&& let Some((_, mode, _, _)) = DISPLAY_MODES.iter().find(|entry| entry.0 == event.key)
 		{
-			if *mode == GlbDisplayMode::Rendered && self.display_mode == *mode {
+			if *mode == SceneDisplayMode::Rendered && self.display_mode == *mode {
 				self.post.enabled = !self.post.enabled;
 				self.dirty = true;
 			} else {
@@ -413,7 +425,7 @@ impl ModelView {
 					&& !event.shift()
 					&& self.asset.animation().has_skeletons() =>
 			{
-				self.show_joints = !self.show_joints;
+				self.xray_joints = !self.xray_joints;
 				self.dirty = true;
 			}
 			_ => {}
@@ -540,9 +552,33 @@ impl ModelView {
 			self.default_msaa_samples = last_enabled;
 		}
 		self.post.msaa_samples = count;
+		if count > 1 {
+			self.post.taa = false;
+			self.last_aa_taa = false;
+		}
 	}
 
-	pub fn set_display_mode(&mut self, mode: GlbDisplayMode) {
+	pub fn set_taa_enabled(&mut self, enabled: bool) {
+		self.post.taa = enabled;
+		if enabled {
+			self.post.msaa_samples = 1;
+			self.last_aa_taa = true;
+		}
+	}
+
+	pub fn toggle_anti_aliasing(&mut self) {
+		if self.post.taa || self.post.msaa_samples > 1 {
+			self.last_aa_taa = self.post.taa;
+			self.post.taa = false;
+			self.set_msaa_samples(1);
+		} else if self.last_aa_taa || self.default_msaa_samples <= 1 {
+			self.set_taa_enabled(true);
+		} else {
+			self.set_msaa_samples(self.default_msaa_samples);
+		}
+	}
+
+	pub fn set_display_mode(&mut self, mode: SceneDisplayMode) {
 		if self.display_mode != mode {
 			self.display_mode = mode;
 			self.dirty = true;
@@ -562,8 +598,7 @@ impl ModelView {
 		if let Some(frame) = &self.frame {
 			ui.premultiplied_image_at(frame.color(), rect)?;
 		}
-		if self.show_joints
-			&& self.asset.animation().has_skeletons()
+		if self.asset.animation().has_skeletons()
 			&& !self
 				.frame
 				.as_ref()
@@ -598,7 +633,6 @@ impl ModelView {
 		let mut frame = ctx.frame(display, clip);
 		let mut opts = SkeletonOverlayOptions::new();
 		opts.show_joint_axes = self.show_joint_axes;
-		opts.uniform_radius = (self.joint_radius > 0.0).then_some(self.joint_radius);
 		draw_skeletons(
 			&mut frame,
 			white,
@@ -1259,7 +1293,7 @@ impl<'runtime> ModelMode<'runtime> {
 			path,
 			viewport,
 			navigation,
-			GlbDisplayMode::Textured,
+			SceneDisplayMode::Textured,
 			create,
 		)
 	}
@@ -1289,11 +1323,11 @@ impl<'runtime> ModelMode<'runtime> {
 		};
 		Self::from_asset(
 			runtime,
-			crate::render::GlbAsset::empty(),
+			crate::render::SceneAsset::empty(),
 			default_bounds,
 			viewport,
 			navigation,
-			GlbDisplayMode::Textured,
+			SceneDisplayMode::Textured,
 			create,
 		)
 	}
@@ -1303,7 +1337,7 @@ impl<'runtime> ModelMode<'runtime> {
 		path: &Path,
 		viewport: PixelRect,
 		navigation: CameraNavigationConfig,
-		display_mode: GlbDisplayMode,
+		display_mode: SceneDisplayMode,
 		create: Option<&dyn Fn(ModelView) -> Box<dyn ModelWorkspace>>,
 	) -> Result<Self> {
 		let host = match path.extension().and_then(|ext| ext.to_str()) {
@@ -1362,11 +1396,11 @@ impl<'runtime> ModelMode<'runtime> {
 
 	fn from_asset(
 		runtime: &'runtime Runtime,
-		host: crate::render::GlbAsset,
+		host: crate::render::SceneAsset,
 		bounds: Aabb,
 		viewport: PixelRect,
 		navigation: CameraNavigationConfig,
-		display_mode: GlbDisplayMode,
+		display_mode: SceneDisplayMode,
 		create: Option<&dyn Fn(ModelView) -> Box<dyn ModelWorkspace>>,
 	) -> Result<Self> {
 		let scene = host.scene();
@@ -1517,11 +1551,13 @@ impl<'runtime> ModelMode<'runtime> {
 			},
 			resolved_exposure: 1.0,
 			default_msaa_samples,
+			last_aa_taa: false,
 			supported_msaa,
 			supported_shadow_map_resolutions,
 			studio,
 			viewport_rect: viewport,
 			dirty: true,
+			taa_converge_remaining: 0,
 			preview_asset_changed: false,
 			last_isolated_nodes: Vec::new(),
 			screen_percentage: SCREEN_PERCENTAGE_MAX,
@@ -1529,10 +1565,9 @@ impl<'runtime> ModelMode<'runtime> {
 			grid_toggle_pending: false,
 			last_config_grid: ViewerConfig::default().show_canvas_grid,
 			playback,
-			show_joints: has_skeletons,
+			xray_joints: has_skeletons,
 			backface_culling: true,
 			show_joint_axes: false,
-			joint_radius: DEFAULT_JOINT_RADIUS,
 			last_playback_tick: Instant::now(),
 			preview_overlay_ctx: RefCell::new(ImguiContext::new("ModelSkeletonOverlay")),
 			preview_overlay_font: RefCell::new(None),
@@ -1586,11 +1621,16 @@ impl<'runtime> ModelMode<'runtime> {
 						.iter()
 						.any(|node| node.mesh.0 != 0 && node.material.is_none()),
 				);
-			desired.max_vertex_count = desired.max_vertex_count.max(vertices);
-			desired.max_index_count = desired.max_index_count.max(indices);
-			desired.max_materials_per_scene = desired
-				.max_materials_per_scene
-				.max(materials.clamp(1, 1024) as u32);
+			if vertices > desired.max_vertex_count {
+				desired.max_vertex_count = vertices.saturating_mul(2).max(4096);
+			}
+			if indices > desired.max_index_count {
+				desired.max_index_count = indices.saturating_mul(2).max(16_384);
+			}
+			let needed_mats = materials.clamp(1, 1024) as u32;
+			if needed_mats > desired.max_materials_per_scene {
+				desired.max_materials_per_scene = needed_mats.saturating_mul(2).clamp(1, 1024);
+			}
 		}
 		let capacity_changed = config.max_vertex_count != desired.max_vertex_count
 			|| config.max_index_count != desired.max_index_count
@@ -1620,7 +1660,11 @@ impl<'runtime> ModelMode<'runtime> {
 			shared.last_isolated_nodes = isolated_nodes.clone();
 			shared.dirty = true;
 		}
-		if !shared.dirty {
+		if self.runtime.has_ready_graphics_jit() {
+			shared.dirty = true;
+		}
+		let converging_taa = !shared.dirty && shared.post.taa && shared.taa_converge_remaining > 0;
+		if !shared.dirty && !converging_taa {
 			return Ok(());
 		}
 		// Non-destructive Isolate Selection: compute a per-node visibility mask
@@ -1679,12 +1723,11 @@ impl<'runtime> ModelMode<'runtime> {
 			&& (shared.studio.env.kind != EnvironmentLightType::Image || shared.studio.has_environment());
 		let skeleton_overlay = if shared.asset.animation().has_skeletons() {
 			let mut opts = SkeletonOverlayOptions::new();
-			opts.highlighted_only = !shared.show_joints;
 			opts.selected_nodes = &highlights.selected;
 			opts.primary_node = highlights.primary;
 			opts.hovered_node = highlights.hovered.first().copied();
 			opts.show_joint_axes = shared.show_joint_axes;
-			opts.uniform_radius = (shared.joint_radius > 0.0).then_some(shared.joint_radius);
+			opts.xray = shared.xray_joints;
 			build_skeleton_overlay_payload(shared.asset.animation(), &shared.orbit.camera, 1.0, opts)
 		} else {
 			None
@@ -1697,6 +1740,7 @@ impl<'runtime> ModelMode<'runtime> {
 		{
 			shared.frame = None;
 			shared.dirty = false;
+			shared.taa_converge_remaining = 0;
 			return Ok(());
 		}
 		// Keep the newest request pending while the current scene frame is
@@ -1745,7 +1789,12 @@ impl<'runtime> ModelMode<'runtime> {
 				(-shared.resolved_exposure.log2()).clamp(EXPOSURE_EV_MIN, EXPOSURE_EV_MAX);
 		}
 		shared.frame = Some(self.renderer.submit_frame()?);
-		shared.dirty = false;
+		if shared.dirty {
+			shared.dirty = false;
+			shared.taa_converge_remaining = if shared.post.taa { 7 } else { 0 };
+		} else if shared.taa_converge_remaining > 0 {
+			shared.taa_converge_remaining -= 1;
+		}
 		Ok(())
 	}
 
@@ -1760,11 +1809,11 @@ impl<'runtime> ModelMode<'runtime> {
 				.is_some_and(|(button, _)| button != event.button)
 	}
 
-	pub(super) fn display_mode(&self) -> GlbDisplayMode {
+	pub(super) fn display_mode(&self) -> SceneDisplayMode {
 		self.content.view().display_mode
 	}
 
-	pub(super) fn set_display_mode(&mut self, mode: GlbDisplayMode) {
+	pub(super) fn set_display_mode(&mut self, mode: SceneDisplayMode) {
 		self.content.view().set_display_mode(mode);
 	}
 
@@ -1783,6 +1832,8 @@ impl<'runtime> ModelMode<'runtime> {
 	pub(super) fn is_idle(&self) -> bool {
 		let view = self.content.view();
 		!view.dirty
+			&& !(view.post.taa && view.taa_converge_remaining > 0)
+			&& !self.runtime.has_pending_graphics_jit()
 			&& !view.playback.is_playing()
 			&& view.orbit.anim.is_none()
 			&& view.orbit.drag_gesture.is_none()
@@ -2249,7 +2300,7 @@ pub(super) fn screenshot(
 		path,
 		PixelRect::new(0, 0, width, height),
 		CameraNavigationConfig::default(),
-		GlbDisplayMode::BaseColor,
+		SceneDisplayMode::BaseColor,
 		None,
 	)?;
 	model.content.view().playback.set_playing(false);

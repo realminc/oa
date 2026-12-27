@@ -144,6 +144,10 @@ const RENDER_SURFACE_VERT: &str = "src/slang/graphics/material/surface.vert.slan
 const RENDER_SCENE_INSTANCES_COMP: &str = "src/slang/graphics/scene/scene_instances.comp.slang";
 const RENDER_SCENE_SKINNING_COMP: &str = "src/slang/graphics/scene/scene_skinning.comp.slang";
 const RENDER_SCENE_HIZ_COMP: &str = "src/slang/graphics/scene/scene_hiz.comp.slang";
+const RENDER_SCENE_HDR_MIPS_COMP: &str = "src/slang/graphics/scene/scene_hdr_mips.comp.slang";
+const RENDER_SCENE_LIGHT_GRID_COMP: &str = "src/slang/graphics/scene/scene_light_grid.comp.slang";
+const RENDER_SCENE_TEMPORAL_COMP: &str = "src/slang/graphics/scene/scene_temporal.comp.slang";
+const RENDER_SCENE_TAA_COMP: &str = "src/slang/graphics/scene/scene_taa.comp.slang";
 const RENDER_SCENE_CULL_COMP: &str = "src/slang/graphics/scene/scene_cull.comp.slang";
 const RENDER_SCENE_EXPOSURE_HIST_COMP: &str =
 	"src/slang/graphics/scene/scene_exposure_hist.comp.slang";
@@ -164,12 +168,15 @@ const RENDER_SCENE_GRID_VERT: &str = "src/slang/graphics/scene/scene_grid.vert.s
 const RENDER_SCENE_GRID_FRAG: &str = "src/slang/graphics/scene/scene_grid.frag.slang";
 const RENDER_SCENE_POST_VERT: &str = "src/slang/graphics/scene/scene_post.vert.slang";
 const RENDER_SCENE_POST_FRAG: &str = "src/slang/graphics/scene/scene_post.frag.slang";
+const RENDER_SCENE_POST_COMP: &str = "src/slang/graphics/scene/scene_post.comp.slang";
 const UI_CANVAS_GRID_VERT: &str = "src/slang/ui/canvas_grid.vert.slang";
 const UI_CANVAS_GRID_FRAG: &str = "src/slang/ui/canvas_grid.frag.slang";
 const RENDER_SURFACE_MATERIAL: &str = "src/slang/graphics/material/surface_material.slang";
 const RENDER_SCENE_SHADOW_FRAG: &str = "src/slang/graphics/scene/scene_shadow.frag.slang";
 const RENDER_SELECTION_MASK_FRAG: &str = "src/slang/graphics/scene/selection_mask.frag.slang";
 const RENDER_SCENE_PICK_FRAG: &str = "src/slang/graphics/scene/scene_pick.frag.slang";
+const RENDER_SCENE_VELOCITY_VERT: &str = "src/slang/graphics/scene/scene_velocity.vert.slang";
+const RENDER_SCENE_VELOCITY_FRAG: &str = "src/slang/graphics/scene/scene_velocity.frag.slang";
 const RENDER_SCENE_OVERLAY_VERT: &str = "src/slang/graphics/scene/scene_overlay.vert.slang";
 const RENDER_SCENE_OVERLAY_FRAG: &str = "src/slang/graphics/scene/scene_overlay.frag.slang";
 const RENDER_SCENE_GBUFFER_FRAG: &str = "src/slang/graphics/scene/scene_gbuffer.frag.slang";
@@ -267,6 +274,10 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		RENDER_SCENE_INSTANCES_COMP,
 		RENDER_SCENE_SKINNING_COMP,
 		RENDER_SCENE_HIZ_COMP,
+		RENDER_SCENE_HDR_MIPS_COMP,
+		RENDER_SCENE_LIGHT_GRID_COMP,
+		RENDER_SCENE_TEMPORAL_COMP,
+		RENDER_SCENE_TAA_COMP,
 		RENDER_SCENE_CULL_COMP,
 		RENDER_SCENE_EXPOSURE_HIST_COMP,
 		RENDER_SCENE_EXPOSURE_ADAPT_COMP,
@@ -285,6 +296,8 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		RENDER_SCENE_SHADOW_FRAG,
 		RENDER_SELECTION_MASK_FRAG,
 		RENDER_SCENE_PICK_FRAG,
+		RENDER_SCENE_VELOCITY_VERT,
+		RENDER_SCENE_VELOCITY_FRAG,
 		RENDER_SCENE_OVERLAY_VERT,
 		RENDER_SCENE_OVERLAY_FRAG,
 		RENDER_SCENE_GBUFFER_FRAG,
@@ -294,6 +307,7 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		RENDER_SCENE_GRID_FRAG,
 		RENDER_SCENE_POST_VERT,
 		RENDER_SCENE_POST_FRAG,
+		RENDER_SCENE_POST_COMP,
 		"src/slang/graphics/common/spatial_dither.slang",
 		UI_CANVAS_GRID_VERT,
 		UI_CANVAS_GRID_FRAG,
@@ -754,6 +768,30 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		&render_build,
 	)?;
 	build_graphics_shader(
+		"scene_hdr_mips_comp",
+		RENDER_SCENE_HDR_MIPS_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_light_grid_comp",
+		RENDER_SCENE_LIGHT_GRID_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_temporal_comp",
+		RENDER_SCENE_TEMPORAL_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_taa_comp",
+		RENDER_SCENE_TAA_COMP,
+		"compute",
+		&render_build,
+	)?;
+	build_graphics_shader(
 		"scene_cull_comp",
 		RENDER_SCENE_CULL_COMP,
 		"compute",
@@ -844,6 +882,32 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		Some("SURFACE_MRT_GBUFFER"),
 		&render_build,
 	)?;
+	// Self-contained flattened source for OA DNA background JIT
+	// specialization of `surface.frag.slang` — editor node-graph materials
+	// splice emitted statements at the `@@OA_MATERIAL_GRAPH@@` marker.
+	{
+		let mut flattened = String::new();
+		for path in [
+			"src/slang/graphics/material/material_common.slang",
+			"src/slang/graphics/material/surface_push.slang",
+			RENDER_BRDF,
+			RENDER_LIGHTS,
+			RENDER_KEY_SHADOW,
+			RENDER_SURFACE_MATERIAL,
+			RENDER_SURFACE_FRAG,
+		] {
+			let body = fs::read_to_string(path)?;
+			for line in body.lines() {
+				if line.trim_start().starts_with("#include ") {
+					continue;
+				}
+				flattened.push_str(line);
+				flattened.push('\n');
+			}
+			flattened.push('\n');
+		}
+		fs::write(output_directory.join("surface_jit_source.slang"), flattened)?;
+	}
 	build_graphics_shader(
 		"scene_shadow_frag",
 		RENDER_SCENE_SHADOW_FRAG,
@@ -859,6 +923,18 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 	build_graphics_shader(
 		"scene_pick_frag",
 		RENDER_SCENE_PICK_FRAG,
+		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_velocity_vert",
+		RENDER_SCENE_VELOCITY_VERT,
+		"vertex",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_velocity_frag",
+		RENDER_SCENE_VELOCITY_FRAG,
 		"fragment",
 		&render_build,
 	)?;
@@ -922,6 +998,12 @@ fn build_shaders() -> Result<(), Box<dyn std::error::Error>> {
 		"scene_post_frag",
 		RENDER_SCENE_POST_FRAG,
 		"fragment",
+		&render_build,
+	)?;
+	build_graphics_shader(
+		"scene_post_comp",
+		RENDER_SCENE_POST_COMP,
+		"compute",
 		&render_build,
 	)?;
 	// Emit a self-contained flattened Slang source for OA DNA background JIT
@@ -1224,7 +1306,8 @@ fn build_graphics_shader_variant(
 	} else {
 		build.spirv_capability
 	};
-	let output = Command::new(build.slangc)
+	let mut cmd = Command::new(build.slangc);
+	cmd
 		.arg(source)
 		.args(define.map(|name| format!("-D{name}=1")))
 		.args([
@@ -1238,6 +1321,21 @@ fn build_graphics_shader_variant(
 			"glsl_460",
 			"-capability",
 			spirv_capability,
+		]);
+	if stage == "compute" {
+		cmd.args([
+			"-capability",
+			"spvGroupNonUniform",
+			"-capability",
+			"spvGroupNonUniformVote",
+			"-capability",
+			"spvGroupNonUniformBallot",
+			"-capability",
+			"spvGroupNonUniformArithmetic",
+		]);
+	}
+	let output = cmd
+		.args([
 			"-fvk-use-entrypoint-name",
 			"-warnings-as-errors",
 			"all",

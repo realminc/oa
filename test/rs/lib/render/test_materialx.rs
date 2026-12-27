@@ -29,7 +29,7 @@ fn materialx_openpbr_defaults_apply_to_unconnected_inputs() -> oa::Result<()> {
 			diffuse_roughness: 0.0,
 			specular_ior: 1.5,
 			specular_anisotropy: 0.0,
-			specular_tint: [1.0; 3],
+			specular_color: [1.0; 3],
 			transmission_weight: 0.0,
 			transmission_color: [1.0; 3],
 			emission_color: [1.0; 3],
@@ -83,7 +83,7 @@ fn materialx_authored_surface_maps_into_oa_and_round_trips() -> oa::Result<()> {
 		base_color: [0.12, 0.4, 0.7],
 		metalness: 0.6,
 		diffuse_roughness: 0.14,
-		specular_tint: [0.1, 0.2, 0.3],
+		specular_color: [0.1, 0.2, 0.3],
 		roughness: 0.28,
 		specular_ior: 1.4,
 		specular_anisotropy: 0.3,
@@ -216,4 +216,90 @@ fn materialx_rejects_lossy_export_and_preserves_oa_defaults() -> oa::Result<()> 
 		);
 	}
 	Ok(())
+}
+
+#[test]
+fn materialx_graph_decodes_connections_and_positions() -> oa::Result<()> {
+	use oa::render::{MaterialXInputValue, decode_materialx_graph};
+	let xml = r#"<?xml version="1.0"?>
+<materialx version="1.39">
+  <nodegraph name="ng">
+    <constant name="c1" type="color3" xpos="10" ypos="20">
+      <input name="value" type="color3" value="0.2, 0.4, 0.6" />
+    </constant>
+    <image name="img" type="color3">
+      <input name="file" type="filename" value="albedo.png" />
+    </image>
+    <multiply name="mul" type="color3">
+      <input name="in1" type="color3" nodename="c1" />
+      <input name="in2" type="color3" nodename="img" output="out" />
+    </multiply>
+    <output name="o1" type="color3" nodename="mul" />
+  </nodegraph>
+  <open_pbr_surface name="Shader" type="surfaceshader">
+    <input name="base_color" type="color3" nodegraph="ng" output="o1" />
+    <input name="base_metalness" type="float" value="0.5" />
+  </open_pbr_surface>
+  <surfacematerial name="Mat" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="Shader" />
+  </surfacematerial>
+</materialx>"#;
+	let graph = decode_materialx_graph(xml.as_bytes())?;
+	assert_eq!(graph.material_name, "Mat");
+	assert_eq!(graph.nodes.len(), 3);
+	assert_eq!(graph.nodes[0].pos, Some([10.0, 20.0]));
+	let base = &graph.shader_inputs[0];
+	assert_eq!(
+		base.value,
+		MaterialXInputValue::Node {
+			node: "mul".to_owned(),
+			output: String::new()
+		}
+	);
+	assert_eq!(
+		graph.shader_inputs[1].value,
+		MaterialXInputValue::Literal("0.5".to_owned())
+	);
+	let mul_in2 = &graph.nodes[2].inputs[1];
+	assert_eq!(
+		mul_in2.value,
+		MaterialXInputValue::Node {
+			node: "img".to_owned(),
+			output: "out".to_owned()
+		}
+	);
+	// Encode and decode again — structure survives.
+	let xml2 = oa::render::encode_materialx_graph("Mat", &graph)?;
+	let graph2 = decode_materialx_graph(xml2.as_bytes())?;
+	assert_eq!(graph2.nodes.len(), 3);
+	assert_eq!(graph2.shader_inputs.len(), 2);
+	assert!(matches!(
+		graph2.shader_inputs[0].value,
+		MaterialXInputValue::Node { .. }
+	));
+	Ok(())
+}
+
+#[test]
+fn materialx_graph_rejects_dangling_and_unknown_nodes() {
+	use oa::render::decode_materialx_graph;
+	let base = |inner: &str| {
+		format!(
+			r#"<materialx version="1.39">{inner}<open_pbr_surface name="S" type="surfaceshader" />
+<surfacematerial name="M" type="material"><input name="surfaceshader" type="surfaceshader" nodename="S" /></surfacematerial></materialx>"#
+		)
+	};
+	for bad in [
+		base(r#"<swizzle name="x" type="float" />"#),
+		base(r#"<constant name="c" type="float" /><constant name="c" type="float" />"#),
+		base(r#"<open_pbr_surface_dup />"#),
+	] {
+		assert!(decode_materialx_graph(bad.as_bytes()).is_err(), "{bad}");
+	}
+	// Dangling connection: shader input references a missing node.
+	let dangling = r#"<materialx version="1.39">
+<open_pbr_surface name="S" type="surfaceshader"><input name="base_color" type="color3" nodename="ghost" /></open_pbr_surface>
+<surfacematerial name="M" type="material"><input name="surfaceshader" type="surfaceshader" nodename="S" /></surfacematerial>
+</materialx>"#;
+	assert!(decode_materialx_graph(dangling.as_bytes()).is_err());
 }

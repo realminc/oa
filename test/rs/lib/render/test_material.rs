@@ -144,8 +144,15 @@ fn surface_default_is_neutral_gray_dielectric() {
 	// All texture slots are None.
 	assert!(m.base_color_texture.is_none());
 	assert!(m.orm_texture.is_none());
+	assert!(m.roughness_texture.is_none());
+	assert!(m.metalness_texture.is_none());
+	assert!(m.occlusion_texture.is_none());
 	assert!(m.normal_texture.is_none());
+	assert!(m.transmission_texture.is_none());
+	assert!(m.thickness_texture.is_none());
 	assert!(m.emission_texture.is_none());
+	assert!(m.coat_weight_texture.is_none());
+	assert!(m.coat_roughness_texture.is_none());
 	assert!(m.coat_normal_texture.is_none());
 	assert!(m.opacity_texture.is_none());
 	assert!(m.validate().is_ok());
@@ -160,16 +167,21 @@ fn surface_validate_accepts_fully_populated_material() {
 		roughness: 0.0,
 		diffuse_roughness: 0.7,
 		orm_texture: Some(TextureHandle(2)),
+		roughness_texture: Some(TextureHandle(7)),
+		metalness_texture: Some(TextureHandle(8)),
+		occlusion_texture: Some(TextureHandle(9)),
 		normal_texture: Some(TextureHandle(3)),
 		normal_scale: 2.0,
 		specular_ior: 2.4,
 		specular_anisotropy: 0.6,
 		specular_anisotropy_rotation: 1.0,
-		specular_tint: [0.9, 0.9, 1.0],
+		specular_color: [0.9, 0.9, 1.0],
 		transmission_weight: 0.5,
 		transmission_thickness: 0.04,
 		transmission_color: [0.9, 0.85, 1.0],
 		transmission_depth: 0.08,
+		transmission_texture: Some(TextureHandle(10)),
+		thickness_texture: Some(TextureHandle(11)),
 		emission_color: [1.0, 0.8, 0.0],
 		emission_scale: 5.0,
 		emission_texture: Some(TextureHandle(4)),
@@ -177,6 +189,8 @@ fn surface_validate_accepts_fully_populated_material() {
 		coat_roughness: 0.05,
 		coat_ior: 1.5,
 		coat_color: [1.0, 0.8, 0.75],
+		coat_weight_texture: Some(TextureHandle(12)),
+		coat_roughness_texture: Some(TextureHandle(13)),
 		coat_normal_texture: Some(TextureHandle(5)),
 		sheen_weight: 0.5,
 		sheen_color: [1.0, 1.0, 1.0],
@@ -193,6 +207,8 @@ fn surface_validate_accepts_fully_populated_material() {
 		uv_scale: [2.0, 2.0],
 		uv_rotation: 0.25,
 		uv_offset: [0.1, 0.1],
+		shader: None,
+		graph: None,
 	};
 	assert!(m.validate().is_ok());
 }
@@ -296,6 +312,7 @@ fn material_validate_delegates_to_inner() {
 fn minimal_scene_with_material(mat_id: MaterialId, mat: Material) -> Scene {
 	Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		meshes: vec![],
 		materials: vec![SceneMaterial {
 			id: mat_id,
@@ -328,6 +345,7 @@ fn scene_accepts_node_with_valid_material_ref() {
 fn scene_accepts_node_with_no_material() {
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![],
 		materials: vec![],
@@ -350,6 +368,7 @@ fn scene_accepts_node_with_no_material() {
 fn scene_rejects_duplicate_material_ids() {
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![],
 		materials: vec![
@@ -378,6 +397,7 @@ fn scene_rejects_duplicate_material_ids() {
 fn scene_rejects_zero_material_id() {
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![],
 		materials: vec![SceneMaterial {
@@ -399,6 +419,7 @@ fn scene_rejects_zero_material_id() {
 fn scene_rejects_node_referencing_missing_material() {
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![],
 		materials: vec![],
@@ -443,6 +464,7 @@ fn scene_material_compile_is_unaffected_by_material_presence() {
 	let mat_id = MaterialId(1);
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![SceneMesh {
 			id: mesh_id,

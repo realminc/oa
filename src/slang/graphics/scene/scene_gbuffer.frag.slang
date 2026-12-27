@@ -102,7 +102,7 @@ GbufferOutput main(SurfaceVertexOutput input, bool front_face : SV_IsFrontFace) 
 	}
 
 	float dielectric_f0 = (material.specular_ior - 1.0) / (material.specular_ior + 1.0);
-	float3 f0_diel = float3(dielectric_f0 * dielectric_f0) * (mode == 0 ? material.specular_tint : float3(1.0));
+	float3 f0_diel = float3(dielectric_f0 * dielectric_f0) * material.specular_color;
 	float3 f0 = f0_blend(base, f0_diel, metalness);
 
 	// Blend clearcoat layer into effective SSR normal, roughness, and Fresnel F0

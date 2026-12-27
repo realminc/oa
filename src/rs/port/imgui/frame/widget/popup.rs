@@ -190,7 +190,7 @@ impl Frame<'_> {
 		let level = self.context.open_popups.iter().position(|p| p.id == id)?;
 		let popup = self.context.open_popups[level];
 		let style = self.context.style.clone();
-		let pad = style.window_padding;
+		let pad = style.popup_padding;
 		let display_rect = self.display_rect();
 
 		// Use previous frame's measured extent if available so flip-above works
@@ -415,7 +415,7 @@ impl Frame<'_> {
 
 		self.with_popup_by_id(
 			popup_id,
-			[frame_bb.width(), h + style.window_padding[1] * 2.0],
+			[frame_bb.width(), h + style.popup_padding[1] * 2.0],
 			font,
 			submit,
 		)
@@ -513,12 +513,21 @@ impl Frame<'_> {
 		self.record_item_status(id, rect, hovered, false);
 
 		let now_open = self.context.open_popups.iter().any(|p| p.id == popup_id);
-		// Transparent when idle (sits cleanly on titlebar surface, never a box-on-box!).
+		// Transparent when idle (sits cleanly on titlebar surface, never a
+		// box-on-box!). A standalone trigger (viewport Shading) uses the
+		// button palette so it reads like its sibling toolbar buttons;
+		// menu-bar entries keep the header pair.
 		if now_open || hovered {
-			let bg = if now_open {
-				style.colors.header_active
+			let bg = if self.active_menu_bar {
+				if now_open {
+					style.colors.header_active
+				} else {
+					style.colors.header_hovered
+				}
+			} else if now_open {
+				style.colors.button_active
 			} else {
-				style.colors.header_hovered
+				style.colors.button_hovered
 			};
 			self.rect_filled_rounded(
 				rect,
@@ -560,7 +569,13 @@ impl Frame<'_> {
 			let style = frame.context.style.clone();
 			let pad_x = style.frame_padding[0];
 			let h = size + style.frame_padding[1] * 2.0;
-			let check_w = size + style.item_inner_spacing[0];
+			// Reserve the trailing checkmark column only when an item is
+			// actually selected; otherwise right padding matches the left.
+			let check_w = if selected {
+				size + style.item_inner_spacing[0]
+			} else {
+				0.0
+			};
 			let text_w = font.line_width(text, size);
 			let shortcut_w = if shortcut.is_empty() {
 				0.0

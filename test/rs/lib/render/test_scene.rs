@@ -29,6 +29,7 @@ fn node(id: u64, mesh: u64, transform: Transform, visible: bool) -> SceneNode {
 fn single_cube_scene() -> Scene {
 	Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		meshes: vec![SceneMesh {
 			id: SceneMeshId(1),
 			name: "cube".into(),
@@ -160,6 +161,7 @@ fn pick_scales_distances_in_world_units() {
 fn pick_skips_invisible_nodes() {
 	let scene = Scene {
 		stage_root: None,
+		texture_paths: Vec::new(),
 		default_camera: None,
 		meshes: vec![SceneMesh {
 			id: SceneMeshId(1),
@@ -426,5 +428,75 @@ fn view_ray_rejects_invalid_viewport() {
 		camera
 			.try_view_ray(empty, 50.0, 50.0, INVERSE_TOLERANCE)
 			.is_none()
+	);
+}
+
+#[test]
+fn pick_parallel_top_down_bvh_for_dense_mesh() {
+	// 80x80 grid = 12,800 triangles (> 8192 parallel BVH threshold), exercising
+	// both parallel triangle-bounds computation and parallel top-down subtree
+	// construction with deterministic flat-array stitching.
+	let grid = 80usize;
+	let mut vertices = Vec::with_capacity((grid + 1) * (grid + 1));
+	let mut indices = Vec::with_capacity(grid * grid * 6);
+	for iy in 0..=grid {
+		let y = -1.0 + 2.0 * (iy as f32 / grid as f32);
+		for ix in 0..=grid {
+			let x = -1.0 + 2.0 * (ix as f32 / grid as f32);
+			vertices.push(oa::render::MeshVertex {
+				position: Vec3 { x, y, z: 0.0 },
+				normal: Vec3 {
+					x: 0.0,
+					y: 0.0,
+					z: 1.0,
+				},
+				uv: oa::vlm::Vec2 { x: 0.0, y: 0.0 },
+				color: oa::vlm::Vec4 {
+					x: 1.0,
+					y: 1.0,
+					z: 1.0,
+					w: 1.0,
+				},
+			});
+		}
+	}
+	let stride = (grid + 1) as u32;
+	for iy in 0..grid as u32 {
+		for ix in 0..grid as u32 {
+			let v00 = iy * stride + ix;
+			let v10 = v00 + 1;
+			let v01 = v00 + stride;
+			let v11 = v01 + 1;
+			indices.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+		}
+	}
+	let mut mesh = MeshData {
+		vertices,
+		indices,
+		..MeshData::default()
+	};
+	oa::render::compute_bounds(&mut mesh);
+	let scene = Scene {
+		meshes: vec![SceneMesh {
+			id: SceneMeshId(1),
+			name: "dense_plane".into(),
+			data: mesh,
+		}],
+		nodes: vec![node(1, 1, Transform::new(), true)],
+		..Scene::default()
+	};
+	for (ox, oy) in [(0.0, 0.0), (-0.73, 0.41), (0.62, -0.58)] {
+		let hit = pick_node(&scene, ray(ox, oy, 3.0, 0.0, 0.0, -1.0), INVERSE_TOLERANCE)
+			.expect("dense parallel BVH ray hit");
+		assert_eq!(hit.node, 0);
+		assert!((hit.distance - 3.0).abs() < 1e-4, "dist={}", hit.distance);
+	}
+	assert!(
+		pick_node(
+			&scene,
+			ray(2.5, 0.0, 3.0, 0.0, 0.0, -1.0),
+			INVERSE_TOLERANCE
+		)
+		.is_none()
 	);
 }

@@ -27,7 +27,7 @@ use crate::{
 	vlm::{INVERSE_TOLERANCE, Mat4, Quat, Vec2, Vec3, Vec4},
 };
 
-use super::{
+use super::super::{
 	Material, MaterialId, MeshData, MeshVertex, NamespaceDeleteMode, Scene, SceneAnimation,
 	SceneCamera, SceneLight, SceneMaterial, SceneMesh, SceneMeshId, SceneNamespaces, SceneNode,
 	SceneNodeId, SceneProjection, SceneSkeleton, SkinnedMeshBind, SurfaceMaterial, TextureHandle,
@@ -37,7 +37,7 @@ use super::{
 	split_namespace, validate_namespace_segment, validate_scene,
 };
 
-use super::renderer::{PackedSceneGeometry, PreparedSceneGeometry};
+use super::super::renderer::{PackedSceneGeometry, PreparedSceneGeometry};
 
 use wire::{Document, ResolvedResources, read_glb_document, read_gltf_document};
 
@@ -48,17 +48,17 @@ const OA_MAX_PRIMITIVES: usize = 65_536;
 const OA_MAX_NAME_BYTES: usize = 256;
 const OA_MAX_MATERIALS: usize = 4096;
 const OA_MAX_IMAGES: usize = 4096;
-pub(super) const OA_MAX_IMAGE_EDGE: u32 = 4096;
-pub(super) const OA_MAX_SOURCE_IMAGE_EDGE: u32 = 8192;
-pub(super) const OA_MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
-pub(super) const OA_MAX_MATERIAL_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(in crate::render) const OA_MAX_IMAGE_EDGE: u32 = 4096;
+pub(in crate::render) const OA_MAX_SOURCE_IMAGE_EDGE: u32 = 8192;
+pub(in crate::render) const OA_MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(in crate::render) const OA_MAX_MATERIAL_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 const OA_MAX_VERTICES: usize = 16_000_000;
 const OA_MAX_INDICES: usize = 64_000_000;
 
 /// Display shading for an admitted static GLB scene.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GlbDisplayMode {
+pub enum SceneDisplayMode {
 	/// The base-color factor and texture, with display transfer.
 	#[default]
 	BaseColor = 1,
@@ -72,24 +72,24 @@ pub enum GlbDisplayMode {
 	Rendered = 5,
 }
 
-impl GlbDisplayMode {
+impl SceneDisplayMode {
 	#[doc(hidden)]
 	pub fn is_lit(self) -> bool {
 		matches!(self, Self::Shaded | Self::Textured | Self::Rendered)
 	}
 
-	pub(super) fn is_pbr(self) -> bool {
+	pub(in crate::render) fn is_pbr(self) -> bool {
 		matches!(self, Self::Textured | Self::Rendered)
 	}
 
-	pub(super) fn uses_camera_light(self) -> bool {
+	pub(in crate::render) fn uses_camera_light(self) -> bool {
 		matches!(self, Self::Shaded | Self::Textured)
 	}
 }
 
 /// One validated GLB/glTF/USD scene with decoded material images and optional
 /// skeletal/animation data.
-pub struct GlbAsset {
+pub struct SceneAsset {
 	scene: Scene,
 	images: Vec<Option<DecodedImage>>,
 	materials: Vec<GlbMaterial>,
@@ -108,7 +108,7 @@ pub(crate) struct GlbInspection {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct ImageUsage {
+pub(in crate::render) struct ImageUsage {
 	pub srgb: bool,
 	pub linear: bool,
 	pub srgb_mips: bool,
@@ -118,7 +118,7 @@ pub(super) struct ImageUsage {
 }
 
 impl ImageUsage {
-	pub(super) fn resident_bytes(self, mut width: u32, mut height: u32) -> usize {
+	pub(in crate::render) fn resident_bytes(self, mut width: u32, mut height: u32) -> usize {
 		let gpu_variants = usize::from(self.srgb) + usize::from(self.linear);
 		let base_variants = if gpu_variants == 0 && self.host_decode {
 			1
@@ -138,7 +138,7 @@ impl ImageUsage {
 	}
 }
 
-pub(super) struct DecodedImage {
+pub(in crate::render) struct DecodedImage {
 	pub usage: ImageUsage,
 	pub rgba: Vec<u8>,
 	pub width: u32,
@@ -146,7 +146,7 @@ pub(super) struct DecodedImage {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct GlbMaterial {
+pub(in crate::render) struct GlbMaterial {
 	/// USD tangent-space Y is reversed when its UVs are converted to V-down.
 	pub flip_normal_y: bool,
 	pub double_sided: bool,
@@ -162,7 +162,8 @@ pub(super) struct GlbMaterial {
 	pub uv1_mask: u32,
 }
 
-pub(super) struct GlbMeshShading {
+#[derive(Clone)]
+pub(in crate::render) struct GlbMeshShading {
 	pub has_normals: bool,
 	pub tangents: Option<Vec<Vec4>>,
 	/// Optional secondary UV stream (`TEXCOORD_1` or second distinct material UV set).
@@ -179,7 +180,7 @@ struct GlbImage {
 	decoded: Option<DecodedImage>,
 }
 
-pub(super) fn srgb_u8_to_linear(v: u8) -> f32 {
+pub(in crate::render) fn srgb_u8_to_linear(v: u8) -> f32 {
 	let s = f32::from(v) / 255.0;
 	if s <= 0.04045 {
 		s / 12.92
@@ -188,7 +189,7 @@ pub(super) fn srgb_u8_to_linear(v: u8) -> f32 {
 	}
 }
 
-pub(super) fn linear_to_srgb_u8(v: f32) -> u8 {
+pub(in crate::render) fn linear_to_srgb_u8(v: f32) -> u8 {
 	let c = v.clamp(0.0, 1.0);
 	let s = if c <= 0.003_130_8 {
 		c * 12.92
@@ -219,7 +220,7 @@ fn solve_metallic(diffuse_b: f32, specular_b: f32, one_minus_specular_strength: 
 
 /// Convert linear `KHR_materials_pbrSpecularGlossiness` parameters to
 /// linear metallic-roughness `(base_color, metalness, roughness)`.
-pub(super) fn spec_gloss_to_metal_rough(
+pub(in crate::render) fn spec_gloss_to_metal_rough(
 	diffuse: [f32; 3],
 	specular: [f32; 3],
 	glossiness: f32,
@@ -441,14 +442,17 @@ fn compute_mean_linear_srgb(rgba: &[u8], width: u32, height: u32) -> [f32; 3] {
 	]
 }
 
+#[cfg(feature = "viewer")]
+type MeshSnapshotEntry = (Arc<SceneMesh>, Arc<GlbMeshShading>);
+
 /// An uploaded GLB/glTF/USD scene with sampled images and optional live skeletal
 /// animation state on one Runtime.
-pub struct GlbScene {
-	pub(super) scene: Scene,
-	pub(super) runtime: RuntimeHandle,
+pub struct SceneModel {
+	pub(in crate::render) scene: Scene,
+	pub(in crate::render) runtime: RuntimeHandle,
 	images: Vec<GlbImage>,
-	pub(super) materials: Vec<GlbMaterial>,
-	pub(super) mesh_shading: Vec<GlbMeshShading>,
+	pub(in crate::render) materials: Vec<GlbMaterial>,
+	pub(in crate::render) mesh_shading: Vec<GlbMeshShading>,
 	inspection: GlbInspection,
 	animation: SceneAnimation,
 	namespaces: SceneNamespaces,
@@ -457,10 +461,10 @@ pub struct GlbScene {
 	/// Copy-on-write cache of immutable `SceneMesh` blobs shared across Editor
 	/// undo/redo snapshots so structural edits do not deep-clone vertex/index buffers.
 	#[cfg(feature = "viewer")]
-	mesh_snapshot_cache: RefCell<HashMap<u64, Arc<SceneMesh>>>,
+	mesh_snapshot_cache: RefCell<HashMap<u64, MeshSnapshotEntry>>,
 }
 
-/// Lightweight copy-on-write undo/redo snapshot for [`GlbScene`]: immutable
+/// Lightweight copy-on-write undo/redo snapshot for [`SceneModel`]: immutable
 /// mesh geometry is shared via `Arc<SceneMesh>` across snapshots instead of
 /// deep-cloning vertex and index arrays on every journaled edit.
 #[cfg(feature = "viewer")]
@@ -468,17 +472,20 @@ pub struct GlbScene {
 #[derive(Clone)]
 pub struct SceneUndoSnapshot {
 	meshes: Vec<Arc<SceneMesh>>,
+	mesh_shading: Vec<Arc<GlbMeshShading>>,
 	materials: Vec<SceneMaterial>,
+	glb_materials: Vec<GlbMaterial>,
 	nodes: Vec<SceneNode>,
 	cameras: Vec<SceneCamera>,
 	default_camera: Option<usize>,
 	lights: Vec<SceneLight>,
 	stage_root: Option<SceneNodeId>,
+	texture_paths: Vec<String>,
 	animation: SceneAnimation,
 	namespaces: SceneNamespaces,
 }
 
-impl GlbAsset {
+impl SceneAsset {
 	/// Create a valid empty scene asset (zero meshes, zero skeletons) for
 	/// launching the Editor or resetting via `File → New`.
 	pub fn empty() -> Self {
@@ -493,7 +500,7 @@ impl GlbAsset {
 		}
 	}
 
-	pub(super) fn from_parts(
+	pub(in crate::render) fn from_parts(
 		scene: Scene,
 		images: Vec<Option<DecodedImage>>,
 		materials: Vec<GlbMaterial>,
@@ -585,7 +592,7 @@ impl GlbAsset {
 	/// # Errors
 	/// Returns an error when an index overflows or the merged scene fails
 	/// validation.
-	pub fn import(&mut self, mut other: GlbAsset, ns_prefix: &str) -> Result<()> {
+	pub fn import(&mut self, mut other: SceneAsset, ns_prefix: &str) -> Result<()> {
 		let image_offset = self.images.len();
 		self.images.append(&mut other.images);
 		merge_asset_into(
@@ -603,11 +610,11 @@ impl GlbAsset {
 		)
 	}
 
-	pub fn upload(self, runtime: &Runtime) -> Result<GlbScene> {
+	pub fn upload(self, runtime: &Runtime) -> Result<SceneModel> {
 		let mut inspection = self.inspection;
 		let handle = runtime.handle();
 		let images = upload_glb_images(&handle, self.images, &mut inspection)?;
-		Ok(GlbScene {
+		Ok(SceneModel {
 			scene: self.scene,
 			runtime: handle,
 			images,
@@ -740,7 +747,7 @@ fn upload_glb_images(
 	Ok(uploaded_images)
 }
 
-/// Borrowed field set shared by [`GlbAsset`] and [`GlbScene`] — the merge
+/// Borrowed field set shared by [`SceneAsset`] and [`SceneModel`] — the merge
 /// target for `import` once the caller has handled `other`'s images.
 struct AssetCore<'a> {
 	scene: &'a mut Scene,
@@ -757,7 +764,7 @@ struct AssetCore<'a> {
 fn merge_asset_into(
 	target: &mut AssetCore<'_>,
 	image_offset: usize,
-	mut other: GlbAsset,
+	mut other: SceneAsset,
 	ns_prefix: &str,
 ) -> Result<()> {
 	let mesh_off = target.scene.meshes.len();
@@ -783,16 +790,16 @@ fn merge_asset_into(
 	let node_id_off = target.scene.nodes.iter().map(|n| n.id.0).max().unwrap_or(0);
 	let bump = |x: usize, off: usize| -> Result<usize> {
 		x.checked_add(off)
-			.ok_or_else(|| Error::out_of_range("render::GlbAsset import index overflow"))
+			.ok_or_else(|| Error::out_of_range("render::SceneAsset import index overflow"))
 	};
 	let image_offset64 = u64::try_from(image_offset)
-		.map_err(|_| Error::out_of_range("render::GlbAsset import id overflow"))?;
+		.map_err(|_| Error::out_of_range("render::SceneAsset import id overflow"))?;
 	let id64 = |off: u64, i: usize| -> Result<u64> {
 		let i =
-			u64::try_from(i).map_err(|_| Error::out_of_range("render::GlbAsset import id overflow"))?;
+			u64::try_from(i).map_err(|_| Error::out_of_range("render::SceneAsset import id overflow"))?;
 		off
 			.checked_add(i + 1)
-			.ok_or_else(|| Error::out_of_range("render::GlbAsset import id overflow"))
+			.ok_or_else(|| Error::out_of_range("render::SceneAsset import id overflow"))
 	};
 
 	// Mesh and material identities continue past the largest existing id
@@ -811,10 +818,9 @@ fn merge_asset_into(
 		sm.id = new_id;
 		let shift = |h: &mut Option<TextureHandle>| -> Result<()> {
 			if let Some(h) = h {
-				h.0 = h
-					.0
-					.checked_add(image_offset64)
-					.ok_or_else(|| Error::out_of_range("render::GlbAsset import texture handle overflow"))?;
+				h.0 = h.0.checked_add(image_offset64).ok_or_else(|| {
+					Error::out_of_range("render::SceneAsset import texture handle overflow")
+				})?;
 			}
 			Ok(())
 		};
@@ -822,8 +828,15 @@ fn merge_asset_into(
 			Material::Surface(m) => {
 				shift(&mut m.base_color_texture)?;
 				shift(&mut m.orm_texture)?;
+				shift(&mut m.roughness_texture)?;
+				shift(&mut m.metalness_texture)?;
+				shift(&mut m.occlusion_texture)?;
 				shift(&mut m.normal_texture)?;
+				shift(&mut m.transmission_texture)?;
+				shift(&mut m.thickness_texture)?;
 				shift(&mut m.emission_texture)?;
+				shift(&mut m.coat_weight_texture)?;
+				shift(&mut m.coat_roughness_texture)?;
 				shift(&mut m.coat_normal_texture)?;
 				shift(&mut m.opacity_texture)?;
 			}
@@ -919,6 +932,17 @@ fn merge_asset_into(
 	let camera_base = target.scene.cameras.len();
 	target.scene.meshes.append(&mut other.scene.meshes);
 	target.scene.materials.append(&mut other.scene.materials);
+	// Provenance labels follow the same handle index space: imported
+	// handles were shifted by `image_offset`, so pad the target table to
+	// that offset and append the imported labels.
+	target
+		.scene
+		.texture_paths
+		.resize(image_offset, String::new());
+	target
+		.scene
+		.texture_paths
+		.append(&mut other.scene.texture_paths);
 	target.scene.nodes.append(&mut other.scene.nodes);
 	target.scene.cameras.append(&mut other.scene.cameras);
 	target.scene.lights.append(&mut other.scene.lights);
@@ -959,7 +983,7 @@ fn merge_asset_into(
 	validate_scene(target.scene)
 }
 
-impl GlbScene {
+impl SceneModel {
 	/// Merge another loaded asset into this uploaded scene (`File → Import`):
 	/// `other`'s images are uploaded first, then every node, mesh, material,
 	/// skeleton, skin, and clip is appended with fresh identities under the
@@ -969,7 +993,7 @@ impl GlbScene {
 	/// # Errors
 	/// Returns an image upload, index-overflow, or scene-validation error.
 	#[doc(hidden)]
-	pub fn import(&mut self, mut other: GlbAsset, ns_prefix: &str) -> Result<()> {
+	pub fn import(&mut self, mut other: SceneAsset, ns_prefix: &str) -> Result<()> {
 		let image_offset = self.images.len();
 		let mut uploaded = upload_glb_images(
 			&self.runtime,
@@ -995,7 +1019,9 @@ impl GlbScene {
 		Ok(())
 	}
 
-	pub(super) fn prepare_geometry(&self) -> Result<(&PackedSceneGeometry, &PreparedSceneGeometry)> {
+	pub(in crate::render) fn prepare_geometry(
+		&self,
+	) -> Result<(&PackedSceneGeometry, &PreparedSceneGeometry)> {
 		let packed = if let Some(packed) = self.mesh_geometry.get() {
 			packed
 		} else {
@@ -1016,7 +1042,11 @@ impl GlbScene {
 		self.geometry.take();
 	}
 
-	pub(super) fn sampled_image(&self, index: usize, srgb: bool) -> Option<Rc<NativeRgbaImage>> {
+	pub(in crate::render) fn sampled_image(
+		&self,
+		index: usize,
+		srgb: bool,
+	) -> Option<Rc<NativeRgbaImage>> {
 		let image = self.images.get(index)?;
 		if srgb {
 			image.srgb.clone()
@@ -1025,21 +1055,21 @@ impl GlbScene {
 		}
 	}
 
-	pub(super) fn image_mean_linear(&self, index: usize) -> [f32; 3] {
+	pub(in crate::render) fn image_mean_linear(&self, index: usize) -> [f32; 3] {
 		self
 			.images
 			.get(index)
 			.map_or([1.0; 3], |img| img.mean_linear)
 	}
 
-	pub(super) fn image_mean_unorm(&self, index: usize) -> [f32; 3] {
+	pub(in crate::render) fn image_mean_unorm(&self, index: usize) -> [f32; 3] {
 		self
 			.images
 			.get(index)
 			.map_or([1.0; 3], |img| img.mean_unorm)
 	}
 
-	/// The scene snapshot used by [`super::Renderer::begin_frame_glb`].
+	/// The scene snapshot used by [`super::super::Renderer::begin_frame_glb`].
 	pub const fn scene(&self) -> &Scene {
 		&self.scene
 	}
@@ -1047,6 +1077,11 @@ impl GlbScene {
 	/// Imported skeletons, skinning bindings, and animation clips.
 	pub const fn animation(&self) -> &SceneAnimation {
 		&self.animation
+	}
+
+	/// Mutable skeleton access for display-only joint styling edits.
+	pub fn animation_mut(&mut self) -> &mut SceneAnimation {
+		&mut self.animation
 	}
 
 	/// True when the scene contains at least one imported skeleton.
@@ -1504,6 +1539,128 @@ impl GlbScene {
 		self.scene.materials.iter_mut().find(|entry| entry.id == id)
 	}
 
+	/// Append a new editable [`SurfaceMaterial`] to the scene library and
+	/// return its [`MaterialId`].
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn add_surface_material(&mut self, name: &str, surface: SurfaceMaterial) -> MaterialId {
+		let next = self
+			.scene
+			.materials
+			.iter()
+			.map(|m| m.id.0)
+			.max()
+			.unwrap_or(0)
+			.max(self.materials.len() as u64)
+			.saturating_add(1);
+		let id = MaterialId(next);
+		let slot = (next as usize).saturating_sub(1);
+		if self.materials.len() <= slot {
+			self.materials.resize(
+				slot + 1,
+				GlbMaterial {
+					flip_normal_y: false,
+					double_sided: false,
+					maps: [None; 9],
+					mip_filters: [MaterialMipFilter::default(); 10],
+					occlusion_strength: 1.0,
+					authored_volume: false,
+					coat_normal_scale: 1.0,
+					uv1_mask: 0,
+				},
+			);
+		}
+		self.scene.materials.push(SceneMaterial {
+			id,
+			name: if name.is_empty() {
+				format!("SurfaceMaterial{next}")
+			} else {
+				name.to_owned()
+			},
+			data: Material::Surface(surface),
+		});
+		id
+	}
+
+	/// Decode an external image file (PNG, JPEG, WebP, BMP, TGA, TIFF, HDR)
+	/// and upload mipmapped sRGB + linear GPU views into the scene's texture
+	/// pool, deduplicating by path. Returns the [`TextureHandle`] for binding
+	/// on material lobes or graph image nodes.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn load_texture_file(&mut self, path: impl AsRef<Path>) -> Result<TextureHandle> {
+		let path = path.as_ref();
+		let label = path.to_string_lossy().into_owned();
+		if label.is_empty() {
+			return Err(Error::invalid_argument("texture file path is empty"));
+		}
+		if let Some(idx) = self.scene.texture_paths.iter().position(|p| p == &label)
+			&& let Some(img) = self.images.get(idx)
+			&& img.srgb.is_some()
+			&& img.linear.is_some()
+		{
+			return Ok(TextureHandle((idx + 1) as u64));
+		}
+		if self.images.len() >= OA_MAX_IMAGES {
+			return Err(Error::resource_exhausted("scene texture limit reached"));
+		}
+		let mut reader = image_codec::ImageReader::open(path)
+			.map_err(|err| Error::invalid_argument(format!("failed to open texture `{label}`: {err}")))?
+			.with_guessed_format()
+			.map_err(|err| {
+				Error::invalid_argument(format!("failed to probe texture `{label}`: {err}"))
+			})?;
+		let mut limits = image_codec::Limits::default();
+		limits.max_image_width = Some(OA_MAX_SOURCE_IMAGE_EDGE);
+		limits.max_image_height = Some(OA_MAX_SOURCE_IMAGE_EDGE);
+		limits.max_alloc = Some(OA_MAX_IMAGE_BYTES as u64);
+		reader.limits(limits);
+		let mut image = reader.decode().map_err(|err| {
+			Error::invalid_argument(format!("failed to decode texture `{label}`: {err}"))
+		})?;
+		let (mut width, mut height) = (image.width(), image.height());
+		if width == 0 || height == 0 {
+			return Err(Error::invalid_argument(format!(
+				"texture `{label}` has zero dimensions"
+			)));
+		}
+		let max_edge = width.max(height);
+		if max_edge > OA_MAX_IMAGE_EDGE {
+			let scale = f64::from(OA_MAX_IMAGE_EDGE) / f64::from(max_edge);
+			width = ((f64::from(width) * scale).round() as u32).max(1);
+			height = ((f64::from(height) * scale).round() as u32).max(1);
+			image = image.resize_exact(width, height, image_codec::imageops::FilterType::Triangle);
+			self.inspection.reduced_images += 1;
+		}
+		let decoded = DecodedImage {
+			usage: ImageUsage {
+				srgb: true,
+				linear: true,
+				srgb_mips: true,
+				linear_mips: true,
+				host_decode: false,
+			},
+			rgba: image.into_rgba8().into_raw(),
+			width,
+			height,
+		};
+		let uploaded = upload_glb_images(&self.runtime, vec![Some(decoded)], &mut self.inspection)?
+			.into_iter()
+			.next()
+			.ok_or_else(|| Error::internal("texture upload produced no image"))?;
+		let idx = self.images.len();
+		self.images.push(uploaded);
+		if self.scene.texture_paths.len() < idx {
+			self.scene.texture_paths.resize(idx, String::new());
+		}
+		if self.scene.texture_paths.len() == idx {
+			self.scene.texture_paths.push(label);
+		} else {
+			self.scene.texture_paths[idx] = label;
+		}
+		Ok(TextureHandle((idx + 1) as u64))
+	}
+
 	/// The mutable node record for viewer transform editing.
 	///
 	/// `None` when `index` is out of range. Invalidates instance draw data
@@ -1767,36 +1924,49 @@ impl GlbScene {
 	#[doc(hidden)]
 	pub fn skeleton_animation_snapshot(&self) -> SceneUndoSnapshot {
 		let mut cache = self.mesh_snapshot_cache.borrow_mut();
-		let meshes = self
-			.scene
-			.meshes
-			.iter()
-			.map(|mesh| {
-				let key = scene_mesh_snapshot_key(mesh);
-				if let Some(shared) = cache.get(&key)
-					&& shared.id == mesh.id
-					&& shared.name == mesh.name
-					&& shared.data.vertices.len() == mesh.data.vertices.len()
-					&& shared.data.indices.len() == mesh.data.indices.len()
-				{
-					return Arc::clone(shared);
-				}
-				let shared = Arc::new(mesh.clone());
-				if cache.len() >= 256 {
-					cache.clear();
-				}
-				cache.insert(key, Arc::clone(&shared));
-				shared
-			})
-			.collect();
+		let mut meshes = Vec::with_capacity(self.scene.meshes.len());
+		let mut mesh_shading = Vec::with_capacity(self.scene.meshes.len());
+		for (index, mesh) in self.scene.meshes.iter().enumerate() {
+			let key = scene_mesh_snapshot_key(mesh);
+			if let Some((shared_mesh, shared_shading)) = cache.get(&key)
+				&& shared_mesh.id == mesh.id
+				&& shared_mesh.name == mesh.name
+				&& shared_mesh.data.vertices.len() == mesh.data.vertices.len()
+				&& shared_mesh.data.indices.len() == mesh.data.indices.len()
+			{
+				meshes.push(Arc::clone(shared_mesh));
+				mesh_shading.push(Arc::clone(shared_shading));
+				continue;
+			}
+			let shared_mesh = Arc::new(mesh.clone());
+			let shading = self
+				.mesh_shading
+				.get(index)
+				.cloned()
+				.unwrap_or(GlbMeshShading {
+					has_normals: true,
+					tangents: None,
+					uv1: None,
+				});
+			let shared_shading = Arc::new(shading);
+			if cache.len() >= 256 {
+				cache.clear();
+			}
+			cache.insert(key, (Arc::clone(&shared_mesh), Arc::clone(&shared_shading)));
+			meshes.push(shared_mesh);
+			mesh_shading.push(shared_shading);
+		}
 		SceneUndoSnapshot {
 			meshes,
+			mesh_shading,
 			materials: self.scene.materials.clone(),
+			glb_materials: self.materials.clone(),
 			nodes: self.scene.nodes.clone(),
 			cameras: self.scene.cameras.clone(),
 			default_camera: self.scene.default_camera,
 			lights: self.scene.lights.clone(),
 			stage_root: self.scene.stage_root,
+			texture_paths: self.scene.texture_paths.clone(),
 			animation: self.animation.clone(),
 			namespaces: self.namespaces.clone(),
 		}
@@ -1815,11 +1985,166 @@ impl GlbScene {
 			default_camera: snapshot.default_camera,
 			lights: snapshot.lights,
 			stage_root: snapshot.stage_root,
+			texture_paths: snapshot.texture_paths,
 		};
+		self.mesh_shading = snapshot
+			.mesh_shading
+			.iter()
+			.map(|s| s.as_ref().clone())
+			.collect();
+		self.materials = snapshot.glb_materials;
 		self.animation = snapshot.animation;
 		self.namespaces = snapshot.namespaces;
 		self.mesh_geometry.take();
 		self.geometry.take();
+	}
+
+	/// Append a procedural mesh node (e.g. from the Editor Shelf) with a shared
+	/// Maya-style default `lambert1` PBR surface material, returning the new
+	/// node index.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn add_mesh_node(&mut self, name: &str, mesh: MeshData, transform: Transform) -> usize {
+		let mat_id = self
+			.scene
+			.materials
+			.iter()
+			.find(|m| m.name == "lambert1")
+			.map(|m| m.id)
+			.unwrap_or_else(|| {
+				let id = MaterialId((self.scene.materials.len() + 1) as u64);
+				self.scene.materials.push(SceneMaterial {
+					id,
+					name: "lambert1".to_owned(),
+					data: Material::Surface(SurfaceMaterial {
+						base_color: [0.5, 0.5, 0.5],
+						roughness: 0.65,
+						metalness: 0.0,
+						..SurfaceMaterial::default()
+					}),
+				});
+				self.materials.push(GlbMaterial {
+					flip_normal_y: false,
+					double_sided: false,
+					maps: [None; 9],
+					mip_filters: [MaterialMipFilter::default(); 10],
+					occlusion_strength: 1.0,
+					authored_volume: false,
+					coat_normal_scale: 1.0,
+					uv1_mask: 0,
+				});
+				id
+			});
+		let mesh_id = SceneMeshId((self.scene.meshes.len() + 1) as u64);
+		self.scene.meshes.push(SceneMesh {
+			id: mesh_id,
+			name: format!("{name}Shape"),
+			data: mesh,
+		});
+		self.mesh_shading.push(GlbMeshShading {
+			has_normals: true,
+			tangents: None,
+			uv1: None,
+		});
+		let node_id = SceneNodeId(
+			self
+				.scene
+				.nodes
+				.iter()
+				.map(|n| n.id.0)
+				.max()
+				.unwrap_or(0)
+				.saturating_add(1),
+		);
+		let node_idx = self.scene.nodes.len();
+		self.scene.nodes.push(SceneNode {
+			id: node_id,
+			name: name.to_owned(),
+			parent: SceneNodeId(0),
+			mesh: mesh_id,
+			material: Some(mat_id),
+			local_transform: transform,
+			visible: true,
+		});
+		self.animation.rest_node_transforms.push(transform);
+		self.animation.sync_skeleton_worlds_from_scene(&self.scene);
+		self.mesh_geometry.take();
+		self.geometry.take();
+		node_idx
+	}
+
+	/// Append a scene-authored light node (Directional, Point, or Spot) to the
+	/// live scene, returning its new node index.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn add_light_node(
+		&mut self,
+		name: &str,
+		mut light: SceneLight,
+		transform: Transform,
+	) -> usize {
+		let node_id = SceneNodeId(
+			self
+				.scene
+				.nodes
+				.iter()
+				.map(|n| n.id.0)
+				.max()
+				.unwrap_or(0)
+				.saturating_add(1),
+		);
+		*light.node_mut() = node_id;
+		let node_idx = self.scene.nodes.len();
+		self.scene.nodes.push(SceneNode {
+			id: node_id,
+			name: name.to_owned(),
+			parent: SceneNodeId(0),
+			mesh: SceneMeshId(0),
+			material: None,
+			local_transform: transform,
+			visible: true,
+		});
+		self.scene.lights.push(light);
+		self.animation.rest_node_transforms.push(transform);
+		self.animation.sync_skeleton_worlds_from_scene(&self.scene);
+		node_idx
+	}
+
+	/// Append a scene-authored camera node to the live scene, returning its new
+	/// node index.
+	#[cfg(feature = "viewer")]
+	#[doc(hidden)]
+	pub fn add_camera_node(
+		&mut self,
+		name: &str,
+		mut camera: SceneCamera,
+		transform: Transform,
+	) -> usize {
+		let node_id = SceneNodeId(
+			self
+				.scene
+				.nodes
+				.iter()
+				.map(|n| n.id.0)
+				.max()
+				.unwrap_or(0)
+				.saturating_add(1),
+		);
+		camera.node = node_id;
+		let node_idx = self.scene.nodes.len();
+		self.scene.nodes.push(SceneNode {
+			id: node_id,
+			name: name.to_owned(),
+			parent: SceneNodeId(0),
+			mesh: SceneMeshId(0),
+			material: None,
+			local_transform: transform,
+			visible: true,
+		});
+		self.scene.cameras.push(camera);
+		self.animation.rest_node_transforms.push(transform);
+		self.animation.sync_skeleton_worlds_from_scene(&self.scene);
+		node_idx
 	}
 
 	/// Append a new animated skeleton rig and its clip to the live scene,
@@ -2320,7 +2645,7 @@ impl GlbScene {
 	pub fn export_usd(&self, path: impl AsRef<Path>) -> Result<()> {
 		let extras = self.export_material_extras();
 		let readback_cache = self.materialize_export_images();
-		super::export_usd_file(
+		super::super::export_usd_file(
 			path.as_ref(),
 			&self.scene,
 			&self.animation,
@@ -2345,7 +2670,7 @@ impl GlbScene {
 	) -> Result<()> {
 		let extras = self.export_material_extras();
 		let readback_cache = self.materialize_export_images();
-		super::export_usd_file(
+		super::super::export_usd_file(
 			path.as_ref(),
 			&self.scene,
 			&self.animation,
@@ -2381,17 +2706,17 @@ impl GlbScene {
 		&'a self,
 		handle: u64,
 		readback_cache: &'a std::collections::HashMap<usize, (u32, u32, Vec<u8>)>,
-	) -> Option<super::ExportImage<'a>> {
+	) -> Option<super::super::ExportImage<'a>> {
 		let idx = usize::try_from(handle).ok()?.checked_sub(1)?;
 		if let Some(image) = self.images.get(idx).and_then(|img| img.decoded.as_ref()) {
-			return Some(super::ExportImage {
+			return Some(super::super::ExportImage {
 				width: image.width,
 				height: image.height,
 				rgba: &image.rgba,
 			});
 		}
 		let (width, height, rgba) = readback_cache.get(&idx)?;
-		Some(super::ExportImage {
+		Some(super::super::ExportImage {
 			width: *width,
 			height: *height,
 			rgba,
@@ -2401,12 +2726,12 @@ impl GlbScene {
 	/// Collect renderer-side `GlbMaterial` state for the lossless `oa:`
 	/// attribute block (`MaterialExtras` indexed by `MaterialId.0 - 1`).
 	#[cfg(feature = "viewer")]
-	fn export_material_extras(&self) -> Vec<super::MaterialExtras> {
+	fn export_material_extras(&self) -> Vec<super::super::MaterialExtras> {
 		self
 			.materials
 			.iter()
 			.enumerate()
-			.map(|(i, m)| super::MaterialExtras {
+			.map(|(i, m)| super::super::MaterialExtras {
 				flip_normal_y: m.flip_normal_y,
 				// The editable `SurfaceMaterial` copy wins: it carries viewer
 				// two-sided edits; `GlbMaterial` only mirrors authored input.
@@ -2446,7 +2771,7 @@ impl GlbScene {
 /// # Errors
 ///
 /// Returns an I/O error or one of the errors from [`decode_glb`].
-pub fn load_glb(path: impl AsRef<Path>) -> Result<GlbAsset> {
+pub fn load_glb(path: impl AsRef<Path>) -> Result<SceneAsset> {
 	let path = path.as_ref();
 	decode_glb(&read_bounded(path)?)
 }
@@ -2459,7 +2784,7 @@ pub fn load_glb(path: impl AsRef<Path>) -> Result<GlbAsset> {
 /// # Errors
 ///
 /// Returns an I/O error or one of the errors from [`decode_gltf`].
-pub fn load_gltf(path: impl AsRef<Path>) -> Result<GlbAsset> {
+pub fn load_gltf(path: impl AsRef<Path>) -> Result<SceneAsset> {
 	let path = path.as_ref();
 	let bytes = read_bounded(path)?;
 	let document = read_gltf_document(&bytes)?;
@@ -2478,7 +2803,7 @@ pub fn load_gltf(path: impl AsRef<Path>) -> Result<GlbAsset> {
 ///
 /// Rejects malformed or out-of-profile content, external resources and assets
 /// exceeding the fixed geometry, hierarchy, file or decoded image budgets.
-pub fn decode_glb(bytes: &[u8]) -> Result<GlbAsset> {
+pub fn decode_glb(bytes: &[u8]) -> Result<SceneAsset> {
 	let (document, buffers) = read_glb_document(bytes)?;
 	finish(
 		document,
@@ -2496,7 +2821,7 @@ pub fn decode_glb(bytes: &[u8]) -> Result<GlbAsset> {
 ///
 /// Rejects malformed or out-of-profile content, non-`data:` URIs and assets
 /// exceeding the fixed geometry, hierarchy or decoded image budgets.
-pub fn decode_gltf(bytes: &[u8]) -> Result<GlbAsset> {
+pub fn decode_gltf(bytes: &[u8]) -> Result<SceneAsset> {
 	let document = read_gltf_document(bytes)?;
 	let resolved = document.resolve_resources(|uri| {
 		wire::data_uri_bytes(uri)?.ok_or_else(|| invalid("external resource URIs require load_gltf"))
@@ -2504,7 +2829,7 @@ pub fn decode_gltf(bytes: &[u8]) -> Result<GlbAsset> {
 	finish(document, resolved)
 }
 
-fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
+fn finish(document: Document, resolved: ResolvedResources) -> Result<SceneAsset> {
 	let buffers = &resolved.buffers;
 	let selected = document
 		.scenes
@@ -2615,9 +2940,9 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 			)
 		};
 		let alpha_mode = match material.alpha_mode.as_deref().unwrap_or("OPAQUE") {
-			"OPAQUE" => super::AlphaMode::Opaque,
-			"MASK" => super::AlphaMode::AlphaTest,
-			"BLEND" => super::AlphaMode::Blend,
+			"OPAQUE" => super::super::AlphaMode::Opaque,
+			"MASK" => super::super::AlphaMode::AlphaTest,
+			"BLEND" => super::super::AlphaMode::Blend,
 			_ => return Err(invalid("unknown material alphaMode")),
 		};
 		let alpha_cutoff = material.alpha_cutoff.unwrap_or(0.5);
@@ -2945,8 +3270,13 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 				metalness,
 				roughness,
 				orm_texture: orm.map(|image| TextureHandle(resource_id(image))),
+				occlusion_texture: occlusion.map(|image| TextureHandle(resource_id(image))),
 				normal_texture: normal.map(|image| TextureHandle(resource_id(image))),
+				transmission_texture: transmission_map.map(|image| TextureHandle(resource_id(image))),
+				thickness_texture: thickness_map.map(|image| TextureHandle(resource_id(image))),
 				emission_texture: emission_map.map(|image| TextureHandle(resource_id(image))),
+				coat_weight_texture: coat_map.map(|image| TextureHandle(resource_id(image))),
+				coat_roughness_texture: coat_roughness_map.map(|image| TextureHandle(resource_id(image))),
 				coat_normal_texture: coat_normal_map.map(|image| TextureHandle(resource_id(image))),
 				normal_scale,
 				specular_ior: ior,
@@ -2962,7 +3292,7 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 				} else {
 					emissive_strength
 				},
-				opacity: if alpha_mode == super::AlphaMode::AlphaTest && alpha_cutoff > 1.0 {
+				opacity: if alpha_mode == super::super::AlphaMode::AlphaTest && alpha_cutoff > 1.0 {
 					0.0
 				} else {
 					factor[3]
@@ -3298,7 +3628,13 @@ fn finish(document: Document, resolved: ResolvedResources) -> Result<GlbAsset> {
 			}
 		}
 	}
-	Ok(GlbAsset::from_parts(
+	scene.texture_paths = vec![String::new(); next_image_index];
+	for (i, image) in document.images.iter().enumerate() {
+		if let Some(label) = image.source_label() {
+			scene.texture_paths[i] = label.to_owned();
+		}
+	}
+	Ok(SceneAsset::from_parts(
 		scene,
 		images,
 		materials,

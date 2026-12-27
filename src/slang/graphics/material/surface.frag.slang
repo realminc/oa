@@ -11,6 +11,122 @@
 
 #include "surface_material.slang"
 
+// ── Optional OA DNA JIT feature-bit specialization ────────────────────────────
+// When `OA_SPECIALIZED_SURFACE_FLAGS` is defined, inactive display modes,
+// shading lobes, and `discard` paths are constant-folded away by Slang,
+// shrinking VGPR pressure and restoring Hardware Early-Z on opaque materials.
+uint surface_spec_mode(MaterialParams material) {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return OA_SPECIALIZED_SURFACE_FLAGS & 0x7u;
+#else
+	return material.inspection_mode & 0xFFu;
+#endif
+}
+
+bool surface_spec_unlit(MaterialParams material) {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 3)) != 0u;
+#else
+	return material.unlit != 0;
+#endif
+}
+
+bool surface_spec_has_normal(MaterialParams material) {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 4)) != 0u;
+#else
+	return (material.inspection_mode & GLB_HAS_NORMAL) != 0;
+#endif
+}
+
+bool surface_spec_allow_coat() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 5)) != 0u;
+#else
+	return true;
+#endif
+}
+
+bool surface_spec_allow_sheen() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 6)) != 0u;
+#else
+	return true;
+#endif
+}
+
+bool surface_spec_allow_aniso() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 7)) != 0u;
+#else
+	return true;
+#endif
+}
+
+bool surface_spec_allow_transmission() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 8)) != 0u;
+#else
+	return true;
+#endif
+}
+
+bool surface_spec_allow_sss() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 9)) != 0u;
+#else
+	return true;
+#endif
+}
+
+bool surface_spec_allow_world_gi() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 10)) != 0u;
+#else
+	return true;
+#endif
+}
+
+bool surface_spec_ibl_ready_const() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 11)) != 0u;
+#else
+	return false;
+#endif
+}
+
+bool surface_spec_alpha_mask(MaterialParams material) {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 12)) != 0u;
+#else
+	return (material.inspection_mode & GLB_ALPHA_MASK) != 0;
+#endif
+}
+
+bool surface_spec_hardware_cull() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 13)) != 0u;
+#else
+	return false;
+#endif
+}
+
+bool surface_spec_allow_local_lights() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 14)) != 0u;
+#else
+	return true;
+#endif
+}
+
+bool surface_spec_allow_shadows() {
+#ifdef OA_SPECIALIZED_SURFACE_FLAGS
+	return (OA_SPECIALIZED_SURFACE_FLAGS & (1u << 15)) != 0u;
+#else
+	return true;
+#endif
+}
+
 // ── Descriptor bindings ───────────────────────────────────────────────────────
 
 [[vk::binding(0, 0)]] ConstantBuffer<SceneLights>  scene_lights;
@@ -24,6 +140,9 @@
 [[vk::binding(8, 0)]] StructuredBuffer<float4> env_sh;
 [[vk::binding(9, 0)]] Sampler2D material_textures[BINDLESS_TEXTURE_CAPACITY];
 [[vk::binding(10, 0)]] StructuredBuffer<MaterialParams> materials;
+[[vk::binding(11, 0)]] StructuredBuffer<ClusteredLight> clustered_lights;
+[[vk::binding(12, 0)]] StructuredBuffer<uint2> cluster_grid;
+[[vk::binding(13, 0)]] StructuredBuffer<uint> cluster_indices;
 
 // Scene fragments write LINEAR HDR color into the R16G16B16A16_SFLOAT
 // intermediate attachment. The ScenePost resolve pass owns the display
@@ -34,6 +153,9 @@ float srgb_to_linear(float value) {
 }
 
 float key_visibility(float3 position, float3 normal) {
+	if (!surface_spec_allow_shadows()) {
+		return 1.0;
+	}
 	float facing = saturate(dot(normal, normalize(scene_lights.directional[0].direction)));
 	return sample_key_visibility(key_shadow_depth, scene_lights, position, facing);
 }
@@ -240,15 +362,21 @@ float3 coat_absorption(MaterialParams material, float3 N, float3 V, float covera
 }
 
 float4 surface_scattering(MaterialParams material) {
+	if (!surface_spec_allow_sss()) {
+		return float4(0.0);
+	}
 	return float4(saturate(material.subsurface_color), material.subsurface_weight);
 }
 
 float3 subsurface_wrap(MaterialParams material) {
+	if (!surface_spec_allow_sss()) {
+		return float3(0.0);
+	}
 	return material.subsurface_radius / (1.0 + material.subsurface_radius);
 }
 
 float4 combine_fuzz(MaterialParams material, float3 N, float3 V, float3 direct_fuzz, float3 dome) {
-	if (material.sheen_weight <= 0.0) {
+	if (!surface_spec_allow_sheen() || material.sheen_weight <= 0.0) {
 		return float4(0.0);
 	}
 	float roughness = material.sheen_roughness;
@@ -295,6 +423,9 @@ float3 glb_normal(SurfaceVertexOutput input, float2 uv, float3 normal, float3 ma
 }
 
 float4 surface_anisotropy(MaterialParams material, SurfaceVertexOutput input, float2 uv, float3 N, bool authored_tangents) {
+	if (!surface_spec_allow_aniso()) {
+		return float4(0.0);
+	}
 	float strength = material.specular_anisotropy;
 	if (strength <= 0.0) {
 		return float4(0.0);
@@ -335,7 +466,7 @@ float4 sample_transmitted_scene(
 			* perceptual_roughness;
 		float2 extent = float2(width, height);
 		int2 pixel_exit = min(int2(uv_exit * extent), int2(width - 1, height - 1));
-		if (travel > 0.0 && opaque_depth.Load(int3(pixel_exit, 0)) + 1e-5 < input.sv_position.z) {
+		if (travel > 0.0 && opaque_depth.Load(int3(pixel_exit, 0)) - 1e-5 > input.sv_position.z) {
 			// Keep opaque foreground objects from bleeding into the refraction.
 			backdrop = opaque_scene.SampleLevel(input.sv_position.xy / extent, 0.0);
 		} else {
@@ -382,15 +513,17 @@ float4 render_glb(
 	bool front_face,
 	float3 base_texel,
 	float coverage,
+	uint oa_graph_mask,
+	float3 oa_graph_normal,
 	out float4 gb_normal_roughness,
 	out float4 gb_f0_mask
 ) {
 	gb_normal_roughness = float4(0.0, 1.0, 0.0, 1.0);
 	gb_f0_mask = float4(0.0, 0.0, 0.0, 0.0);
-	uint mode = material.inspection_mode & 0xFF;
+	uint mode = surface_spec_mode(material);
 	if (mode == GLB_WIREFRAME) {
 		// Authored display tint, linearized for the HDR attachment.
-		return float4(srgb_to_linear(0.68), srgb_to_linear(0.81), srgb_to_linear(0.94), 1.0);
+		return float4(srgb_to_linear(0.16), srgb_to_linear(0.16), srgb_to_linear(0.16), 1.0);
 	}
 
 	// Middle gray is authored in display sRGB. Lighting runs in linear HDR.
@@ -400,15 +533,20 @@ float4 render_glb(
 	if (mode == GLB_BASE_COLOR) {
 		return float4(base, 1.0);
 	}
-	if (material.unlit != 0 && mode != GLB_SHADED) {
-		float2 emit_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_EMISSION, material);
-		float3 emission = material_textures[material.tex_idx1.x].Sample(emit_uv).rgb * material.emission_color * material.emission_scale;
+	if (surface_spec_unlit(material) && mode != GLB_SHADED) {
+		float3 emission = material.emission_color * material.emission_scale;
+		if ((oa_graph_mask & OA_GRAPH_EMISSION) == 0) {
+			float2 emit_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_EMISSION, material);
+			emission *= material_textures[material.tex_idx1.x].Sample(emit_uv).rgb;
+		}
 		return float4((base + emission) * scene_lights.env_params.w, 1.0);
 	}
 	float3 face_normal = unit_or(cross(ddy(input.world_position), ddx(input.world_position)), float3(0.0, 0.0, 1.0));
 	float3 vertex_normal = unit_or(input.world_normal, front_face ? face_normal : -face_normal);
 	float3 N = vertex_normal;
-	if ((material.inspection_mode & GLB_HAS_NORMAL) != 0) {
+	if ((oa_graph_mask & OA_GRAPH_NORMAL) != 0) {
+		N = glb_normal(input, uv, N, oa_graph_normal);
+	} else if (surface_spec_has_normal(material)) {
 		float2 normal_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_NORMAL, material);
 		float3 map_normal = surface_decode_imported_normal(material_textures[material.tex_idx0.z].Sample(normal_uv).xyz, material);
 		N = glb_normal(input, normal_uv, N, map_normal);
@@ -416,7 +554,8 @@ float4 render_glb(
 	if (!front_face) {
 		N = -N;
 	}
-	bool ibl_ready = scene_lights.use_ibl != 0 && scene_lights.env_ibl.x > 0.5;
+	bool ibl_ready = surface_spec_ibl_ready_const()
+		|| (scene_lights.use_ibl != 0 && scene_lights.env_ibl.x > 0.5);
 	if (mode == GLB_SHADED) {
 		gb_normal_roughness = float4(N, 1.0);
 		float shadow = key_visibility(input.world_position, face_normal);
@@ -463,8 +602,10 @@ float4 render_glb(
 		// Sorted, premultiplied preview. Use the existing IOR/Fresnel helpers
 		// so even a fully transmissive surface retains its glancing silhouette.
 		float2 trans_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_TRANSMISSION, material);
-		float transmission = material.transmission * material_textures[material.tex_idx1.y].Sample(trans_uv).r
-			* (1.0 - material.metalness);
+		float trans_tex = (oa_graph_mask & OA_GRAPH_TRANSMISSION) != 0
+			? 1.0
+			: material_textures[material.tex_idx1.y].Sample(trans_uv).r;
+		float transmission = material.transmission * trans_tex * (1.0 - material.metalness);
 		float3 V = surface_view(input.world_position, N);
 		float3 H = unit_or(highlight_L + V, N);
 		float fresnel = fresnel_schlick(f0_from_ior(material.specular_ior), dot(N, V)).r;
@@ -479,22 +620,38 @@ float4 render_glb(
 	float2 occ_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_OCCLUSION, material);
 	float2 emit_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_EMISSION, material);
 	float3 mr = material_textures[material.tex_idx0.y].Sample(orm_uv).rgb;
-	float roughness = clamp(material.roughness * mr.g, 0.045, 1.0);
-	float metalness = saturate(material.metalness * mr.b);
-	float ao = lerp(1.0, material_textures[material.tex_idx0.w].Sample(occ_uv).r, material.occlusion_strength);
-	float3 emission = material_textures[material.tex_idx1.x].Sample(emit_uv).rgb * material.emission_color * material.emission_scale;
+	float raw_roughness = (oa_graph_mask & OA_GRAPH_ROUGHNESS) != 0
+		? material.roughness
+		: material.roughness * mr.g;
+	float roughness = clamp(raw_roughness, 0.045, 1.0);
+	float metalness = (oa_graph_mask & OA_GRAPH_METALNESS) != 0
+		? saturate(material.metalness)
+		: saturate(material.metalness * mr.b);
+	float ao = (oa_graph_mask & OA_GRAPH_OCCLUSION) != 0
+		? saturate(material.occlusion_strength)
+		: lerp(1.0, material_textures[material.tex_idx0.w].Sample(occ_uv).r, material.occlusion_strength);
+	float3 emit_tex = (oa_graph_mask & OA_GRAPH_EMISSION) != 0
+		? float3(1.0)
+		: material_textures[material.tex_idx1.x].Sample(emit_uv).rgb;
+	float3 emission = emit_tex * material.emission_color * material.emission_scale;
 	float3 V = surface_view(input.world_position, N);
 	float4 tangent = surface_anisotropy(material, input, uv, N, true);
 	float dielectric_f0 = (material.specular_ior - 1.0) / (material.specular_ior + 1.0);
-	float3 f0 = f0_blend(base, float3(dielectric_f0 * dielectric_f0), metalness);
-	float coat_weight = material.coat_weight;
+	float3 f0_diel = float3(dielectric_f0 * dielectric_f0) * material.specular_color;
+	float3 f0 = f0_blend(base, f0_diel, metalness);
+	float coat_weight = surface_spec_allow_coat() ? material.coat_weight : 0.0;
 	float coat_roughness = clamp(material.coat_roughness, 0.045, 1.0);
 	float3 coat_normal = vertex_normal;
-	if (coat_weight > 0.0) {
+	if (surface_spec_allow_coat() && coat_weight > 0.0) {
 		float2 cw_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_COAT_WEIGHT, material);
 		float2 cr_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_COAT_ROUGHNESS, material);
-		coat_weight *= material_textures[material.tex_idx1.z].Sample(cw_uv).r;
-		coat_roughness = clamp(material.coat_roughness * material_textures[material.tex_idx1.w].Sample(cr_uv).g, 0.045, 1.0);
+		if ((oa_graph_mask & OA_GRAPH_COAT_WEIGHT) == 0) {
+			coat_weight *= material_textures[material.tex_idx1.z].Sample(cw_uv).r;
+		}
+		float raw_coat_r = (oa_graph_mask & OA_GRAPH_COAT_ROUGHNESS) != 0
+			? material.coat_roughness
+			: material.coat_roughness * material_textures[material.tex_idx1.w].Sample(cr_uv).g;
+		coat_roughness = clamp(raw_coat_r, 0.045, 1.0);
 		if ((material.inspection_mode & GLB_HAS_COAT_NORMAL) != 0) {
 			float2 cn_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_COAT_NORMAL, material);
 			float3 map_normal = material_textures[material.tex_idx2.x].Sample(cn_uv).xyz * 2.0 - 1.0;
@@ -503,7 +660,7 @@ float4 render_glb(
 		}
 	}
 	coat_normal = front_face ? coat_normal : -coat_normal;
-	bool coat_active = coat_weight > 0.0 && material.coat_ior != 1.0;
+	bool coat_active = surface_spec_allow_coat() && coat_weight > 0.0 && material.coat_ior != 1.0;
 	{
 		float3 ssr_n = N;
 		float ssr_r = roughness;
@@ -517,18 +674,20 @@ float4 render_glb(
 		gb_normal_roughness = float4(ssr_n, ssr_r);
 		gb_f0_mask = float4(ssr_f0, 1.0);
 	}
-	bool fuzz_active = material.sheen_weight > 0.0;
+	bool fuzz_active = surface_spec_allow_sheen() && material.sheen_weight > 0.0;
 	float3 fuzz_normal = fuzz_active ? unit_or(lerp(N, coat_normal, coat_weight), N) : N;
 	float4 fuzz_param = fuzz_active
 		? float4(saturate(material.sheen_color) * material.sheen_weight, material.sheen_roughness)
 		: float4(0.0, 0.0, 0.0, -1.0);
 
 	float shadow = key_visibility(input.world_position, face_normal);
-	SurfaceDirectResult direct_res = evaluate_surface_lights(
-		scene_lights, input.world_position, N, V, base, f0, roughness * roughness, metalness,
+	SurfaceDirectResult direct_res = evaluate_surface_lights_clustered(
+		scene_lights, input.world_position, input.sv_position.xy, N, V, base, f0, roughness * roughness, metalness,
 		shadow, material.diffuse_roughness, tangent, surface_scattering(material), subsurface_wrap(material),
 		coat_active, coat_normal, coat_roughness * coat_roughness,
-		fuzz_active, fuzz_normal, fuzz_param
+		fuzz_active, fuzz_normal, fuzz_param,
+		surface_spec_allow_local_lights(),
+		clustered_lights, cluster_grid, cluster_indices
 	);
 	float3 direct = direct_res.diffuse + direct_res.specular;
 	// Neutral ambient fill for the camera light and missing environments.
@@ -544,7 +703,7 @@ float4 render_glb(
 	float3 indirect_fresnel = fresnel_schlick_roughness(f0, n_dot_v, roughness);
 	float env_blur = saturate(scene_lights.env_params.y);
 	float3 specular_ibl;
-	if (scene_lights.use_ibl != 0 && scene_lights.ambient_scale > 0.0) {
+	if ((surface_spec_ibl_ready_const() || scene_lights.use_ibl != 0) && scene_lights.ambient_scale > 0.0) {
 		if (ibl_ready) {
 			float spec_r = saturate(roughness + env_blur);
 			diffuse_dome = ibl_diffuse(N, env_sh, scene_lights.env_params.x) + studio_lobes_convolved(N, 0.6);
@@ -560,7 +719,7 @@ float4 render_glb(
 		specular_ibl = lerp(0.24, 0.85, sky_weight) * indirect_fresnel;
 	}
 	float3 diffuse_indirect = scene_lights.ambient_scale * diffuse_dome;
-	if (scene_lights.gi_grid_dims.w != 0 && scene_lights.gi_grid_min.w > 0.0) {
+	if (surface_spec_allow_world_gi() && scene_lights.gi_grid_dims.w != 0 && scene_lights.gi_grid_min.w > 0.0) {
 		// Probes separate directional sky visibility (alpha) from bounced
 		// surface/emissive radiance (rgb) — like Lumen's radiance cache.
 		// Local outdoor crevices already have per-pixel baked AO + SSAO, so
@@ -573,31 +732,41 @@ float4 render_glb(
 		float sky_vis = lerp(1.0, sky_occ, saturate(gi_strength));
 		diffuse_indirect = diffuse_indirect * sky_vis + probe_gi.rgb * gi_strength;
 	}
-	float3 ambient = diffuse_indirect * lerp(base, saturate(material.subsurface_color), material.subsurface_weight)
+	float3 diffuse_albedo = surface_spec_allow_sss()
+		? lerp(base, saturate(material.subsurface_color), material.subsurface_weight)
+		: base;
+	float3 ambient = diffuse_indirect * diffuse_albedo
 		* (1.0 - metalness) * (1.0 - indirect_fresnel)
 		+ scene_lights.ambient_scale * specular_ibl;
 	float3 coat_dome = float3(0.0);
 	if (coat_active && scene_lights.ambient_scale > 0.0) {
 		float3 coat_reflection = reflect(-V, coat_normal);
 		float coat_sky = lerp(smoothstep(-0.2, 0.35, coat_reflection.y), 0.5, coat_roughness);
-		coat_dome = scene_lights.use_ibl != 0
+		coat_dome = (surface_spec_ibl_ready_const() || scene_lights.use_ibl != 0)
 			? (ibl_ready
 				? (ibl_prefiltered_sample(coat_reflection, saturate(coat_roughness + env_blur), env_prefiltered, scene_lights.env_params.x)
 					+ studio_lobes_convolved(coat_reflection, saturate(coat_roughness + env_blur)))
 				: dome_lobe(coat_reflection, 2.0 * coat_roughness * coat_roughness))
 			: lerp(0.24, 0.85, coat_sky);
 	}
-	float throughput;
-	float3 coat = combine_coat(
-		material, coat_normal, V, direct_res.coat, scene_lights.ambient_scale * coat_dome * ao, coat_weight, throughput
-	);
-	float3 absorption = coat_absorption(material, coat_normal, V, coat_weight);
+	float throughput = 1.0;
+	float3 coat = float3(0.0);
+	float3 absorption = float3(1.0);
+	if (surface_spec_allow_coat()) {
+		coat = combine_coat(
+			material, coat_normal, V, direct_res.coat, scene_lights.ambient_scale * coat_dome * ao, coat_weight, throughput
+		);
+		absorption = coat_absorption(material, coat_normal, V, coat_weight);
+	}
 	float4 fuzz = combine_fuzz(material, fuzz_normal, V, direct_res.fuzz, diffuse_indirect * ao);
 	float3 radiance = clamp(throughput * absorption * (direct + ambient * ao + emission) + coat, 0.0, 60000.0);
-	if (material.transmission > 0.0) {
+	if (surface_spec_allow_transmission() && material.transmission > 0.0) {
 		float2 trans_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_TRANSMISSION, material);
 		float2 thick_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_THICKNESS, material);
-		float transmission = material.transmission * material_textures[material.tex_idx1.y].Sample(trans_uv).r * (1.0 - metalness);
+		float trans_tex = (oa_graph_mask & OA_GRAPH_TRANSMISSION) != 0
+			? 1.0
+			: material_textures[material.tex_idx1.y].Sample(trans_uv).r;
+		float transmission = material.transmission * trans_tex * (1.0 - metalness);
 		float3 reflected = max(direct_res.specular + scene_lights.ambient_scale * specular_ibl * ao, 0.0);
 		float3 F = fresnel_schlick(f0, n_dot_v);
 		float reflectance = 1.0 - throughput * (1.0 - max(F.r, max(F.g, F.b)));
@@ -606,8 +775,11 @@ float4 render_glb(
 			return composite_transmission(radiance, reflected_surface, float4(0.0),
 				fuzz, transmission, coverage, reflectance);
 		}
+		float thick_tex = (oa_graph_mask & OA_GRAPH_THICKNESS) != 0
+			? 1.0
+			: material_textures[material.tex_idx2.y].Sample(thick_uv).g;
 		float thickness = material.volume_thickness > 0.0
-			? material.volume_thickness * material_textures[material.tex_idx2.y].Sample(thick_uv).g
+			? material.volume_thickness * thick_tex
 			: 0.0;
 		float4 backdrop = float4(0.0);
 		if (transmission > 0.0 && reflectance < 1.0) {
@@ -618,7 +790,7 @@ float4 render_glb(
 			float3 refraction_normal = material.volume_thickness > 0.0 && !authored_volume ? vertex_normal : N;
 			float3 ray = refract(-V, refraction_normal, 1.0 / material.specular_ior);
 			backdrop = sample_transmitted_scene(material, input, ray, thickness, roughness,
-				saturate(material.roughness * mr.g), false);
+				saturate(raw_roughness), false);
 			// A thickness edit on imported thin plastic retains its coverage tint.
 			float3 tint = authored_volume ? base : lerp(float3(1.0), base, coverage);
 			backdrop.rgb *= tint * absorption;
@@ -663,28 +835,43 @@ SurfaceFragmentOutput main(SurfaceVertexOutput input, bool front_face : SV_IsFro
 	MaterialParams material = materials[pc.material_index];
 	float4 gb_nr = float4(0.0, 1.0, 0.0, 1.0);
 	float4 gb_f0 = float4(0.0, 0.0, 0.0, 0.0);
-	uint mode = material.inspection_mode & 0xFF;
-	bool reject_face = (pc.face_pass == 1 && front_face) || (pc.face_pass == 2 && !front_face)
-		|| (mode != GLB_WIREFRAME && surface_rejects_face(material, front_face));
-	// Face rejection is uniform across every triangle and 2x2 quad, so rejecting
-	// before sampling skips all PBR texture fetches, shadows, and IBL safely.
-	if (reject_face && (mode != 0 || material.transmission > 0.0)) {
-		discard;
+	uint mode = surface_spec_mode(material);
+	if (!surface_spec_hardware_cull()) {
+		bool reject_face = (pc.face_pass == 1 && front_face) || (pc.face_pass == 2 && !front_face)
+			|| (mode != GLB_WIREFRAME && surface_rejects_face(material, front_face));
+		// Face rejection is uniform across every triangle and 2x2 quad, so rejecting
+		// before sampling skips all PBR texture fetches, shadows, and IBL safely.
+		if (reject_face && (mode != 0 || (surface_spec_allow_transmission() && material.transmission > 0.0))) {
+			discard;
+		}
 	}
 	float2 uv = surface_uv(input.uv, material);
+	uint oa_graph_mask = 0u;
+	float3 oa_graph_normal = float3(0.0, 0.0, 1.0);
+#ifdef OA_MATERIAL_GRAPH
+	// Node-graph statements splice in at the marker line below (OA DNA JIT
+	// specialization). May read/assign `material.*`, `oa_graph_mask`,
+	// `oa_graph_normal`, `uv`, `input`, `material_textures`, `pc`, and `materials`.
+@@OA_MATERIAL_GRAPH@@
+#endif
 	if (mode != 0) {
 		float2 base_uv = surface_map_uv(input.uv, input.uv1, GLB_UV1_BASE_COLOR, material);
-		bool masked = (material.inspection_mode & GLB_ALPHA_MASK) != 0;
+		bool masked = surface_spec_alpha_mask(material);
 		bool blended = (material.inspection_mode & GLB_ALPHA_BLEND) != 0;
 		bool needs_base = mode != GLB_WIREFRAME && (mode != GLB_SHADED || masked || blended);
 		float4 texel = needs_base ? material_textures[material.tex_idx0.x].Sample(base_uv) : float4(1.0);
 		float alpha = texel.a * material.opacity;
-		float4 color = render_glb(material, input, base_uv, front_face, texel.rgb, blended ? alpha : 1.0, gb_nr, gb_f0);
+		float4 color = render_glb(
+			material, input, base_uv, front_face, texel.rgb, blended ? alpha : 1.0,
+			oa_graph_mask, oa_graph_normal, gb_nr, gb_f0
+		);
 		// Finish implicit samples and derivatives before alpha-mask rejection.
 		if (masked && alpha < material.alpha_cutoff) {
 			discard;
 		}
-		float4 final_color = blended && material.transmission == 0.0 ? float4(color.rgb * alpha, alpha) : color;
+		float4 final_color = blended && (!surface_spec_allow_transmission() || material.transmission == 0.0)
+			? float4(color.rgb * alpha, alpha)
+			: color;
 		return pack_surface_output(final_color, gb_nr, gb_f0);
 	}
 
@@ -741,7 +928,7 @@ SurfaceFragmentOutput main(SurfaceVertexOutput input, bool front_face : SV_IsFro
 
 	// ── Derived BRDF inputs ───────────────────────────────────────────────────
 	float  alpha    = roughness * roughness; // perceptual → linear roughness
-	float3 f0_diel  = f0_from_ior(material.specular_ior) * material.specular_tint;
+	float3 f0_diel  = f0_from_ior(material.specular_ior) * material.specular_color;
 	float3 f0       = f0_blend(base_color, f0_diel, metalness);
 	float3 V        = surface_view(input.world_position, N);
 	float  n_dot_v  = saturate(dot(N, V));
@@ -765,13 +952,15 @@ SurfaceFragmentOutput main(SurfaceVertexOutput input, bool front_face : SV_IsFro
 	float4 fuzz_param = fuzz_active
 		? float4(saturate(material.sheen_color) * material.sheen_weight, material.sheen_roughness)
 		: float4(0.0, 0.0, 0.0, -1.0);
-	SurfaceDirectResult direct_res = evaluate_surface_lights(
+	SurfaceDirectResult direct_res = evaluate_surface_lights_clustered(
 		scene_lights,
-		input.world_position, N, V,
+		input.world_position, input.sv_position.xy, N, V,
 		base_color, f0, alpha, metalness, 1.0, material.diffuse_roughness,
 		tangent, surface_scattering(material), subsurface_wrap(material),
 		coat_active, N, coat_roughness * coat_roughness,
-		fuzz_active, N, fuzz_param
+		fuzz_active, N, fuzz_param,
+		surface_spec_allow_local_lights(),
+		clustered_lights, cluster_grid, cluster_indices
 	);
 	float3 radiance = direct_res.diffuse + direct_res.specular;
 
@@ -816,7 +1005,7 @@ SurfaceFragmentOutput main(SurfaceVertexOutput input, bool front_face : SV_IsFro
 	radiance = min(radiance, float3(60000.0, 60000.0, 60000.0));
 	float4 fuzz = combine_fuzz(material, N, V, direct_res.fuzz, scene_lights.ambient_color * scene_lights.ambient_scale * ao);
 
-	if (material.transmission > 0.0) {
+	if (surface_spec_allow_transmission() && material.transmission > 0.0) {
 		float transmission = material.transmission * (1.0 - metalness);
 		float3 F = fresnel_schlick(f0, n_dot_v);
 		float reflectance = 1.0 - throughput * (1.0 - max(F.r, max(F.g, F.b)));

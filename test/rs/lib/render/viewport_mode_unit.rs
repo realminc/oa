@@ -254,7 +254,9 @@ impl ModelMode<'_> {
 #[test]
 #[ignore = "requires a Vulkan graphics device"]
 fn display_shortcuts_retry_after_render_targets_are_released() -> crate::Result<()> {
-	use super::{CameraNavigationConfig, GlbDisplayMode, InputEvent, InputEventKind, Key, PixelRect};
+	use super::{
+		CameraNavigationConfig, InputEvent, InputEventKind, Key, PixelRect, SceneDisplayMode,
+	};
 	use crate::{DeviceSelection, Runtime};
 	use std::path::Path;
 
@@ -301,7 +303,7 @@ fn display_shortcuts_retry_after_render_targets_are_released() -> crate::Result<
 	drop(retained.remove(0));
 	model.update_frame()?;
 	assert!(!model.content.view().dirty);
-	assert_eq!(model.display_mode(), GlbDisplayMode::Wireframe);
+	assert_eq!(model.display_mode(), SceneDisplayMode::Wireframe);
 	drop(keep_frame(&model)?);
 	drop(retained);
 	model.close()
@@ -314,7 +316,7 @@ fn ground_shadows_composite_behind_model_with_grid_hidden() -> crate::Result<()>
 	use crate::{
 		Color, DeviceSelection, Runtime,
 		render::{
-			Camera, GlbDisplayMode, Renderer, RendererConfig, ScenePostConfig, compile_scene_packets,
+			Camera, Renderer, RendererConfig, SceneDisplayMode, ScenePostConfig, compile_scene_packets,
 			load_glb,
 		},
 		vlm::Vec3,
@@ -393,9 +395,9 @@ fn ground_shadows_composite_behind_model_with_grid_hidden() -> crate::Result<()>
 		)
 	};
 	for anti_aliasing in [false, true] {
-		let without = render(false, 5.0, anti_aliasing, GlbDisplayMode::Rendered)?;
-		let with = render(true, 5.0, anti_aliasing, GlbDisplayMode::Rendered)?;
-		let sharp = render(true, 0.0, anti_aliasing, GlbDisplayMode::Rendered)?;
+		let without = render(false, 5.0, anti_aliasing, SceneDisplayMode::Rendered)?;
+		let with = render(true, 5.0, anti_aliasing, SceneDisplayMode::Rendered)?;
+		let sharp = render(true, 0.0, anti_aliasing, SceneDisplayMode::Rendered)?;
 		let mut shadowed_canvas = 0;
 		let mut opaque_mesh = 0;
 		let mut softened_edges = 0;
@@ -440,8 +442,8 @@ fn ground_shadows_composite_behind_model_with_grid_hidden() -> crate::Result<()>
 		);
 	}
 	assert_eq!(
-		render(false, 0.0, true, GlbDisplayMode::Textured)?,
-		render(true, 5.0, true, GlbDisplayMode::Textured)?,
+		render(false, 0.0, true, SceneDisplayMode::Textured)?,
+		render(true, 5.0, true, SceneDisplayMode::Textured)?,
 		"inspection modes must bypass the catcher"
 	);
 	let perspective =
@@ -454,7 +456,7 @@ fn ground_shadows_composite_behind_model_with_grid_hidden() -> crate::Result<()>
 				enabled,
 				5.0,
 				false,
-				GlbDisplayMode::Rendered,
+				SceneDisplayMode::Rendered,
 			)?
 			.as_chunks::<4>()
 			.0
@@ -558,7 +560,7 @@ fn independent_post_controls_shade_lit_modes_only() -> crate::Result<()> {
 	use crate::{
 		Color, DeviceSelection, Runtime,
 		render::{
-			Camera, GlbDisplayMode, Renderer, RendererConfig, ScenePostConfig, compile_scene_packets,
+			Camera, Renderer, RendererConfig, SceneDisplayMode, ScenePostConfig, compile_scene_packets,
 			load_glb,
 		},
 		vlm::Vec3,
@@ -640,9 +642,9 @@ fn independent_post_controls_shade_lit_modes_only() -> crate::Result<()> {
 		..off
 	};
 	for mode in [
-		GlbDisplayMode::Rendered,
-		GlbDisplayMode::Shaded,
-		GlbDisplayMode::Textured,
+		SceneDisplayMode::Rendered,
+		SceneDisplayMode::Shaded,
+		SceneDisplayMode::Textured,
 	] {
 		let plain = render(off, mode)?;
 		let occluded = render(ao, mode)?;
@@ -689,7 +691,7 @@ fn independent_post_controls_shade_lit_modes_only() -> crate::Result<()> {
 			"PF applies vignette over the canvas"
 		);
 	}
-	for mode in [GlbDisplayMode::Wireframe, GlbDisplayMode::BaseColor] {
+	for mode in [SceneDisplayMode::Wireframe, SceneDisplayMode::BaseColor] {
 		assert_eq!(
 			render(off, mode)?,
 			render(
@@ -705,7 +707,7 @@ fn independent_post_controls_shade_lit_modes_only() -> crate::Result<()> {
 		);
 	}
 	// Independent Use All Lights (`L`) and Shadows (`S`) work in Shaded & Textured too.
-	for mode in [GlbDisplayMode::Shaded, GlbDisplayMode::Textured] {
+	for mode in [SceneDisplayMode::Shaded, SceneDisplayMode::Textured] {
 		let render_studio = |studio: StudioLighting| -> crate::Result<Vec<u8>> {
 			renderer.collect()?;
 			renderer.begin_model_viewport(
@@ -756,7 +758,7 @@ fn msaa_sample_count_switch_recreates_targets_and_pipelines() -> crate::Result<(
 	use crate::{
 		Color, DeviceSelection, Runtime,
 		render::{
-			Camera, GlbDisplayMode, Renderer, RendererConfig, ScenePostConfig, compile_scene_packets,
+			Camera, Renderer, RendererConfig, SceneDisplayMode, ScenePostConfig, compile_scene_packets,
 			load_glb,
 		},
 		vlm::Vec3,
@@ -803,7 +805,7 @@ fn msaa_sample_count_switch_recreates_targets_and_pipelines() -> crate::Result<(
 		renderer.begin_model_viewport(
 			&asset,
 			&camera,
-			GlbDisplayMode::Shaded,
+			SceneDisplayMode::Shaded,
 			None,
 			&ScenePostConfig {
 				enabled: false,
@@ -835,7 +837,7 @@ fn emissive_viewport_fixture(
 	runtime: &crate::Runtime,
 	emitter_position: crate::vlm::Vec3,
 ) -> crate::Result<(
-	crate::render::GlbScene,
+	crate::render::SceneModel,
 	crate::render::Renderer<'_>,
 	crate::render::MaterialId,
 )> {
@@ -927,7 +929,7 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 	use super::StudioLighting;
 	use crate::{
 		DeviceSelection, Runtime,
-		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		render::{Camera, SceneDisplayMode, ScenePostConfig},
 		vlm::Vec3,
 	};
 
@@ -1018,8 +1020,8 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 
 	// 1. Emissive proxy lights illuminate nearby non-emissive surfaces in both
 	// Rendered and Shaded (with L=on) modes.
-	let rendered_no_proxy = render(GlbDisplayMode::Rendered, base_post, dark_studio(false))?;
-	let rendered_with_proxy = render(GlbDisplayMode::Rendered, base_post, dark_studio(true))?;
+	let rendered_no_proxy = render(SceneDisplayMode::Rendered, base_post, dark_studio(false))?;
+	let rendered_with_proxy = render(SceneDisplayMode::Rendered, base_post, dark_studio(true))?;
 	let (r0, _, b0) = channel_sums(&rendered_no_proxy);
 	let (r1, _, b1) = channel_sums(&rendered_with_proxy);
 	assert!(
@@ -1032,8 +1034,8 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 		exposure: 0.0,
 		..base_post
 	};
-	let shaded_no_proxy = render(GlbDisplayMode::Shaded, shaded_post, dark_studio(false))?;
-	let shaded_with_proxy = render(GlbDisplayMode::Shaded, shaded_post, dark_studio(true))?;
+	let shaded_no_proxy = render(SceneDisplayMode::Shaded, shaded_post, dark_studio(false))?;
+	let shaded_with_proxy = render(SceneDisplayMode::Shaded, shaded_post, dark_studio(true))?;
 	assert_ne!(
 		shaded_no_proxy, shaded_with_proxy,
 		"emissive proxy lights must also illuminate Shaded mode when L is active"
@@ -1047,7 +1049,7 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 		indirect_radius: 2.0,
 		..base_post
 	};
-	let rendered_with_ssgi = render(GlbDisplayMode::Rendered, ssgi_post, dark_studio(false))?;
+	let rendered_with_ssgi = render(SceneDisplayMode::Rendered, ssgi_post, dark_studio(false))?;
 	let (r_ssgi, _, b_ssgi) = channel_sums(&rendered_with_ssgi);
 
 	// 3. Multi-mip HDR bloom produces soft glow on transparent background pixels
@@ -1057,7 +1059,7 @@ fn emissive_proxy_lights_ssgi_and_bloom_illuminate_nearby_surfaces() -> crate::R
 		bloom_threshold: 1.0,
 		..base_post
 	};
-	let rendered_with_bloom = render(GlbDisplayMode::Rendered, bloom_post, dark_studio(false))?;
+	let rendered_with_bloom = render(SceneDisplayMode::Rendered, bloom_post, dark_studio(false))?;
 	let halo_pixels = rendered_no_proxy
 		.as_chunks::<4>()
 		.0
@@ -1084,7 +1086,7 @@ fn physical_viewport_keeps_emissive_bounce_visible() -> crate::Result<()> {
 	use super::StudioLighting;
 	use crate::{
 		DeviceSelection, Runtime,
-		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		render::{Camera, SceneDisplayMode, ScenePostConfig},
 		vlm::Vec3,
 	};
 	let device = std::env::var("OA_TEST_DEVICE_INDEX")
@@ -1132,12 +1134,12 @@ fn physical_viewport_keeps_emissive_bounce_visible() -> crate::Result<()> {
 		world_gi: true,
 		..physical_post
 	};
-	let render = |asset: &crate::render::GlbScene, post| -> crate::Result<Vec<u8>> {
+	let render = |asset: &crate::render::SceneModel, post| -> crate::Result<Vec<u8>> {
 		renderer.collect()?;
 		renderer.begin_model_viewport(
 			asset,
 			&camera,
-			GlbDisplayMode::Rendered,
+			SceneDisplayMode::Rendered,
 			None,
 			&post,
 			physical.clone(),
@@ -1167,7 +1169,7 @@ fn physical_viewport_keeps_emissive_bounce_visible() -> crate::Result<()> {
 		renderer.begin_model_viewport(
 			&asset,
 			&camera,
-			GlbDisplayMode::Rendered,
+			SceneDisplayMode::Rendered,
 			None,
 			&post,
 			sky_only.clone(),
@@ -1319,7 +1321,7 @@ fn auto_exposure_does_not_blow_out_a_visible_dome_behind_a_dark_subject() -> cra
 	use super::StudioLighting;
 	use crate::{
 		DeviceSelection, EnvironmentLightType, Runtime,
-		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		render::{Camera, SceneDisplayMode, ScenePostConfig},
 		vlm::Vec3,
 	};
 	use std::rc::Rc;
@@ -1359,7 +1361,7 @@ fn auto_exposure_does_not_blow_out_a_visible_dome_behind_a_dark_subject() -> cra
 	studio.image_dome = Some((
 		handle.upload_native_hdr_image(&storage, 4, 2)?,
 		1.0,
-		Rc::new(crate::render::gi::GiDomeMap::from_pixels(
+		Rc::new(crate::render::renderer::gi::GiDomeMap::from_pixels(
 			vec![1.0; 24],
 			4,
 			2,
@@ -1389,7 +1391,7 @@ fn auto_exposure_does_not_blow_out_a_visible_dome_behind_a_dark_subject() -> cra
 		renderer.begin_model_viewport(
 			&asset,
 			&camera,
-			GlbDisplayMode::Rendered,
+			SceneDisplayMode::Rendered,
 			None,
 			&post,
 			studio.clone(),
@@ -1413,7 +1415,7 @@ fn auto_exposure_physical_converges_without_oscillation() -> crate::Result<()> {
 	use super::StudioLighting;
 	use crate::{
 		DeviceSelection, EnvironmentLightType, Runtime,
-		render::{Camera, GlbDisplayMode, ScenePostConfig},
+		render::{Camera, SceneDisplayMode, ScenePostConfig},
 		vlm::Vec3,
 	};
 
@@ -1460,7 +1462,7 @@ fn auto_exposure_physical_converges_without_oscillation() -> crate::Result<()> {
 		renderer.begin_model_viewport(
 			&asset,
 			&camera,
-			GlbDisplayMode::Rendered,
+			SceneDisplayMode::Rendered,
 			None,
 			&post,
 			studio.clone(),
@@ -1492,7 +1494,7 @@ fn environment_dome_follows_source_and_visibility() -> crate::Result<()> {
 	use crate::{
 		Color, DeviceSelection, Runtime,
 		render::{
-			Camera, EnvironmentLightType, GlbDisplayMode, Renderer, RendererConfig, ScenePostConfig,
+			Camera, EnvironmentLightType, Renderer, RendererConfig, SceneDisplayMode, ScenePostConfig,
 			compile_scene_packets, load_glb,
 		},
 		vlm::Vec3,
@@ -1572,8 +1574,8 @@ fn environment_dome_follows_source_and_visibility() -> crate::Result<()> {
 	};
 
 	let mut studio = StudioLighting::default();
-	let rendered = GlbDisplayMode::Rendered;
-	let textured = GlbDisplayMode::Textured;
+	let rendered = SceneDisplayMode::Rendered;
+	let textured = SceneDisplayMode::Textured;
 	studio.set_environment_kind(EnvironmentLightType::Physical);
 	let (physical, _) = sample(&mut studio, rendered, 14.0)?;
 	assert_eq!(physical[3], 255);
@@ -1592,7 +1594,7 @@ fn environment_dome_follows_source_and_visibility() -> crate::Result<()> {
 	studio.image_dome = Some((
 		handle.upload_native_hdr_image(&storage, 4, 2)?,
 		1.0,
-		std::rc::Rc::new(crate::render::gi::GiDomeMap::from_pixels(
+		std::rc::Rc::new(crate::render::renderer::gi::GiDomeMap::from_pixels(
 			[1.0, 0.0, 0.0].repeat(8),
 			4,
 			2,
@@ -1873,7 +1875,7 @@ fn gpu_instanced_skeleton_overlay_renders_joints_and_bones() -> crate::Result<()
 		Color, DeviceSelection, Runtime,
 		core::Skeleton,
 		render::{
-			Camera, GlbDisplayMode, Renderer, RendererConfig, Scene, SceneAnimation, ScenePostConfig,
+			Camera, Renderer, RendererConfig, Scene, SceneAnimation, SceneDisplayMode, ScenePostConfig,
 			SceneSkeleton,
 		},
 		vlm::{Mat4, Vec3},
@@ -1956,7 +1958,7 @@ fn gpu_instanced_skeleton_overlay_renders_joints_and_bones() -> crate::Result<()
 	renderer.begin_model_viewport_with_overlay(
 		&asset,
 		&camera,
-		GlbDisplayMode::Shaded,
+		SceneDisplayMode::Shaded,
 		None,
 		&ScenePostConfig::default(),
 		studio,
@@ -1976,6 +1978,144 @@ fn gpu_instanced_skeleton_overlay_renders_joints_and_bones() -> crate::Result<()
 		lit_pixels > 50,
 		"expected GPU instanced skeleton overlay pixels, got {lit_pixels}"
 	);
+	renderer.close()?;
+	Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan graphics device"]
+fn gpu_instanced_joint_sphere_renders_three_wireframe_rings_only() -> crate::Result<()> {
+	use super::{
+		SceneSelectionHighlight, SkeletonOverlayOptions, StudioLighting, build_skeleton_overlay_payload,
+	};
+	use crate::{
+		Color, DeviceSelection, Runtime,
+		core::Skeleton,
+		render::{
+			Camera, Renderer, RendererConfig, Scene, SceneAnimation, SceneDisplayMode, ScenePostConfig,
+			SceneSkeleton,
+		},
+		vlm::{Mat4, Vec3},
+	};
+	let runtime = Runtime::builder()
+		.devices(DeviceSelection::Index(0))
+		.build()?;
+	let (skeleton, _) = Skeleton::from_usd_paths(
+		1,
+		"SingleJoint",
+		&["root".into()],
+		None,
+		Some(&[Mat4::identity()]),
+	)?;
+	let mut animation = SceneAnimation::default();
+	animation.skeletons.push(SceneSkeleton {
+		skeleton,
+		root_node: None,
+		joint_nodes: vec![Some(0)],
+		joint_display_radii: vec![0.45],
+		rest_scale: 1.0,
+		joint_bind_frames: Vec::new(),
+		active_clip: None,
+	});
+	animation.finalize(&Scene::default());
+	animation.skeletons[0].joint_display_radii = vec![0.45];
+
+	let mut camera = Camera::new_perspective(
+		Vec3 {
+			x: 0.0,
+			y: 0.0,
+			z: 1.8,
+		},
+		Vec3 {
+			x: 0.0,
+			y: 0.0,
+			z: 0.0,
+		},
+		45.0,
+		1.0,
+		0.1,
+		50.0,
+	);
+	camera.look_at(Vec3 {
+		x: 0.0,
+		y: 0.0,
+		z: 0.0,
+	});
+
+	let opts = SkeletonOverlayOptions::new();
+	let payload = build_skeleton_overlay_payload(&animation, &camera, 1.0, opts)
+		.expect("non-empty single-joint overlay payload");
+	assert_eq!(payload.sphere_instances.len(), 1);
+	assert!(
+		payload.sphere_instances[0][19] > 0.5,
+		"expected wireframe-on-shaded edge alpha enabled on joint spheres"
+	);
+
+	let asset = crate::render::load_glb(
+		std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("test/fixtures/render/static-inspection.glb"),
+	)?
+	.upload(&runtime)?;
+	let renderer = Renderer::new(
+		&runtime,
+		RendererConfig {
+			width: 128,
+			height: 128,
+			target_slot_count: 1,
+			max_vertex_count: 1024,
+			max_index_count: 4096,
+			max_materials_per_scene: 4,
+			clear_color: Color::new(0.0, 0.0, 0.0, 0.0),
+			..Default::default()
+		},
+	)?;
+	let mut studio = StudioLighting::for_model_viewport();
+	studio.sync_environment(&runtime)?;
+	renderer.begin_model_viewport_with_overlay(
+		&asset,
+		&camera,
+		SceneDisplayMode::Shaded,
+		None,
+		&ScenePostConfig::default(),
+		studio,
+		SceneSelectionHighlight::default(),
+		Some(payload),
+	)?;
+	let frame = renderer.submit_frame()?;
+	assert!(frame.has_gpu_overlay());
+	let pixels = frame.consume_readback()?;
+	let luma = |x: usize, y: usize| -> u32 {
+		let idx = (y * 128 + x) * 4;
+		let px = &pixels[idx..idx + 4];
+		assert!(px[3] > 200, "expected opaque joint pixel at ({x}, {y})");
+		(u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2])) / 3
+	};
+	// Center (64, 64) lies on both vertical (x = 0) and horizontal (y = 0) rings,
+	// (64, 48) lies on the vertical ring, and (48, 64) lies on the horizontal ring.
+	let center_ring = luma(64, 64);
+	let vertical_ring = luma(64, 48);
+	let horizontal_ring = luma(48, 64);
+	// Interior quadrant (76, 50) lies on the upper-right lit side away from all 3
+	// orthogonal great circles (despite sitting across tessellation slices).
+	let shaded_interior = luma(76, 50);
+	assert!(
+		shaded_interior > center_ring + 45
+			&& shaded_interior > vertical_ring + 45
+			&& shaded_interior > horizontal_ring + 45,
+		"expected dark 3-ring wireframe over bright shaded sphere interior: \
+		 center={center_ring}, vert={vertical_ring}, horiz={horizontal_ring}, interior={shaded_interior}"
+	);
+	// Verify no spurious tessellation slice wireframe darkens the upper-right 45° diagonal.
+	for step in 8..=20 {
+		let diag_luma = luma(64 + step, 64 - step);
+		assert!(
+			diag_luma > center_ring + 40,
+			"unexpected dark tessellation slice along 45° diagonal at ({}, {}): \
+			 diag={diag_luma}, ring={center_ring}",
+			64 + step,
+			64 - step
+		);
+	}
 	renderer.close()?;
 	Ok(())
 }

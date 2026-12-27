@@ -1,13 +1,17 @@
-//! Bounded compiler worker; owns its Slang session and no Device or GPU resource.
-//! Donor: device/jit.rs; channel bounds and detached-owner lifecycle unchanged.
+//! Bounded multi-worker E-core background Slang compiler pool; each worker owns
+//! its own independent Slang session and no Device or GPU resource.
 use super::{CompiledChain, SlangCompiler, SlangStage, validate_with_spirv_tools};
-use crate::runtime::dna::{fusion::census::JitOutcome, ir::elementwise::Program};
+use crate::runtime::{
+	dna::{fusion::census::JitOutcome, ir::elementwise::Program},
+	scheduler::{HostTopology, lower_current_thread_priority, pin_current_thread},
+};
+use std::sync::{Arc, Mutex};
 
-/// Compilations waiting on the single background worker; together with the
+/// Compilations waiting on the background compiler pool; together with the
 /// admission bound this caps total compile work per device lifetime.
-const MAX_QUEUED_COMPILATIONS: usize = 16;
+const MAX_QUEUED_COMPILATIONS: usize = 32;
 
-/// Payload submitted to the background Slang compiler worker.
+/// Payload submitted to the background Slang compiler pool.
 pub(in crate::runtime) enum CompileTask {
 	Elementwise(Program),
 	ShaderStage {
@@ -25,7 +29,7 @@ pub(in crate::runtime) struct CompileRequest {
 	pub(in crate::runtime) bounded: bool,
 }
 
-/// Validated SPIR-V output returned by the background compiler worker.
+/// Validated SPIR-V output returned by the background compiler pool.
 pub(in crate::runtime) enum CompileArtifact {
 	Chain(CompiledChain),
 	StageWords {
@@ -42,39 +46,81 @@ pub(in crate::runtime) struct CompileResult {
 	pub(in crate::runtime) result: Result<CompileArtifact, JitOutcome>,
 }
 
-/// Bounded background compiler: Slang compilation, `spirv-val` and ABI
-/// reflection run off the admission path on one worker that owns the compiler
-/// session. The worker never borrows the thread-affine Runtime and never
-/// touches command recording, device state or GPU resources.
+/// Bounded background compiler pool: Slang compilation, `spirv-val` and ABI
+/// reflection run off the admission path across N topology-pinned background
+/// workers (E-cores on hybrid CPUs) where each worker owns an independent Slang
+/// session and never touches command recording, device state or GPU resources.
 pub(in crate::runtime) struct CompileWorker {
 	pub(in crate::runtime) requests: std::sync::mpsc::SyncSender<CompileRequest>,
 	pub(in crate::runtime) results: std::sync::mpsc::Receiver<CompileResult>,
-	/// The detached worker exits once the request channel closes; joining is
-	/// never required because it owns every resource it touches.
-	_thread: std::thread::JoinHandle<()>,
+	/// Detached workers exit once the request channel closes; joining is never
+	/// required because each worker owns every resource it touches.
+	_threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl CompileWorker {
 	pub(in crate::runtime) fn spawn(compiler: SlangCompiler) -> std::io::Result<Self> {
+		let topology = HostTopology::cached();
+		let target_workers = topology.recommended_jit_workers();
+		let bg_cpus = topology.default_background_cpus();
+		Self::spawn_with_workers(compiler, target_workers, &bg_cpus)
+	}
+
+	pub(in crate::runtime) fn spawn_with_workers(
+		compiler: SlangCompiler,
+		target_workers: usize,
+		pin_cpus: &[u32],
+	) -> std::io::Result<Self> {
+		let target_workers = target_workers.max(1);
+		let mut sessions = Vec::with_capacity(target_workers);
+		for _ in 1..target_workers {
+			match compiler.clone_session() {
+				Ok(cloned) => sessions.push(cloned),
+				Err(_) => break,
+			}
+		}
+		sessions.push(compiler);
+
 		let (requests, inbox) = std::sync::mpsc::sync_channel(MAX_QUEUED_COMPILATIONS);
 		let (results, outbox) = std::sync::mpsc::channel();
-		let thread = std::thread::Builder::new()
-			.name("oa-jit-compile".into())
-			.spawn(move || compile_worker_main(compiler, inbox, results))?;
+		let shared_inbox = Arc::new(Mutex::new(inbox));
+		let mut threads = Vec::with_capacity(sessions.len());
+		for (idx, session) in sessions.into_iter().enumerate() {
+			let inbox_clone = Arc::clone(&shared_inbox);
+			let outbox_clone = results.clone();
+			let pin_cpu = pin_cpus.get(idx % pin_cpus.len().max(1)).copied();
+			let thread = std::thread::Builder::new()
+				.name(format!("oa-jit-compile-{idx}"))
+				.spawn(move || compile_worker_main(session, inbox_clone, outbox_clone, pin_cpu))?;
+			threads.push(thread);
+		}
 		Ok(Self {
 			requests,
 			results: outbox,
-			_thread: thread,
+			_threads: threads,
 		})
 	}
 }
 
 fn compile_worker_main(
 	compiler: SlangCompiler,
-	inbox: std::sync::mpsc::Receiver<CompileRequest>,
+	inbox: Arc<Mutex<std::sync::mpsc::Receiver<CompileRequest>>>,
 	outbox: std::sync::mpsc::Sender<CompileResult>,
+	pin_cpu: Option<u32>,
 ) {
-	while let Ok(request) = inbox.recv() {
+	if let Some(cpu) = pin_cpu {
+		pin_current_thread(&[cpu]);
+	}
+	lower_current_thread_priority();
+
+	loop {
+		let request = match inbox.lock() {
+			Ok(rx) => match rx.recv() {
+				Ok(req) => req,
+				Err(_) => return,
+			},
+			Err(_) => return,
+		};
 		let (key, result) = match request.task {
 			CompileTask::Elementwise(program) => {
 				let key = program.artifact_key();

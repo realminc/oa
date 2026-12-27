@@ -8,13 +8,13 @@
 use std::f32::consts::PI;
 use std::rc::Rc;
 
-use super::{
+use super::super::{
 	Aabb,
 	light::{PhysicalSkyLight, StudioSkyLight},
 };
 
 #[cfg(test)]
-#[path = "../../../../test/rs/lib/render/gi_unit.rs"]
+#[path = "../../../../../test/rs/lib/render/gi_unit.rs"]
 mod tests;
 
 /// Maximum triangles indexed into the GI BVH (larger meshes are uniformly

@@ -848,8 +848,11 @@ fn pane_affixes_and_section_card() -> crate::Result<()> {
 	let (action, _) = draw(&mut ui, &mut value);
 	assert!(action.browse, "browse affix must activate");
 	assert!(
-		ui.take_file_dialog_request(),
-		"browse must raise the deferred file-dialog request"
+		matches!(
+			ui.take_file_dialog_request(),
+			Some(crate::ui::FileDialogKind::Environment)
+		),
+		"browse must raise the deferred environment file-dialog request"
 	);
 	ui.set_file_dialog_result("/tmp/env.exr".into());
 	assert_eq!(
